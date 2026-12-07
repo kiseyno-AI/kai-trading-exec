@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from itertools import count
 import hmac
 import socket
 import stat
@@ -9510,17 +9511,29 @@ def test_drawdown_recovery_regression_resets_streak_and_restarts_cooldown(
         ("nonfinite_holding_pct", "holdings without loss percent"),
     ],
 )
+@pytest.mark.parametrize('preflight_elapsed_seconds', [0, 2])
 def test_drawdown_recovery_never_releases_from_stale_or_incomplete_snapshot(
     snapshot_kind: str,
     expected_error_marker: str,
+    preflight_elapsed_seconds: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app, engine, broker_adapter, item_id, _job_id, blocked_at = (
+    if preflight_elapsed_seconds:
+        ticks = count(100.0, preflight_elapsed_seconds)
+        monkeypatch.setattr(execution_jobs_service, 'monotonic', lambda: next(ticks))
+    app, engine, broker_adapter, item_id, job_id, blocked_at = (
         _build_blocked_next_open_recovery_scenario(
             required_healthy_observations=2,
             cooldown_seconds=0,
         )
     )
-    first_healthy_at = blocked_at + timedelta(seconds=1)
+    with app.state.db_session_factory() as session:
+        retry_job = session.get(ExecutionJob, job_id)
+        assert retry_job is not None and retry_job.scheduled_for is not None
+        retry_at = retry_job.scheduled_for
+    retry_at = retry_at.replace(tzinfo=UTC) if retry_at.tzinfo is None else retry_at.astimezone(UTC)
+    # Slow CI preflight can move the persisted retry beyond blocked_at + one second.
+    first_healthy_at = max(blocked_at + timedelta(seconds=1), retry_at + timedelta(milliseconds=1))
     broker_adapter.account_snapshot = _daily_drawdown_snapshot(
         drawdown_krw=Decimal("70000"),
         observed_at=first_healthy_at,
@@ -9532,6 +9545,7 @@ def test_drawdown_recovery_never_releases_from_stale_or_incomplete_snapshot(
             adapter=broker_adapter,
             now=first_healthy_at,
         )
+    assert first_healthy.payload['due_job_count'] == 1
     assert first_healthy.payload["jobs"][0]["status"] == "scheduled"
 
     attempted_at = datetime.fromisoformat(

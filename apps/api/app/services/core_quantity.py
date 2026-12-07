@@ -481,9 +481,14 @@ def account_quantity_reservations(*, db: Session, settings) -> dict:
 
 def runtime_core_quantity_account(*, db: Session, settings, scope_available: bool) -> dict:
     from sqlalchemy.exc import SQLAlchemyError
+    from app.services.core_quantity_portfolio_risk import build_core_quantity_portfolio_risk, portfolio_risk_unavailable
 
+    now = utc_now()
     result = {
-        'as_of': utc_now().isoformat(),
+        'as_of': now.isoformat(),
+        'portfolio_risk': portfolio_risk_unavailable(
+            settings=settings, now=now, reason='account_scope_unavailable',
+        ),
         'account_submission_uncertain': True,
         'account_local_unacknowledged_buy_notional_krw': None,
         'limits': {
@@ -501,8 +506,13 @@ def runtime_core_quantity_account(*, db: Session, settings, scope_available: boo
         try:
             with db.begin_nested():
                 result.update(account_quantity_reservations(db=db, settings=settings))
+                result['portfolio_risk'] = build_core_quantity_portfolio_risk(
+                    settings=settings, db=db, scope_available=scope_available, now=now,
+                )
         except SQLAlchemyError:
-            pass
+            result['portfolio_risk'] = portfolio_risk_unavailable(
+                settings=settings, now=now, reason='portfolio_risk_storage_unavailable',
+            )
     return result
 
 
