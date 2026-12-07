@@ -4,13 +4,16 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from pydantic import ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import selectinload
 
-from app.models.runtime import BrokerOrder, ExecutionFill, ExecutionPlan, ExecutionPlanItem, ExecutionPosition, FifoInventoryIsolation
+from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlan, ExecutionPlanItem, ExecutionPosition, FifoInventoryIsolation
 from app.services.broker_order_state import CAPITAL_RESERVING_ORDER_STATUSES
 from app.services.execution_account_route import configured_kis_account_reference, is_unspecified_kis_account_reference
 from app.services.execution_semantics import is_canonical_krx_short_code
+from app.services.execution_jobs import (
+    BROKER_ORDER_RETRY_JOB_TYPE, CLAIMABLE_PLAN_ITEM_STATUSES_BY_JOB_TYPE, NEXT_OPEN_BUY_JOB_TYPE,
+)
 from app.services.portfolio_risk import (
     ACTIVE_MONITORING_STATUSES, STOP_MONITOR_INTENTS, PortfolioPositionScope,
     _load_positions, _load_stop_metadata, _plan_item_position_scope_classification,
@@ -21,9 +24,12 @@ from app.services.runtime_transitions import LIVE_WATCH_ENTRY_STATUSES
 SCHEMA_VERSION = 'core_quantity_portfolio_risk_v1'
 MAX_ROWS = 512
 MAX_FILL_ROWS_PER_SYMBOL = 4096
-ACTIVE_BUY_STATUSES = LIVE_WATCH_ENTRY_STATUSES | {
-    'next_open_buy_scheduled', 'next_open_buy_dispatching', 'next_open_buy_retrying',
-}
+ACTIVE_BUY_STATUSES = (
+    LIVE_WATCH_ENTRY_STATUSES
+    | CLAIMABLE_PLAN_ITEM_STATUSES_BY_JOB_TYPE[NEXT_OPEN_BUY_JOB_TYPE]
+    | CLAIMABLE_PLAN_ITEM_STATUSES_BY_JOB_TYPE[BROKER_ORDER_RETRY_JOB_TYPE]
+    | {'next_open_buy_dispatching', 'broker_order_retry_dispatching'}
+)
 
 
 class _UnprovenRisk(ValueError):
@@ -49,7 +55,7 @@ def _positive(value):
 
 
 def _positions(*, settings, db, scope, now):
-    from app.services.monitoring import _post_entry_family_inventories
+    from app.services.monitoring import _post_entry_family_inventories, _resolve_sell_quantity
 
     _bounded(db, select(ExecutionPosition.id).where(
         ExecutionPosition.mode == settings.runtime_mode, ExecutionPosition.provider == scope.identity.provider,
@@ -104,6 +110,8 @@ def _positions(*, settings, db, scope, now):
             matches = [row for row in stops.get(position.symbol, []) if row.family_key == inventory.entry_family_key]
             if len(matches) != 1 or position.symbol in stop_scope['ambiguous_family_symbols']:
                 raise _UnprovenRisk('holding_stop_unproven')
+            if _resolve_sell_quantity(item=matches[0].item, remaining_quantity=inventory.remaining_quantity) != inventory.remaining_quantity:
+                raise _UnprovenRisk('holding_stop_coverage_incomplete')
             families.append({
                 'entry_family_key': inventory.entry_family_key, 'held_quantity': inventory.remaining_quantity,
                 'stop_loss_price': str(_positive(matches[0].stop_price)),
@@ -170,13 +178,24 @@ def _commitments(*, settings, db, scope, now):
         originals = [row for row in raw['items'] if row.get('core_item_key') == item.source_plan_item_id]
         if len(originals) != 1 or not core_quantity_policy_matches(raw_policy=originals[0].get('quantity_policy'), item=item):
             raise _UnprovenRisk('buy_price_contract_unproven')
-        _bounded(db, select(BrokerOrder.id).where(
-            BrokerOrder.execution_plan_item_id == item.id, BrokerOrder.side == 'buy',
+        sibling_sell_ids = select(ExecutionPlanItem.id).where(
+            ExecutionPlanItem.execution_plan_id == item.execution_plan_id, ExecutionPlanItem.side == 'sell',
+        )
+        _bounded(db, sibling_sell_ids)
+        related_orders = select(BrokerOrder.id).where(
             BrokerOrder.mode == settings.runtime_mode,
+            or_(
+                and_(BrokerOrder.execution_plan_item_id == item.id, BrokerOrder.side == 'buy'),
+                and_(BrokerOrder.execution_plan_item_id.in_(sibling_sell_ids), BrokerOrder.side == 'sell'),
+            ),
+        )
+        _bounded(db, related_orders, MAX_FILL_ROWS_PER_SYMBOL)
+        _bounded(db, select(ExecutionFill.id).where(
+            ExecutionFill.broker_order_pk.in_(related_orders),
         ), MAX_FILL_ROWS_PER_SYMBOL)
-        _bounded(db, select(ExecutionFill.id).join(BrokerOrder).where(
-            BrokerOrder.execution_plan_item_id == item.id, BrokerOrder.side == 'buy',
-            BrokerOrder.mode == settings.runtime_mode,
+        # The shared quantity helper also reads linked SELL history when checking closure.
+        _bounded(db, select(BrokerOrderEvent.id).where(
+            BrokerOrderEvent.broker_order_pk.in_(related_orders),
         ), MAX_FILL_ROWS_PER_SYMBOL)
         state = core_quantity_state(db=db, item=item)
         if state['submission_uncertain']:

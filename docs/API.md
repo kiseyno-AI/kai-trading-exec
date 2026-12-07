@@ -62,8 +62,10 @@ Current foundation response includes:
     `families[]` with `entry_family_key`, integer `held_quantity`, and decimal
     string `stop_loss_price`. Net fill-proven family inventory must cover the
     cached account position exactly; sold quantities are excluded. Prior-session
-    holdings are included. Missing, ambiguous, manual, or unlinked protection is
-    unavailable rather than zero risk.
+    holdings are included. The canonical sell resolver must prove that each
+    STOP actually covers its entire remaining family; a smaller fixed-share or
+    percentage STOP does not establish full coverage. Missing, ambiguous,
+    manual, or unlinked protection is unavailable rather than zero risk.
   - `commitments[]` contains `commitment_key`, `execution_plan_id`,
     `external_plan_id`, `core_item_key`, `symbol`, decimal string `sizing_price`,
     `stop_loss_price`, and `risk_distance`, plus integer `filled_quantity`,
@@ -72,11 +74,15 @@ Current foundation response includes:
     current holdings. `risk_distance` is raw stop/ATR distance without fees.
     Pending and still-valid conditional quantities are represented once per
     entry. Expired, closed, or disallowed authority grants no conditional
-    quantity, while remaining broker orders still count. Unknown manual/legacy
+    quantity, while remaining broker orders still count. Claimable next-open
+    and broker-order retry states retain their conditional reservation before
+    a broker intent exists. Unknown manual/legacy
     open BUY risk makes the evidence unavailable.
   - This projection performs no authentication, broker requests, writes, or
     order actions. Queries/results are bounded to 512 rows per scope and 4096
-    fill/order rows per symbol or entry and FIFO boundary rows; exceeding a bound returns unavailable.
+    fill/order/audit-event rows per symbol or entry (including linked SELL closure history)
+    and FIFO boundary rows; exceeding a bound returns unavailable before loading
+    the full collection.
     Core must still reconcile the evidence against a fresh complete broker
     position snapshot for this account before using it, add costs and current
     marks itself, and respect `account_submission_uncertain`. A generated

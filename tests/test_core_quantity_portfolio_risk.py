@@ -2,12 +2,13 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import event
 
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.session import create_db_engine, create_session_factory
 from app.services.core_quantity import runtime_core_quantity_account
-from app.models.runtime import BrokerOrder, ExecutionFill, ExecutionPlan, ExecutionPlanItem, ExecutionPosition
+from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlan, ExecutionPlanItem, ExecutionPosition
 from app.services.execution_account_route import bind_kis_account_route
 from app.services.position_identity import build_position_identity, execution_scope_payload
 
@@ -282,3 +283,65 @@ def test_http_runtime_includes_the_additive_risk_envelope():
         assert risk['status'] in {'complete', 'unavailable'}
         assert isinstance(risk['positions'], list) and isinstance(risk['commitments'], list)
     engine.dispose()
+
+
+@pytest.mark.parametrize('policy,complete', [
+    ({'kind': 'shares', 'quantity': 1}, False),
+    ({'kind': 'percent', 'fraction': '0.5'}, False),
+    ({'kind': 'shares', 'quantity': 10}, True),
+    ({'kind': 'percent', 'fraction': '1'}, True),
+    ({'type': 'position_exit_from_entry'}, True),
+])
+def test_effective_stop_quantity_must_protect_the_entire_remaining_family(runtime_db, policy, complete):
+    settings, db = runtime_db
+    buy, stop = family(settings, 'protected-entry')
+    stop.quantity_policy = {**policy, 'linked_entry_item_key': buy.source_plan_item_id}
+    db.add_all([buy.plan, position(settings, 10), order(settings, buy, 'held-ten', 10)])
+    db.commit()
+    risk = runtime_core_quantity_account(db=db, settings=settings, scope_available=True)['portfolio_risk']
+    assert risk['status'] == ('complete' if complete else 'unavailable'), risk['reason']
+    if complete:
+        assert risk['positions'][0]['families'][0]['held_quantity'] == 10
+    else:
+        assert risk['reason'] == 'holding_stop_coverage_incomplete'
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_audit_history_is_bounded_before_loading_order_event_collections(runtime_db, monkeypatch, side):
+    settings, db = runtime_db
+    buy, stop = family(settings, 'audit-entry', expires=NOW + timedelta(hours=2))
+    audited = order(settings, buy if side == 'buy' else stop, 'audited-order', 3,
+                    side=side, status='submitted' if side == 'buy' else 'failed')
+    db.add_all([buy.plan, audited])
+    db.flush()
+    db.add_all([BrokerOrderEvent(broker_order_pk=audited.id, event_type='reconciled', payload={})
+                for _ in range(3)])
+    db.commit()
+    monkeypatch.setattr('app.services.core_quantity_portfolio_risk.MAX_FILL_ROWS_PER_SYMBOL', 2)
+
+    def reject_unbounded_collection(state):
+        if state.is_relationship_load and 'broker_order_events' in str(state.statement):
+            raise AssertionError('event overflow must be detected before eager-loading event history')
+
+    event.listen(db, 'do_orm_execute', reject_unbounded_collection)
+    try:
+        risk = runtime_core_quantity_account(db=db, settings=settings, scope_available=True)['portfolio_risk']
+    finally:
+        event.remove(db, 'do_orm_execute', reject_unbounded_collection)
+    assert risk['status'] == 'unavailable'
+    assert risk['reason'] == 'portfolio_risk_row_limit_exceeded'
+
+
+@pytest.mark.parametrize('status', ['next_open_buy_scheduled', 'next_open_buy_retry_pending',
+                                    'broker_order_retry_pending'])
+def test_claimable_buy_without_broker_intent_still_reserves_conditional_quantity(runtime_db, status):
+    settings, db = runtime_db
+    buy, _ = family(settings, 'retry-entry', expires=NOW + timedelta(hours=2))
+    buy.status = status
+    db.add(buy.plan)
+    db.commit()
+    risk = runtime_core_quantity_account(db=db, settings=settings, scope_available=True)['portfolio_risk']
+    assert risk['status'] == 'complete', risk['reason']
+    assert len(risk['commitments']) == 1
+    assert risk['commitments'][0]['open_quantity'] == 0
+    assert risk['commitments'][0]['unsubmitted_quantity'] == 10
