@@ -345,3 +345,20 @@ def test_claimable_buy_without_broker_intent_still_reserves_conditional_quantity
     assert len(risk['commitments']) == 1
     assert risk['commitments'][0]['open_quantity'] == 0
     assert risk['commitments'][0]['unsubmitted_quantity'] == 10
+
+
+@pytest.mark.parametrize('container', ['risk_context', 'quantity_policy'])
+@pytest.mark.parametrize('hint_price', ['99', '90'])
+def test_holding_stop_metadata_must_match_the_executable_trigger(runtime_db, container, hint_price):
+    settings, db = runtime_db
+    buy, stop = family(settings, 'trigger-bound-entry', stop='90')
+    setattr(stop, container, {**getattr(stop, container), 'stop_price': hint_price})
+    db.add_all([buy.plan, position(settings, 10), order(settings, buy, 'trigger-bound-held', 10)])
+    db.commit()
+    risk = runtime_core_quantity_account(db=db, settings=settings, scope_available=True)['portfolio_risk']
+    if hint_price != '90':
+        assert risk['status'] == 'unavailable'
+        assert risk['reason'] == 'holding_stop_price_conflict'
+    else:
+        assert risk['status'] == 'complete', risk['reason']
+        assert Decimal(risk['positions'][0]['families'][0]['stop_loss_price']) == Decimal('90')

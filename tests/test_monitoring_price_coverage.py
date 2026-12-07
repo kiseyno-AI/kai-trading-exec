@@ -1255,18 +1255,27 @@ def test_live_context_starts_before_unrelated_quote_finishes():
     observed_at = datetime(2026, 6, 9, 1, 5, tzinfo=UTC)
     release_slow_quote = threading.Event()
     slow_quote_started = threading.Event()
+    slow_quote_finished = threading.Event()
     context_started = threading.Event()
+    context_started_while_quote_blocked = []
 
     class Adapter(LiveMarketContextAdapter):
         def get_current_price(self, access_token, *, symbol, exchange='KRX'):
             if symbol == '000001':
                 slow_quote_started.set()
-                assert release_slow_quote.wait(timeout=5)
+                try:
+                    assert release_slow_quote.wait(timeout=5)
+                finally:
+                    slow_quote_finished.set()
+            else:
+                assert slow_quote_started.wait(timeout=5)
             return super().get_current_price(access_token, symbol=symbol, exchange=exchange)
 
         def get_live_market_context(self, access_token, *, symbol, exchange='KRX', reference_price=None):
             if symbol == '000002':
+                context_started_while_quote_blocked.append(not slow_quote_finished.is_set())
                 context_started.set()
+                release_slow_quote.set()
             return super().get_live_market_context(
                 access_token, symbol=symbol, exchange=exchange, reference_price=reference_price,
             )
@@ -1287,16 +1296,36 @@ def test_live_context_starts_before_unrelated_quote_finishes():
         broker_adapter_factory=lambda _: adapter,
     )
     result = []
-    worker = threading.Thread(target=lambda: result.extend(source.get_prices(
-        symbols=['000001', '000002'], observed_at=observed_at, settings=app.state.settings,
-    )))
+    worker_errors = []
+
+    def collect_prices():
+        try:
+            result.extend(source.get_prices(
+                symbols=['000001', '000002'], observed_at=observed_at, settings=app.state.settings,
+            ))
+        except Exception as exc:
+            worker_errors.append(exc)
+
+    worker = threading.Thread(target=collect_prices)
     try:
+        # Authentication and route initialization are outside the quote-ordering check.
+        with app.state.db_session_factory() as db:
+            source.prime_runtime_context(
+                db=db, symbols=['000001', '000002'], loaded_at=datetime.now(UTC),
+            )
         worker.start()
-        assert slow_quote_started.wait(timeout=3)
-        assert context_started.wait(timeout=1), 'ready symbols wait behind an unrelated blocked quote'
+        worker.join(timeout=10)  # Deadlock guard; the events assert ordering, not elapsed time.
+        assert not worker.is_alive()
+        assert worker_errors == []
+        assert slow_quote_started.is_set()
+        assert context_started.is_set()
+        assert context_started_while_quote_blocked == [True], (
+            'ready symbols wait behind an unrelated blocked quote'
+        )
     finally:
         release_slow_quote.set()
-        worker.join(timeout=3)
+        if worker.ident is not None:
+            worker.join(timeout=3)
         source.close()
         engine.dispose()
     assert [price.symbol for price in result] == ['000001', '000002']

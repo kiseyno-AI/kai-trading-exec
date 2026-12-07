@@ -66,6 +66,8 @@ Current foundation response includes:
     STOP actually covers its entire remaining family; a smaller fixed-share or
     percentage STOP does not establish full coverage. Missing, ambiguous,
     manual, or unlinked protection is unavailable rather than zero risk.
+    The reported stop price is the executable monitor's `trigger_price`;
+    conflicting stop-price hints in risk or quantity metadata are unavailable.
   - `commitments[]` contains `commitment_key`, `execution_plan_id`,
     `external_plan_id`, `core_item_key`, `symbol`, decimal string `sizing_price`,
     `stop_loss_price`, and `risk_distance`, plus integer `filled_quantity`,

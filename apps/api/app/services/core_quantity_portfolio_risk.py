@@ -112,9 +112,12 @@ def _positions(*, settings, db, scope, now):
                 raise _UnprovenRisk('holding_stop_unproven')
             if _resolve_sell_quantity(item=matches[0].item, remaining_quantity=inventory.remaining_quantity) != inventory.remaining_quantity:
                 raise _UnprovenRisk('holding_stop_coverage_incomplete')
+            executable_stop = _positive(matches[0].item.trigger_price)
+            if _positive(matches[0].stop_price) != executable_stop:
+                raise _UnprovenRisk('holding_stop_price_conflict')
             families.append({
                 'entry_family_key': inventory.entry_family_key, 'held_quantity': inventory.remaining_quantity,
-                'stop_loss_price': str(_positive(matches[0].stop_price)),
+                'stop_loss_price': str(executable_stop),
             })
         result.append({'symbol': position.symbol, 'quantity': position.quantity, 'families': families})
     return result
