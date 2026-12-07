@@ -54,6 +54,35 @@ Current foundation response includes:
   once per account, including before the first plan exists; do not sum it across
   plans. Unavailable account/schema evidence returns uncertainty and a null
   notional, requiring Core to freeze increases.
+  - `portfolio_risk` adds DB-only inventory and BUY-liability evidence with
+    `schema_version: "core_quantity_portfolio_risk_v1"`, `status`
+    (`complete` or `unavailable`), UTC `as_of`, canonical configured
+    `account_reference`, and nullable `reason`.
+  - `positions[]` contains `symbol`, current integer `quantity`, and
+    `families[]` with `entry_family_key`, integer `held_quantity`, and decimal
+    string `stop_loss_price`. Net fill-proven family inventory must cover the
+    cached account position exactly; sold quantities are excluded. Prior-session
+    holdings are included. Missing, ambiguous, manual, or unlinked protection is
+    unavailable rather than zero risk.
+  - `commitments[]` contains `commitment_key`, `execution_plan_id`,
+    `external_plan_id`, `core_item_key`, `symbol`, decimal string `sizing_price`,
+    `stop_loss_price`, and `risk_distance`, plus integer `filled_quantity`,
+    `open_quantity`, and `unsubmitted_quantity`. Here `filled_quantity` is
+    lifetime BUY fills and `open_quantity` is outstanding BUY quantity, not
+    current holdings. `risk_distance` is raw stop/ATR distance without fees.
+    Pending and still-valid conditional quantities are represented once per
+    entry. Expired, closed, or disallowed authority grants no conditional
+    quantity, while remaining broker orders still count. Unknown manual/legacy
+    open BUY risk makes the evidence unavailable.
+  - This projection performs no authentication, broker requests, writes, or
+    order actions. Queries/results are bounded to 512 rows per scope and 4096
+    fill/order rows per symbol or entry and FIFO boundary rows; exceeding a bound returns unavailable.
+    Core must still reconcile the evidence against a fresh complete broker
+    position snapshot for this account before using it, add costs and current
+    marks itself, and respect `account_submission_uncertain`. A generated
+    timestamp does not turn cached positions into fresh broker truth. Arrays in
+    an unavailable envelope can contain partial diagnostics and must not be
+    interpreted as complete risk coverage. No existing operational cap changes.
 - `broker.provider`
 - `broker.status`
 - `broker.configured`
