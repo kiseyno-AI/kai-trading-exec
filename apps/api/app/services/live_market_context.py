@@ -667,6 +667,7 @@ def market_regime_context_from_market_snapshot(
             raw_market,
             market=key_market,
             observed_at=observed_at,
+            checked_at=fetched,
         )
         if breadth is not None and key_market not in ambiguous_market_keys:
             by_market[key_market] = breadth
@@ -1023,14 +1024,16 @@ def _market_breadth_from_snapshot_market(
     *,
     market: str,
     observed_at: datetime,
+    checked_at: datetime,
 ) -> dict[str, object] | None:
     verified_counts = _verified_market_breadth_counts(
         raw_market,
         observed_at=observed_at,
+        checked_at=checked_at,
     )
     if verified_counts is None:
         return None
-    up_count, down_count, unchanged, total, raw_buckets, semantics = verified_counts
+    up_count, down_count, unchanged, total, raw_buckets, semantics, count_proof = verified_counts
     breadth: dict[str, object] = {
         "market": market,
         "market_date": observed_at.astimezone(_KRX_TIMEZONE).date().isoformat(),
@@ -1045,10 +1048,16 @@ def _market_breadth_from_snapshot_market(
         "index_change_percent": raw_market.get("change_percent"),
         "foreign_net_value": raw_market.get("foreign_net_value"),
         "institution_net_value": raw_market.get("institution_net_value"),
+        **count_proof,
     }
-    breadth["up_ratio"] = f"{up_count / total:.6f}"
-    if down_count > 0:
-        breadth["advance_decline_ratio"] = f"{up_count / down_count:.6f}"
+    if count_proof:
+        breadth["up_ratio"] = str(Decimal(up_count) / Decimal(total))
+        if down_count > 0:
+            breadth["advance_decline_ratio"] = str(Decimal(up_count) / Decimal(down_count))
+    else:
+        breadth["up_ratio"] = f"{up_count / total:.6f}"
+        if down_count > 0:
+            breadth["advance_decline_ratio"] = f"{up_count / down_count:.6f}"
     return breadth
 
 
@@ -1056,12 +1065,14 @@ def _verified_market_breadth_counts(
     raw_market: dict[str, Any],
     *,
     observed_at: datetime,
-) -> tuple[int, int, int, int, dict[str, int], str] | None:
+    checked_at: datetime,
+) -> tuple[int, int, int, int, dict[str, int], str, dict[str, object]] | None:
     raw_payload = raw_market.get("breadth_raw_buckets")
     completeness = raw_market.get("breadth_completeness")
     if not isinstance(raw_payload, dict) or not isinstance(completeness, dict):
         return None
-    if str(completeness.get("status") or "").strip().lower() != "verified":
+    status = str(completeness.get("status") or "").strip().lower()
+    if status not in {"verified", "bounded"}:
         return None
 
     raw_buckets: dict[str, int] = {}
@@ -1078,7 +1089,9 @@ def _verified_market_breadth_counts(
     if (
         expected_count is None
         or expected_count < _MARKET_BREADTH_MIN_SYMBOL_COUNT
-        or observed_count != expected_count
+        or observed_count is None
+        or observed_count < _MARKET_BREADTH_MIN_SYMBOL_COUNT
+        or observed_count > expected_count
         or semantics not in _MARKET_BREADTH_LIMIT_BUCKET_SEMANTICS
     ):
         return None
@@ -1102,7 +1115,71 @@ def _verified_market_breadth_counts(
         expected_universe,
         expected_count=expected_count,
         observed_at=observed_at,
+        checked_at=checked_at,
     ):
+        return None
+
+    count_proof: dict[str, object] = {}
+    if (
+        status == "bounded"
+        or completeness.get("master_count_relation") is not None
+        or completeness.get("verification_basis") is not None
+    ):
+        if (
+            completeness.get("verification_basis")
+            != "kis_directional_buckets_with_same_date_completed_master_upper_bound"
+            or completeness.get("master_count_relation") != "upper_bound"
+            or expected_universe.get("relation_to_observed_count") != "upper_bound"
+            or semantics != "included_in_direction_counts"
+            or raw_buckets["upper_limit_count"] > raw_buckets["advancers"]
+            or raw_buckets["lower_limit_count"] > raw_buckets["decliners"]
+            or any(
+                type(value) is not int
+                for value in (
+                    completeness.get("expected_symbol_count"),
+                    completeness.get("observed_symbol_count"),
+                    expected_universe.get("symbol_count"),
+                    *(raw_payload.get(name) for name in _MARKET_BREADTH_BUCKET_NAMES),
+                    *(raw_market.get(name) for name in _MARKET_BREADTH_BUCKET_NAMES),
+                )
+            )
+        ):
+            return None
+        coverage_ratio = completeness.get("coverage_ratio")
+        if (
+            isinstance(coverage_ratio, bool)
+            or not isinstance(coverage_ratio, (int, float))
+            or coverage_ratio != round(observed_count / expected_count, 6)
+        ):
+            return None
+        unobserved_count = expected_count - observed_count
+        unobserved_proof = completeness.get("unobserved_symbol_count")
+        risk_count_basis = completeness.get("risk_count_basis")
+        if status == "bounded" and (unobserved_proof is None or risk_count_basis is None):
+            return None
+        if (
+            (
+                unobserved_proof is not None
+                and (
+                    type(unobserved_proof) is not int
+                    or unobserved_proof != unobserved_count
+                )
+            )
+            or (risk_count_basis is not None and risk_count_basis != "unobserved_as_decliners")
+        ):
+            return None
+        count_proof = {
+            "breadth_completeness_status": status,
+            "expected_symbol_count": expected_count,
+            "observed_symbol_count": observed_count,
+            "unobserved_symbol_count": unobserved_count,
+            "coverage_ratio": coverage_ratio,
+            "verification_basis": completeness["verification_basis"],
+            "master_count_relation": "upper_bound",
+            "expected_universe": dict(expected_universe),
+            "risk_count_basis": "unobserved_as_decliners",
+        }
+    elif observed_count != expected_count:
         return None
 
     if semantics == "disjoint_from_direction_counts":
@@ -1111,6 +1188,8 @@ def _verified_market_breadth_counts(
     else:
         up_count = raw_buckets["advancers"]
         down_count = raw_buckets["decliners"]
+    # The master is an upper bound: assign every unobserved member to downside.
+    down_count += expected_count - observed_count
     return (
         up_count,
         down_count,
@@ -1118,6 +1197,7 @@ def _verified_market_breadth_counts(
         expected_count,
         raw_buckets,
         semantics,
+        count_proof,
     )
 
 
@@ -1126,6 +1206,7 @@ def _expected_universe_is_verified(
     *,
     expected_count: int,
     observed_at: datetime,
+    checked_at: datetime,
 ) -> bool:
     if not isinstance(value, dict) or value.get("provider") != "kis_master":
         return False
@@ -1134,7 +1215,12 @@ def _expected_universe_is_verified(
     if _nonnegative_int(value.get("symbol_count")) != expected_count:
         return False
     completed_at = _aware_datetime(value.get("completed_at"))
-    if completed_at is None:
+    if (
+        completed_at is None
+        or completed_at.astimezone(_KRX_TIMEZONE).date()
+        != observed_at.astimezone(_KRX_TIMEZONE).date()
+        or completed_at > checked_at
+    ):
         return False
     membership_sha256 = value.get("membership_sha256")
     return bool(
