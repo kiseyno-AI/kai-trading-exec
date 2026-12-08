@@ -5659,12 +5659,39 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
             },
             "fetch": {"status", "exception_type", "code", "status_code"},
         }
-        public_provenance = {
+        # Core's diagnostic strings are not API enums. Retain only known public
+        # producer values; new/unknown strings are correlation-safe digests.
+        public_text_values = {
             "source": {"kis_exchange_intraday_minute_time", "transport_received_at_untrusted"},
             "provider": {"kis"},
             "endpoint": {"/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice"},
             "tr_id": {"FHKST03010200"},
             "sector_source": {"kai-trading-core:/market/live-sector-projection"},
+            "market_context_status": {"ready", "partial", "stale", "unavailable"},
+            "sector_context_status": {"ready", "pending_current_session", "unavailable"},
+            "sector_mapping_status": {"ready", "incomplete", "unavailable"},
+            "sector_context_reason": {
+                "final_boundary_cached_sector_identity_missing", "final_boundary_cached_sector_evidence_unavailable",
+                "live_sector_context_disabled", "live_sector_context_fetch_failed", "live_sector_context_identity_missing",
+                "live_sector_projection_invalid", "live_sector_projection_schema_invalid", "live_sector_projection_status_invalid",
+                "live_sector_projection_source_invalid", "live_sector_projection_symbol_mismatch",
+                "live_sector_projection_mapping_date_mismatch", "live_sector_projection_market_date_invalid",
+                "live_sector_projection_identity_unverified", "live_sector_projection_observation_stale",
+                "live_sector_projection_payload_invalid", "live_sector_projection_metrics_invalid",
+                "live_sector_projection_cohort_unverified", "market_state_unavailable",
+                "sector_mapping_date_is_after_current_session", "current_session_sector_performance_pending_market_open",
+                "current_session_sector_performance_unavailable_market_not_open", "sector_cohort_market_cap_coverage_below_threshold",
+                "verified_pykrx_sector_identity_missing", "verified_pykrx_sector_identity_invalid",
+                "pykrx_sector_market_membership_unverified", "sector_market_cap_weights_incomplete",
+                "candidate_sector_membership_inconsistent", "current_session_market_benchmark_unavailable",
+                "current_session_sector_quote_coverage_below_threshold",
+            },
+            "market_context_stale_reason": {
+                "final_boundary_cached_evidence_unavailable", "koreaexim_not_configured", "koreaexim_quota_exhausted",
+                "koreaexim_upstream_error", "koreaexim_rate_not_found", "koreaexim_payload_invalid",
+                "koreaexim_date_fallback_applied", "not_refreshed_index_only", "market_snapshot_configuration_blocked",
+                "market_snapshot_kis_upstream_error", "market_snapshot_fx_upstream_error", "market_snapshot_refresh_failed",
+            },
         }
 
         def project(section: str, fields: dict[str, object]) -> dict[str, object]:
@@ -5679,14 +5706,10 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
                     result[key] = scalar if isinstance(scalar, str) and re.fullmatch(r"[0-9]{6}", scalar) else None
                 elif key in {"expected_exchange", "observed_exchange"}:
                     result[key] = scalar if isinstance(scalar, str) and scalar in {"KRX", "KOSPI", "KOSDAQ", "NXT"} else None
-                elif key in public_provenance:
+                elif key in public_text_values:
                     result[key] = (
-                        scalar if scalar in public_provenance[key] else safe_broker_error_message(scalar)
+                        scalar if scalar in public_text_values[key] else safe_broker_error_message(scalar)
                     ) if isinstance(scalar, str) else None
-                elif isinstance(scalar, Decimal) and not scalar.is_finite():
-                    result[key] = None
-                elif scalar is None or isinstance(scalar, (bool, int, float, Decimal)):
-                    result[key] = scalar
                 elif key.endswith("_at") or key.endswith("_as_of") or key.endswith("_date"):
                     if isinstance(scalar, datetime):
                         result[key] = scalar.isoformat()
@@ -5694,6 +5717,10 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
                         result[key] = datetime.fromisoformat(scalar).isoformat() if "T" in scalar else datetime.fromisoformat(scalar).date().isoformat()
                     else:
                         result[key] = None
+                elif isinstance(scalar, Decimal) and not scalar.is_finite():
+                    result[key] = None
+                elif scalar is None or isinstance(scalar, (bool, int, float, Decimal)):
+                    result[key] = scalar
                 elif isinstance(scalar, str):
                     result[key] = (
                         scalar if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,95}", scalar)

@@ -999,6 +999,8 @@ observed times, raw public turnover value, validation result, configured age
 limits, expected/observed symbol and venue, and provider/endpoint/TR identifier.
 Its `fetch` records only a bounded status, exception class, safe provider code,
 and HTTP status; exception messages and raw provider/account payloads are omitted.
+Known public provenance, context statuses, and producer reason codes remain readable;
+unknown context strings are stored only as correlation digests.
 `market_regime` retains the final failure's status/reason and available observation
 and cache timestamps, including a sector that was cached as ready but expired at
 submission. Missing observations remain `null`. Diagnostics survive database

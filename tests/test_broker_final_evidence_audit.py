@@ -12,6 +12,7 @@ from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError, BrokerCon
 from app.core.config import Settings
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit
 from app.services import broker_orders
+from app.services.live_market_context import live_sector_regime_context_from_projection, market_regime_context_from_market_snapshot
 from test_broker_auth import (
     StubBrokerAdapter, _bound_kis_item_payloads, build_order_placement,
     build_test_app, build_token_grant,
@@ -24,7 +25,7 @@ PROVENANCE_SECRET = "SENSITIVE_PROVIDER_ECHO_123"
 NUMERIC_SECRET = 81234567
 
 
-def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False):
+def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False, context_reason=None):
     class Adapter(StubBrokerAdapter):
         def get_live_market_context(self, _token, **kwargs):
             return BrokerLiveMarketContext(
@@ -41,7 +42,7 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
             if evidence == "missing":
                 return None
             return replace(
-                snapshot, observed_at=NOW - timedelta(seconds=61 if evidence == "stale" else 0),
+                snapshot, observed_at=NUMERIC_SECRET if evidence == "numeric_time" else NOW - timedelta(seconds=61 if evidence == "stale" else 0),
                 turnover=Decimal("3396000000"),
                 symbol=NUMERIC_SECRET if evidence == "numeric_provenance" else "000660" if evidence == "symbol" else snapshot.symbol,
                 exchange=NUMERIC_SECRET if evidence == "numeric_provenance" else "KOSPI" if evidence == "exchange" else snapshot.exchange,
@@ -53,15 +54,16 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
                              "tr_id": NUMERIC_SECRET} if evidence == "numeric_provenance" else {})},
             )
 
+    real_boundary = sector_failure in {"actual", "projection", "market_projection"}
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'final-audit.db'}", runtime_mode="live",
         automation_enabled=False, domestic_order_session_routing_enabled=False,
         kis_app_key="live-key", kis_app_secret="live-secret", kis_account_number="12345678",
         account_drawdown_recovery_scope_secret="test-stable-route-secret-at-least-32-bytes",
         account_drawdown_gate_enabled=False,
-        market_context_enabled=sector_failure == "actual",
-        market_regime_guard_enabled=sector_failure == "actual",
-        market_context_base_url="http://core.invalid" if sector_failure == "actual" else None,
+        market_context_enabled=real_boundary,
+        market_regime_guard_enabled=real_boundary,
+        market_context_base_url="http://core.invalid" if real_boundary else None,
     )
     adapter = Adapter(config=BrokerConfig(provider="kis", mode="live", configured=True,
                                          api_base_url="https://broker.invalid"),
@@ -76,7 +78,7 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
     assert TestClient(app).post("/controls/resume", json={"actor": "ops", "source": "test", "reason": "audit"}).status_code == 200
     monkeypatch.setattr(broker_orders, "monotonic", lambda: 0.0)
     monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", lambda **_kwargs: NOW)
-    if sector_failure == "actual":
+    if real_boundary:
         sector = {
             "source": "kai-trading-core:/market/live-sector-projection",
             "symbol": "005930", "market": "KOSPI", "market_date": NOW.date().isoformat(),
@@ -86,8 +88,21 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
         cached_sector = {"sector_context_status": "ready", "sector_context_reason": None,
                          "sector_context_fetched_at": NOW.isoformat(), "sector_context": sector,
                          "market_regime_context": {"sector_context": sector}}
+        if sector_failure == "projection":
+            cached_sector = live_sector_regime_context_from_projection({
+                "schema_version": "live_sector_projection_v1", "status": "pending_current_session",
+                "source": "core_verified_pykrx_sector_plus_kis_current_session",
+                "symbol": "005930", "source_market_date": (NOW.date() - timedelta(days=1)).isoformat(),
+                "market": "KOSPI", "market_date": NOW.date().isoformat(), "reason": context_reason,
+            }, symbol="005930", source_market_date=NOW.date() - timedelta(days=1), fetched_at=NOW)
+        cached_market = (
+            market_regime_context_from_market_snapshot({
+                "status": "unavailable", "as_of": NOW.isoformat(), "stale_reason": context_reason,
+            }, fetched_at=NOW)
+            if sector_failure == "market_projection" else {"market_context_status": "ready"}
+        )
         for name in ("load_live_market_regime_context", "load_cached_live_market_regime_context"):
-            monkeypatch.setattr(broker_orders, name, lambda **_kwargs: {"market_context_status": "ready"})
+            monkeypatch.setattr(broker_orders, name, lambda **_kwargs: cached_market)
         for name in ("load_live_sector_regime_context", "load_cached_live_sector_regime_context"):
             monkeypatch.setattr(broker_orders, name, lambda **_kwargs: cached_sector)
     elif sector_failure:
@@ -122,7 +137,7 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
     return app, engine, adapter, result
 
 
-@pytest.mark.parametrize("evidence", ["fetch_failure", "stale", "missing", "provenance", "symbol", "exchange", "secret_provenance", "numeric_provenance"])
+@pytest.mark.parametrize("evidence", ["fetch_failure", "stale", "missing", "provenance", "symbol", "exchange", "secret_provenance", "numeric_provenance", "numeric_time"])
 def test_final_turnover_failure_is_persisted_without_changing_the_gate(tmp_path, monkeypatch, evidence):
     app, engine, adapter, result = _place_case(tmp_path, monkeypatch, evidence=evidence)
     assert result.status_code == 409
@@ -144,6 +159,9 @@ def test_final_turnover_failure_is_persisted_without_changing_the_gate(tmp_path,
         if evidence in {"missing", "fetch_failure"}:
             assert audit["turnover"] is None
             assert audit["observed_at"] is None
+        elif evidence == "numeric_time":
+            assert audit["observed_at"] is None
+            assert audit["age_seconds"] is None
         else:
             assert audit["turnover"] == "3396000000"
             assert audit["observed_at"] == (NOW - timedelta(seconds=61 if evidence == "stale" else 0)).isoformat()
@@ -204,6 +222,32 @@ def test_actual_sector_guard_preserves_ready_but_expired_observation(tmp_path, m
         assert audit["sector_observed_at"] == (NOW - timedelta(seconds=361)).isoformat()
         assert audit["sector_context_fetched_at"] == NOW.isoformat()
         assert audit["evaluated_at"] == NOW.isoformat()
+    engine.dispose()
+
+
+@pytest.mark.parametrize("stage,field", [
+    ("projection", "sector_context_reason"), ("market_projection", "market_context_stale_reason"),
+])
+@pytest.mark.parametrize("unknown", [True, False])
+def test_converter_context_reason_is_safe_after_database_reload(tmp_path, monkeypatch, stage, field, unknown):
+    reason = "FAKE_BEARER_TOKEN_ECHO_123" if unknown else (
+        "current_session_sector_performance_pending_market_open" if stage == "projection" else "final_boundary_cached_evidence_unavailable"
+    )
+    app, engine, adapter, result = _place_case(
+        tmp_path, monkeypatch, sector_failure=stage, context_reason=reason,
+    )
+    assert result.payload["block_reason"] == "market_regime_final_evidence_unavailable"
+    assert adapter.order_calls == []
+    assert len(adapter.intraday_liquidity_calls) == 1
+    engine.dispose()
+    with app.state.db_session_factory() as db:
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+        audit = event.payload["final_evidence"]["market_regime"]
+        if unknown:
+            assert reason not in json.dumps(event.payload)
+            assert audit[field].startswith("broker_error_details_redacted[")
+        else:
+            assert audit[field] == reason
     engine.dispose()
 
 
