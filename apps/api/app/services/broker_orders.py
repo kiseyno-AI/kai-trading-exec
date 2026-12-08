@@ -5675,16 +5675,18 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
                 scalar = fields[key]
                 if key == "fetch":
                     result[key] = project("fetch", scalar) if isinstance(scalar, dict) else None
-                elif isinstance(scalar, Decimal) and not scalar.is_finite():
-                    result[key] = None
-                elif scalar is None or isinstance(scalar, (bool, int, float, Decimal)):
-                    result[key] = scalar
                 elif key in {"expected_symbol", "observed_symbol"}:
                     result[key] = scalar if isinstance(scalar, str) and re.fullmatch(r"[0-9]{6}", scalar) else None
                 elif key in {"expected_exchange", "observed_exchange"}:
                     result[key] = scalar if isinstance(scalar, str) and scalar in {"KRX", "KOSPI", "KOSDAQ", "NXT"} else None
-                elif key in public_provenance and isinstance(scalar, str):
-                    result[key] = scalar if scalar in public_provenance[key] else safe_broker_error_message(scalar)
+                elif key in public_provenance:
+                    result[key] = (
+                        scalar if scalar in public_provenance[key] else safe_broker_error_message(scalar)
+                    ) if isinstance(scalar, str) else None
+                elif isinstance(scalar, Decimal) and not scalar.is_finite():
+                    result[key] = None
+                elif scalar is None or isinstance(scalar, (bool, int, float, Decimal)):
+                    result[key] = scalar
                 elif key.endswith("_at") or key.endswith("_as_of") or key.endswith("_date"):
                     if isinstance(scalar, datetime):
                         result[key] = scalar.isoformat()

@@ -21,6 +21,7 @@ from test_broker_auth import (
 NOW = datetime(2026, 9, 9, 1, 0, tzinfo=UTC)
 SECRET = "do-not-store-account-and-bearer-secret"
 PROVENANCE_SECRET = "SENSITIVE_PROVIDER_ECHO_123"
+NUMERIC_SECRET = 81234567
 
 
 def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False):
@@ -42,12 +43,14 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
             return replace(
                 snapshot, observed_at=NOW - timedelta(seconds=61 if evidence == "stale" else 0),
                 turnover=Decimal("3396000000"),
-                symbol="000660" if evidence == "symbol" else snapshot.symbol,
-                exchange="KOSPI" if evidence == "exchange" else snapshot.exchange,
+                symbol=NUMERIC_SECRET if evidence == "numeric_provenance" else "000660" if evidence == "symbol" else snapshot.symbol,
+                exchange=NUMERIC_SECRET if evidence == "numeric_provenance" else "KOSPI" if evidence == "exchange" else snapshot.exchange,
                 freshness_source="untrusted_time" if evidence == "provenance" else snapshot.freshness_source,
                 payload={**snapshot.payload, "app_secret": SECRET, "account_number": SECRET,
                          **({"provider": PROVENANCE_SECRET, "endpoint": PROVENANCE_SECRET,
-                             "tr_id": PROVENANCE_SECRET} if evidence == "secret_provenance" else {})},
+                             "tr_id": PROVENANCE_SECRET} if evidence == "secret_provenance" else {}),
+                         **({"provider": NUMERIC_SECRET, "endpoint": NUMERIC_SECRET,
+                             "tr_id": NUMERIC_SECRET} if evidence == "numeric_provenance" else {})},
             )
 
     settings = Settings(
@@ -119,7 +122,7 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
     return app, engine, adapter, result
 
 
-@pytest.mark.parametrize("evidence", ["fetch_failure", "stale", "missing", "provenance", "symbol", "exchange", "secret_provenance"])
+@pytest.mark.parametrize("evidence", ["fetch_failure", "stale", "missing", "provenance", "symbol", "exchange", "secret_provenance", "numeric_provenance"])
 def test_final_turnover_failure_is_persisted_without_changing_the_gate(tmp_path, monkeypatch, evidence):
     app, engine, adapter, result = _place_case(tmp_path, monkeypatch, evidence=evidence)
     assert result.status_code == 409
@@ -152,6 +155,10 @@ def test_final_turnover_failure_is_persisted_without_changing_the_gate(tmp_path,
             assert audit["observed_exchange"] == "KOSPI"
         assert SECRET not in json.dumps(event.payload)
         assert PROVENANCE_SECRET not in json.dumps(event.payload)
+        assert str(NUMERIC_SECRET) not in json.dumps(event.payload["final_evidence"])
+        if evidence == "numeric_provenance":
+            assert audit["observed_symbol"] is None
+            assert audit["observed_exchange"] is None
         item_audit = db.scalars(select(ExecutionPlanItemAudit).where(
             ExecutionPlanItemAudit.execution_plan_item_id == "audit-item")).all()
         assert any(row.payload.get("final_evidence") == event.payload["final_evidence"] for row in item_audit)
