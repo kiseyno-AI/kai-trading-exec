@@ -21999,6 +21999,7 @@ def test_autonomous_dispatch_loop_progresses_due_plan_without_manual_dispatch(
 
 def test_autonomous_monitoring_loop_triggers_target_sell_from_price_source(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
 ) -> None:
     _freeze_autonomous_runtime_at_krx_open(monkeypatch)
     broker_adapter = StubBrokerAdapter(
@@ -22014,7 +22015,8 @@ def test_autonomous_monitoring_loop_triggers_target_sell_from_price_source(
     price_source = StaticMonitoringPriceSource({"005930": Decimal("125100.00")})
     app, engine = build_test_app(
         settings=Settings(
-            database_url="sqlite:///:memory:",
+            # Autonomous writes overlap HTTP reads; shared-memory SQLite cannot use WAL.
+            database_url=f"sqlite:///{tmp_path / 'autonomous-target-sell.db'}",
             runtime_mode="paper",
             kis_app_key="paper-key",
             kis_app_secret="paper-secret",
@@ -22026,6 +22028,8 @@ def test_autonomous_monitoring_loop_triggers_target_sell_from_price_source(
         monitoring_price_source=price_source,
         autonomous_runtime_enabled=True,
     )
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
     with TestClient(app) as client:
         resume = client.post(
             "/controls/resume",
@@ -22077,7 +22081,8 @@ def test_autonomous_monitoring_loop_triggers_target_sell_from_price_source(
         wait_for(
             lambda: len(broker_adapter.order_calls) == 1
             and app.state.autonomous_runtime.snapshot()["monitoring"]["last_success_at"]
-            is not None
+            is not None,
+            timeout_seconds=5.0,
         )
 
         runtime_status = client.get("/runtime/status")
@@ -22114,7 +22119,7 @@ def test_autonomous_monitoring_loop_triggers_target_sell_from_price_source(
             except DBAPIError:
                 return False
 
-        wait_for(load_persisted_monitoring_state)
+        wait_for(load_persisted_monitoring_state, timeout_seconds=5.0)
         assert observed_state["checkpoint_status"] in {"degraded", "running"}
         assert {
             key: value

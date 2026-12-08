@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -11,6 +11,7 @@ from app.broker.base import (
 from app.core.config import Settings
 from app.services import broker_orders
 from app.services.market_regime_guardrails import MarketRegimeGuardrailResult
+from app.services.live_market_context import market_regime_context_from_market_snapshot
 
 
 CHECKED_AT = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
@@ -111,6 +112,64 @@ def _live_sector() -> dict[str, object]:
         },
         "market_regime_context": {"sector_context": sector},
     }
+
+
+def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadth(monkeypatch) -> None:
+    observed_at = "2026-11-05T00:59:30+00:00"
+    buckets = {
+        "upper_limit_count": 0, "advancers": 650, "unchanged": 25,
+        "decliners": 230, "lower_limit_count": 0,
+    }
+    converted = market_regime_context_from_market_snapshot({
+        "status": "ready", "as_of": observed_at, "missing_fields": [],
+        "legs": {"index": {"status": "ready"}},
+        "markets": {"kospi": {
+            "label": "KOSPI", "provider_observed_at": observed_at,
+            "provider_business_date": "2026-11-05", "provider_session_time": "09:59:30",
+            "index_leg": {
+                "status": "ready", "observation_source": "kis_index_intraday_bar",
+                "provider_observed_at": observed_at,
+            },
+            **buckets, "breadth_raw_buckets": buckets,
+            "breadth_completeness": {
+                "status": "bounded", "expected_symbol_count": 935,
+                "observed_symbol_count": 905, "unobserved_symbol_count": 30,
+                "coverage_ratio": 0.967914, "risk_count_basis": "unobserved_as_decliners",
+                "limit_bucket_semantics": "included_in_direction_counts",
+                "verification_basis": "kis_directional_buckets_with_same_date_completed_master_upper_bound",
+                "master_count_relation": "upper_bound",
+                "expected_universe": {
+                    "provider": "kis_master", "market_date": "2026-11-05",
+                    "completed_at": "2026-11-05T08:00:00+09:00", "symbol_count": 935,
+                    "relation_to_observed_count": "upper_bound", "membership_sha256": "a" * 64,
+                },
+            },
+        }},
+    }, fetched_at=CHECKED_AT)
+    monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context", lambda **_kwargs: converted)
+
+    def current_sector(**kwargs):
+        sector = _live_sector()
+        sector["sector_context"]["observed_at"] = kwargs["now"].isoformat()
+        return sector
+
+    monkeypatch.setattr(broker_orders, "load_cached_live_sector_regime_context", current_sector)
+    monkeypatch.setattr(
+        broker_orders, "enrich_account_context_with_live_sector_identity",
+        lambda **kwargs: {**kwargs["account_context"], "sector_mapping_complete": True},
+    )
+    common = {
+        "settings": _settings(), "command": _command(), "plan_item": _plan_item(),
+        "market_evidence": None, "snapshot": _snapshot(), "snapshot_error": None,
+    }
+    assert broker_orders._evaluate_final_market_regime_boundary(
+        **common, evaluated_at=CHECKED_AT,
+    ) is None
+    expired = broker_orders._evaluate_final_market_regime_boundary(
+        **common, evaluated_at=CHECKED_AT + timedelta(seconds=361),
+    )
+    assert expired[0] == "market_regime_final_evidence_unavailable"
+    assert expired[1] == "final broker boundary cannot prove current breadth for the target KRX market"
 
 
 def test_warm_final_market_regime_sector_context_preloads_candidate_and_account(

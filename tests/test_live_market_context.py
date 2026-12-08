@@ -1,10 +1,13 @@
-from datetime import UTC, date, datetime
+from copy import deepcopy
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from app.core.config import Settings
 from app.services import live_market_context
+from app.services.trigger_time_exec_agent import evaluate_live_market_buy_authority_gate
 from app.services.live_market_context import (
     enrich_account_context_with_live_sector_identity,
     load_cached_live_sector_regime_context,
@@ -124,6 +127,241 @@ def test_market_snapshot_converts_to_guardrail_breadth_context() -> None:
     assert breadth["limit_bucket_semantics"] == "included_in_direction_counts"
     assert breadth["observed_at"] == "2026-07-20T13:38:49+09:00"
     assert breadth["market_date"] == "2026-07-20"
+
+
+def _upper_bound_market(
+    *,
+    expected_count: int = 935,
+    advancers: int = 650,
+    unchanged: int = 25,
+    decliners: int = 230,
+    status: str = "verified",
+) -> dict[str, object]:
+    row = _ready_market(
+        "KOSPI", "2026-07-20T13:38:49+09:00",
+        advancers=advancers, unchanged=unchanged, decliners=decliners,
+    )
+    observed_count = advancers + unchanged + decliners
+    completeness = row["breadth_completeness"]
+    completeness.update({
+        "status": status,
+        "expected_symbol_count": expected_count,
+        "coverage_ratio": round(observed_count / expected_count, 6),
+        "verification_basis": "kis_directional_buckets_with_same_date_completed_master_upper_bound",
+        "master_count_relation": "upper_bound",
+    })
+    completeness["expected_universe"].update({
+        "symbol_count": expected_count,
+        "completed_at": "2026-07-20T08:00:00+09:00",
+        "relation_to_observed_count": "upper_bound",
+    })
+    if status == "bounded":
+        completeness.update({
+            "unobserved_symbol_count": expected_count - observed_count,
+            "risk_count_basis": "unobserved_as_decliners",
+        })
+    return row
+
+
+def _snapshot_with_market(row: dict[str, object]) -> dict[str, object]:
+    return {
+        "status": "ready",
+        "missing_fields": [],
+        "legs": {"index": {"status": "ready"}},
+        "as_of": row["provider_observed_at"],
+        "markets": {"kospi": row},
+    }
+
+
+def test_snapshot_uses_master_upper_bound_without_requiring_exact_membership() -> None:
+    context = market_regime_context_from_market_snapshot(
+        _snapshot_with_market(_upper_bound_market()),
+        fetched_at=datetime(2026, 7, 20, 4, 40, tzinfo=UTC),
+    )
+
+    breadth = context["market_regime_context"]["markets"]["KOSPI"]
+    assert breadth["market_symbol_count"] == 935
+    assert breadth["up_count"] == 650
+    assert breadth["down_count"] == 260
+    assert breadth["flat_count"] == 25
+    assert breadth["raw_buckets"]["decliners"] == 230
+    assert breadth["observed_symbol_count"] == 905
+    assert breadth["unobserved_symbol_count"] == 30
+    assert breadth["risk_count_basis"] == "unobserved_as_decliners"
+    assert breadth["advance_decline_ratio"] == "2.5"
+
+
+def test_upper_bound_master_may_complete_between_provider_observation_and_fetch() -> None:
+    row = _upper_bound_market(status="bounded")
+    row["breadth_completeness"]["expected_universe"]["completed_at"] = "2026-07-20T13:39:00+09:00"
+    context = market_regime_context_from_market_snapshot(
+        _snapshot_with_market(row), fetched_at=datetime(2026, 7, 20, 4, 40, tzinfo=UTC),
+    )
+    assert context["market_regime_context"]["markets"]["KOSPI"]["down_count"] == 260
+
+
+@pytest.mark.parametrize("disjoint", [False, True])
+@pytest.mark.parametrize("completed_at", [
+    "2026-07-19T08:00:00+09:00",
+    "2026-07-20T13:40:01+09:00",
+])
+def test_legacy_exact_proofs_keep_existing_completion_timestamp_handling(
+    disjoint: bool, completed_at: str,
+) -> None:
+    row = _ready_market(
+        "KOSPI", "2026-07-20T13:38:49+09:00",
+        upper_limit_count=2 if disjoint else 0,
+        lower_limit_count=3 if disjoint else 0,
+    )
+    row["breadth_completeness"]["expected_universe"]["completed_at"] = completed_at
+    context = market_regime_context_from_market_snapshot(
+        _snapshot_with_market(row), fetched_at=datetime(2026, 7, 20, 4, 40, tzinfo=UTC),
+    )
+    breadth = context["market_regime_context"]["markets"]["KOSPI"]
+    assert breadth["up_count"] == (502 if disjoint else 500)
+    assert breadth["down_count"] == (403 if disjoint else 400)
+    assert breadth["market_symbol_count"] == (915 if disjoint else 910)
+
+
+@pytest.mark.parametrize("status", ["verified", "bounded"])
+@pytest.mark.parametrize("completed_at", [
+    "2026-07-19T08:00:00+09:00",
+    "2026-07-20T13:40:01+09:00",
+])
+def test_upper_bound_completion_timestamp_is_verified_for_both_statuses(
+    status: str, completed_at: str,
+) -> None:
+    row = _upper_bound_market(status=status)
+    row["breadth_completeness"]["expected_universe"]["completed_at"] = completed_at
+    context = market_regime_context_from_market_snapshot(
+        _snapshot_with_market(row), fetched_at=datetime(2026, 7, 20, 4, 40, tzinfo=UTC),
+    )
+    assert context["market_regime_context"]["markets"] == {}
+
+
+@pytest.mark.parametrize(
+    ("advancers", "unchanged", "decliners", "expected_count", "expected_gate"),
+    [
+        (1000, 46, 700, 1838, "allowed"),
+        (500, 46, 1200, 1838, "blocked"),
+        (350000, 200001, 400000, 1000001, "blocked"),
+    ],
+)
+def test_bounded_breadth_reaches_actual_trigger_gate_without_weakening_risk_thresholds(
+    advancers: int,
+    unchanged: int,
+    decliners: int,
+    expected_count: int,
+    expected_gate: str,
+) -> None:
+    evaluated_at = datetime(2026, 7, 20, 4, 40, tzinfo=UTC)
+    context = market_regime_context_from_market_snapshot(
+        _snapshot_with_market(_upper_bound_market(
+            expected_count=expected_count, advancers=advancers,
+            unchanged=unchanged, decliners=decliners, status="bounded",
+        )),
+        fetched_at=evaluated_at,
+    )
+    live_payload = merge_live_market_regime_context({"market": "KOSPI"}, context)
+    item = SimpleNamespace(
+        provider="kis", side="buy", asset_class="stock", symbol="005930",
+        venue="KRX", risk_context={"market": "KOSPI"}, quantity_policy={},
+    )
+    gate, reason = evaluate_live_market_buy_authority_gate(
+        settings=Settings(runtime_mode="live"), item=item,
+        live_payload=live_payload, session_type="regular", evaluated_at=evaluated_at,
+    )
+
+    assert gate["status"] == expected_gate
+    assert live_payload["market_breadth"]["risk_count_basis"] == "unobserved_as_decliners"
+    if expected_gate == "blocked":
+        assert gate["reason_code"] == "market_breadth_risk_off"
+        assert reason == "fresh live market breadth is risk_off for trigger-time buy"
+    else:
+        assert reason is None
+        breadth = live_payload["market_breadth"]
+        assert breadth["observed_symbol_count"] == 1746
+        assert breadth["unobserved_symbol_count"] == 92
+        assert breadth["down_count"] == 792
+        assert breadth["raw_buckets"]["decliners"] == 700
+
+    assert live_market_context.live_market_breadth_is_current(
+        live_payload["market_breadth"], checked_at=evaluated_at,
+    )
+    stale_gate, stale_reason = evaluate_live_market_buy_authority_gate(
+        settings=Settings(runtime_mode="live"), item=item,
+        live_payload=live_payload, session_type="regular",
+        evaluated_at=evaluated_at + timedelta(seconds=361),
+    )
+    assert stale_gate["reason_code"] == "live_market_breadth_unavailable"
+    assert stale_reason == "fresh live market breadth is unavailable for trigger-time buy"
+    assert not live_market_context.live_market_breadth_is_current(
+        live_payload["market_breadth"], checked_at=evaluated_at + timedelta(seconds=361),
+    )
+
+
+@pytest.mark.parametrize(
+    "invalidity",
+    [
+        "master_future", "master_previous_date", "master_wrong_date", "master_bad_digest",
+        "master_wrong_relation", "wrong_basis", "missing_relation", "wrong_coverage",
+        "wrong_semantics", "raw_scalar_mismatch", "limit_subset", "observed_sum",
+        "above_master", "negative_count", "float_count", "bool_count",
+        "forged_unobserved", "wrong_risk_basis", "malformed_risk_basis",
+        "missing_unobserved", "missing_risk_basis",
+    ],
+)
+def test_upper_bound_breadth_requires_independent_consistent_evidence(invalidity: str) -> None:
+    row = _upper_bound_market(status="bounded")
+    proof = row["breadth_completeness"]
+    universe = proof["expected_universe"]
+    if invalidity == "master_future":
+        universe["completed_at"] = "2026-07-20T13:40:01+09:00"
+    elif invalidity == "master_previous_date":
+        universe["completed_at"] = "2026-07-19T08:00:00+09:00"
+    elif invalidity == "master_wrong_date":
+        universe["market_date"] = "2026-07-19"
+    elif invalidity == "master_bad_digest":
+        universe["membership_sha256"] = "z" * 64
+    elif invalidity == "master_wrong_relation":
+        universe["relation_to_observed_count"] = "exact"
+    elif invalidity == "wrong_basis":
+        proof["verification_basis"] = "unverified_counts"
+    elif invalidity == "missing_relation":
+        proof.pop("master_count_relation")
+    elif invalidity == "wrong_coverage":
+        proof["coverage_ratio"] = 1.0
+    elif invalidity == "wrong_semantics":
+        proof["limit_bucket_semantics"] = "disjoint_from_direction_counts"
+    elif invalidity == "raw_scalar_mismatch":
+        row["breadth_raw_buckets"]["advancers"] = 649
+    elif invalidity == "limit_subset":
+        row["upper_limit_count"] = row["breadth_raw_buckets"]["upper_limit_count"] = 651
+    elif invalidity == "observed_sum":
+        proof["observed_symbol_count"] = 904
+    elif invalidity == "above_master":
+        proof["expected_symbol_count"] = universe["symbol_count"] = 900
+    elif invalidity == "negative_count":
+        row["decliners"] = row["breadth_raw_buckets"]["decliners"] = -1
+    elif invalidity == "float_count":
+        row["advancers"] = row["breadth_raw_buckets"]["advancers"] = 650.0
+    elif invalidity == "bool_count":
+        row["upper_limit_count"] = row["breadth_raw_buckets"]["upper_limit_count"] = False
+    elif invalidity == "forged_unobserved":
+        proof["unobserved_symbol_count"] = 0
+    elif invalidity == "missing_unobserved":
+        proof.pop("unobserved_symbol_count")
+    elif invalidity == "missing_risk_basis":
+        proof.pop("risk_count_basis")
+    elif invalidity == "malformed_risk_basis":
+        proof["risk_count_basis"] = []
+    else:
+        proof["risk_count_basis"] = "unobserved_as_advancers"
+
+    context = market_regime_context_from_market_snapshot(
+        _snapshot_with_market(row), fetched_at=datetime(2026, 7, 20, 4, 40, tzinfo=UTC),
+    )
+    assert context["market_regime_context"]["markets"] == {}
 
 
 def test_stale_core_snapshot_cannot_be_relabelled_fresh_by_transport_time() -> None:
@@ -405,6 +643,40 @@ def test_live_context_overrides_stale_breadth_and_drops_unrefreshed_sector_conte
     assert regime["market_breadth"]["up_ratio"] == "0.12"
     assert "sector_context" not in regime
     assert merged["market_breadth"]["up_ratio"] == "0.12"
+
+
+@pytest.mark.parametrize("live_context", [
+    {"market_context_status": "unavailable"},
+    {"market_context_status": "stale", "market_context_stale_reason": "expired"},
+    {"market_context_status": "ready"},
+    {
+        "market_context_status": "ready",
+        "market_regime_context": {"markets": {
+            "KOSPI": {"market": "KOSPI", "up_ratio": "0.65"},
+        }},
+    },
+])
+def test_live_market_merge_preserves_frozen_source_context(live_context: dict[str, object]) -> None:
+    source = {
+        "market": "KOSPI",
+        "market_breadth": {"market": "KOSPI", "up_ratio": "0.75"},
+        "market_regime_context": {
+            "market_breadth": {"market": "KOSPI", "up_ratio": "0.75"},
+            "sector_context": {"sector_name": "frozen-plan-sector"},
+        },
+    }
+    original = deepcopy(source)
+    original_live = deepcopy(live_context)
+
+    merged = merge_live_market_regime_context(source, live_context)
+
+    assert source == original
+    assert live_context == original_live
+    if live_context.get("market_regime_context"):
+        assert merged["market_breadth"]["up_ratio"] == "0.65"
+    else:
+        assert "market_breadth" not in merged
+        assert "market_breadth" not in merged["market_regime_context"]
 
 
 def test_live_market_context_cache_isolated_by_endpoint_and_auth(monkeypatch) -> None:
