@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -642,6 +643,40 @@ def test_live_context_overrides_stale_breadth_and_drops_unrefreshed_sector_conte
     assert regime["market_breadth"]["up_ratio"] == "0.12"
     assert "sector_context" not in regime
     assert merged["market_breadth"]["up_ratio"] == "0.12"
+
+
+@pytest.mark.parametrize("live_context", [
+    {"market_context_status": "unavailable"},
+    {"market_context_status": "stale", "market_context_stale_reason": "expired"},
+    {"market_context_status": "ready"},
+    {
+        "market_context_status": "ready",
+        "market_regime_context": {"markets": {
+            "KOSPI": {"market": "KOSPI", "up_ratio": "0.65"},
+        }},
+    },
+])
+def test_live_market_merge_preserves_frozen_source_context(live_context: dict[str, object]) -> None:
+    source = {
+        "market": "KOSPI",
+        "market_breadth": {"market": "KOSPI", "up_ratio": "0.75"},
+        "market_regime_context": {
+            "market_breadth": {"market": "KOSPI", "up_ratio": "0.75"},
+            "sector_context": {"sector_name": "frozen-plan-sector"},
+        },
+    }
+    original = deepcopy(source)
+    original_live = deepcopy(live_context)
+
+    merged = merge_live_market_regime_context(source, live_context)
+
+    assert source == original
+    assert live_context == original_live
+    if live_context.get("market_regime_context"):
+        assert merged["market_breadth"]["up_ratio"] == "0.65"
+    else:
+        assert "market_breadth" not in merged
+        assert "market_breadth" not in merged["market_regime_context"]
 
 
 def test_live_market_context_cache_isolated_by_endpoint_and_auth(monkeypatch) -> None:

@@ -730,7 +730,7 @@ def merge_live_market_regime_context(
     base_context: dict[str, object] | None,
     live_context: dict[str, object] | None,
 ) -> dict[str, object]:
-    merged = dict(base_context) if isinstance(base_context, dict) else {}
+    merged = copy.deepcopy(base_context) if isinstance(base_context, dict) else {}
     if not isinstance(live_context, dict) or not live_context:
         return merged
 
