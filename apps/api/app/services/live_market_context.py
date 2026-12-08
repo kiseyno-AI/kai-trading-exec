@@ -1370,6 +1370,13 @@ def _target_markets(context: dict[str, object]) -> set[str]:
         regime_breadth = regime.get("market_breadth")
         if isinstance(regime_breadth, dict):
             candidates.append(regime_breadth.get("market"))
+    handoff = context.get("decider_handoff_context")
+    handoff_regime = handoff.get("market_regime_context") if isinstance(handoff, dict) else None
+    if isinstance(handoff_regime, dict):
+        candidates.append(handoff_regime.get("market"))
+        handoff_breadth = handoff_regime.get("market_breadth")
+        if isinstance(handoff_breadth, dict):
+            candidates.append(handoff_breadth.get("market"))
     return {
         normalized
         for candidate in candidates

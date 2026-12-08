@@ -1,6 +1,9 @@
+from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+
+import pytest
 
 from app.api.schemas.execution import PlaceOrderRequest
 from app.broker.base import (
@@ -114,13 +117,14 @@ def _live_sector() -> dict[str, object]:
     }
 
 
-def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadth(monkeypatch) -> None:
+@pytest.mark.parametrize("identity", ["top", "nested", "conflicting", "unknown"])
+def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadth(monkeypatch, identity) -> None:
     observed_at = "2026-11-05T00:59:30+00:00"
     buckets = {
         "upper_limit_count": 0, "advancers": 650, "unchanged": 25,
         "decliners": 230, "lower_limit_count": 0,
     }
-    converted = market_regime_context_from_market_snapshot({
+    payload = {
         "status": "ready", "as_of": observed_at, "missing_fields": [],
         "legs": {"index": {"status": "ready"}},
         "markets": {"kospi": {
@@ -145,12 +149,19 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
                 },
             },
         }},
-    }, fetched_at=CHECKED_AT)
+    }
+    if identity != "unknown":
+        payload["markets"]["kosdaq"] = deepcopy(payload["markets"]["kospi"])
+        payload["markets"]["kosdaq"]["label"] = "KOSDAQ"
+    converted = market_regime_context_from_market_snapshot(payload, fetched_at=CHECKED_AT)
     monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context", lambda **_kwargs: converted)
 
     def current_sector(**kwargs):
         sector = _live_sector()
         sector["sector_context"]["observed_at"] = kwargs["now"].isoformat()
+        if identity in {"nested", "conflicting"}:
+            sector["sector_context"]["market"] = "KOSDAQ"
+            sector["sector_identity"]["market"] = "KOSDAQ"
         return sector
 
     monkeypatch.setattr(broker_orders, "load_cached_live_sector_regime_context", current_sector)
@@ -158,13 +169,28 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
         broker_orders, "enrich_account_context_with_live_sector_identity",
         lambda **kwargs: {**kwargs["account_context"], "sector_mapping_complete": True},
     )
+    item = _plan_item()
+    if identity != "top":
+        item.risk_context = {
+            "market": "KOSPI" if identity == "conflicting" else "KRX",
+            "decider_handoff_context": {"market_regime_context": {
+                "market": "unknown" if identity == "unknown" else "KOSDAQ",
+            }},
+        }
+    original_risk = deepcopy(item.risk_context)
     common = {
-        "settings": _settings(), "command": _command(), "plan_item": _plan_item(),
+        "settings": _settings(), "command": _command(), "plan_item": item,
         "market_evidence": None, "snapshot": _snapshot(), "snapshot_error": None,
     }
-    assert broker_orders._evaluate_final_market_regime_boundary(
+    result = broker_orders._evaluate_final_market_regime_boundary(
         **common, evaluated_at=CHECKED_AT,
-    ) is None
+    )
+    assert item.risk_context == original_risk
+    if identity in {"conflicting", "unknown"}:
+        assert result[0] == "market_regime_final_evidence_unavailable"
+        assert result[1] == "final broker boundary cannot prove current breadth for the target KRX market"
+        return
+    assert result is None
     expired = broker_orders._evaluate_final_market_regime_boundary(
         **common, evaluated_at=CHECKED_AT + timedelta(seconds=361),
     )
