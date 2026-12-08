@@ -49,6 +49,10 @@ RISK_OFF_EXPIRABLE_STATUSES = tuple(
 ADJUSTMENT_KEY = "hourly_plan_action"
 SOURCE = "hourly_runtime_check"
 MAX_MUTATIONS_PER_RUN = 20
+# Keep public transition names while fitting the runtime audit action column.
+RUNTIME_EVENT_ACTION_ALIASES = {
+    "hourly_market_observation_recorded": "hourly_market_observed",
+}
 _SEOUL = ZoneInfo("Asia/Seoul")
 
 
@@ -606,7 +610,7 @@ def _transition_hourly_risk_off_fence_session(
     db.add(
         RuntimeControlEvent(
             runtime_control_state_id=state.id,
-            action=event_type,
+            action=RUNTIME_EVENT_ACTION_ALIASES.get(event_type, event_type),
             outcome="applied",
             source=SOURCE,
             reason=", ".join(risk_reasons) or None,
@@ -728,7 +732,7 @@ def _transition_hourly_risk_off_fence_sqlite(
             (
                 str(uuid4()),
                 RUNTIME_CONTROL_ID,
-                event_type,
+                RUNTIME_EVENT_ACTION_ALIASES.get(event_type, event_type),
                 "applied",
                 None,
                 SOURCE,
