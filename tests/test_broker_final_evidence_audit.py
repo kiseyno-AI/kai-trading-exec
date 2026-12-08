@@ -1,0 +1,213 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+import json
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import select
+
+from app.api.schemas.execution import PlaceOrderRequest
+from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError, BrokerConfig, BrokerLiveMarketContext
+from app.core.config import Settings
+from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit
+from app.services import broker_orders
+from test_broker_auth import (
+    StubBrokerAdapter, _bound_kis_item_payloads, build_order_placement,
+    build_test_app, build_token_grant,
+)
+
+
+NOW = datetime(2026, 9, 9, 1, 0, tzinfo=UTC)
+SECRET = "do-not-store-account-and-bearer-secret"
+
+
+def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False):
+    class Adapter(StubBrokerAdapter):
+        def get_live_market_context(self, _token, **kwargs):
+            return BrokerLiveMarketContext(
+                symbol=kwargs["symbol"], exchange="KRX", observed_at=NOW,
+                bid=Decimal("71000"), ask=Decimal("71010"),
+                normal_ordering_available=True, freshness_source="kis_exchange_orderbook_time",
+            )
+
+        def get_intraday_liquidity_snapshot(self, *args, **kwargs):
+            if evidence == "fetch_failure":
+                self.intraday_liquidity_calls.append((kwargs["symbol"], kwargs["exchange"], kwargs["reference_at"]))
+                raise BrokerAdapterError(SECRET, code="EGW00123", status_code=503)
+            snapshot = super().get_intraday_liquidity_snapshot(*args, **kwargs)
+            if evidence == "missing":
+                return None
+            return replace(
+                snapshot, observed_at=NOW - timedelta(seconds=61 if evidence == "stale" else 0),
+                turnover=Decimal("3396000000"),
+                symbol="000660" if evidence == "symbol" else snapshot.symbol,
+                exchange="KOSPI" if evidence == "exchange" else snapshot.exchange,
+                freshness_source="untrusted_time" if evidence == "provenance" else snapshot.freshness_source,
+                payload={**snapshot.payload, "app_secret": SECRET, "account_number": SECRET},
+            )
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'final-audit.db'}", runtime_mode="live",
+        automation_enabled=False, domestic_order_session_routing_enabled=False,
+        kis_app_key="live-key", kis_app_secret="live-secret", kis_account_number="12345678",
+        account_drawdown_recovery_scope_secret="test-stable-route-secret-at-least-32-bytes",
+        account_drawdown_gate_enabled=False,
+        market_context_enabled=sector_failure == "actual",
+        market_regime_guard_enabled=sector_failure == "actual",
+        market_context_base_url="http://core.invalid" if sector_failure == "actual" else None,
+    )
+    adapter = Adapter(config=BrokerConfig(provider="kis", mode="live", configured=True,
+                                         api_base_url="https://broker.invalid"),
+                      token_grant=build_token_grant(), order_placement=build_order_placement(broker_order_id="audit-broker"))
+    adapter.account_snapshot = BrokerAccountSnapshot(
+        observed_at=NOW, source="test:account", holdings=[], open_orders=[],
+        holdings_complete=True, open_orders_complete=True,
+        available_cash=Decimal("10000000"), total_asset_value=Decimal("10000000"),
+        previous_total_asset_value=Decimal("10000000"),
+    )
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    assert TestClient(app).post("/controls/resume", json={"actor": "ops", "source": "test", "reason": "audit"}).status_code == 200
+    monkeypatch.setattr(broker_orders, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", lambda **_kwargs: NOW)
+    if sector_failure == "actual":
+        sector = {
+            "source": "kai-trading-core:/market/live-sector-projection",
+            "symbol": "005930", "market": "KOSPI", "market_date": NOW.date().isoformat(),
+            "observed_at": (NOW - timedelta(seconds=361)).isoformat(),
+            "sector_name": "test-sector", "relative_return_pct": "1.2",
+        }
+        cached_sector = {"sector_context_status": "ready", "sector_context_reason": None,
+                         "sector_context_fetched_at": NOW.isoformat(), "sector_context": sector,
+                         "market_regime_context": {"sector_context": sector}}
+        for name in ("load_live_market_regime_context", "load_cached_live_market_regime_context"):
+            monkeypatch.setattr(broker_orders, name, lambda **_kwargs: {"market_context_status": "ready"})
+        for name in ("load_live_sector_regime_context", "load_cached_live_sector_regime_context"):
+            monkeypatch.setattr(broker_orders, name, lambda **_kwargs: cached_sector)
+    elif sector_failure:
+        monkeypatch.setattr(broker_orders, "_evaluate_final_market_regime_boundary", lambda **_kwargs: (
+            "market_regime_final_evidence_unavailable", "current sector evidence unavailable", {
+                "evaluated_at": NOW, "sector_context_status": "pending_current_session",
+                "sector_context_reason": "projection_pending", "sector_observed_at": NOW - timedelta(seconds=61),
+                "observation_age_seconds": Decimal("61"), "account_number": SECRET,
+            },
+        ))
+    with app.state.db_session_factory() as db:
+        risk, quantity = _bound_kis_item_payloads(
+            settings=settings, risk_context={"account_reference": "KIS:12345678-01",
+                "trigger_direction": "at_or_above", "chase_limit_price": "72000",
+                "target_price": "78000", "stop_price": "69000"},
+            quantity_policy={"kind": "shares", "quantity": 1},
+        )
+        item = ExecutionPlanItem(id="audit-item", plan_item_index=0, symbol="005930", side="buy",
+            intent="intraday_watch_buy", status="watch_buy_triggered", provider="kis", asset_class="stock",
+            decision_agent_name="signal-decider", source_plan_item_id="audit-source", trigger_price=Decimal("70000"),
+            quantity_policy=quantity, risk_context=risk, source_market_date=NOW.date() - timedelta(days=1))
+        db.add(ExecutionPlan(external_plan_id="audit-plan", source="test", market_date=NOW.date(),
+                             mode="live", status="accepted", items=[item]))
+        db.commit()
+        result = broker_orders.place_broker_order(
+            settings=settings, db=db, adapter=adapter, command=PlaceOrderRequest(
+                idempotency_key="audit-order", execution_plan_item_id=item.id, provider="kis", asset_class="stock",
+                symbol="005930", side="buy", quantity=1, order_type="limit", limit_price=Decimal("71010"),
+                time_in_force="day", exchange="KRX"),
+            request_source="monitoring:intraday_target_stop_monitor", now=NOW, freshness_reference_at=NOW,
+        )
+    return app, engine, adapter, result
+
+
+@pytest.mark.parametrize("evidence", ["fetch_failure", "stale", "missing", "provenance", "symbol", "exchange"])
+def test_final_turnover_failure_is_persisted_without_changing_the_gate(tmp_path, monkeypatch, evidence):
+    app, engine, adapter, result = _place_case(tmp_path, monkeypatch, evidence=evidence)
+    assert result.status_code == 409
+    assert result.payload["block_reason"] == "live_buy_short_term_turnover_unavailable"
+    assert adapter.order_calls == []
+    assert len(adapter.intraday_liquidity_calls) == 1
+    with app.state.db_session_factory() as db:
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+        audit = event.payload["final_evidence"]["turnover"]
+        assert audit["valid"] is False
+        assert audit["max_age_seconds"] == 30
+        assert audit["evaluated_at"] == NOW.isoformat()
+        assert audit["expected_symbol"] == "005930"
+        assert audit["expected_exchange"] == "KRX"
+        if evidence == "fetch_failure":
+            assert audit["fetch"]["exception_type"] == "BrokerAdapterError"
+            assert audit["fetch"]["code"] == "EGW00123"
+            assert audit["fetch"]["status_code"] == 503
+        if evidence in {"missing", "fetch_failure"}:
+            assert audit["turnover"] is None
+            assert audit["observed_at"] is None
+        else:
+            assert audit["turnover"] == "3396000000"
+            assert audit["observed_at"] == (NOW - timedelta(seconds=61 if evidence == "stale" else 0)).isoformat()
+        if evidence == "stale":
+            assert audit["age_seconds"] == 61
+        if evidence == "symbol":
+            assert audit["observed_symbol"] == "000660"
+        if evidence == "exchange":
+            assert audit["observed_exchange"] == "KOSPI"
+        assert SECRET not in json.dumps(event.payload)
+        item_audit = db.scalars(select(ExecutionPlanItemAudit).where(
+            ExecutionPlanItemAudit.execution_plan_item_id == "audit-item")).all()
+        assert any(row.payload.get("final_evidence") == event.payload["final_evidence"] for row in item_audit)
+    engine.dispose()
+
+
+def test_final_sector_metrics_survive_database_reload(tmp_path, monkeypatch):
+    app, engine, adapter, result = _place_case(tmp_path, monkeypatch, sector_failure=True)
+    assert result.payload["block_reason"] == "market_regime_final_evidence_unavailable"
+    assert adapter.order_calls == []
+    engine.dispose()
+    with app.state.db_session_factory() as db:
+        order = db.scalar(select(BrokerOrder).where(BrokerOrder.idempotency_key == "audit-order"))
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.broker_order_pk == order.id,
+                                                       BrokerOrderEvent.event_type == "submission_blocked"))
+        audit = event.payload["final_evidence"]["market_regime"]
+        assert event.payload["final_evidence"]["turnover"]["valid"] is True
+        assert audit["sector_context_status"] == "pending_current_session"
+        assert audit["evaluated_at"] == NOW.isoformat()
+        assert SECRET not in json.dumps(audit)
+        assert order.response_metadata["final_evidence"] == event.payload["final_evidence"]
+    engine.dispose()
+
+
+def test_final_evidence_audit_keeps_successful_broker_behavior(tmp_path, monkeypatch):
+    _app, engine, adapter, result = _place_case(tmp_path, monkeypatch)
+    assert result.status_code == 201, result.payload
+    assert len(adapter.order_calls) == 1
+    assert len(adapter.intraday_liquidity_calls) == 1
+    engine.dispose()
+
+
+def test_actual_sector_guard_preserves_ready_but_expired_observation(tmp_path, monkeypatch):
+    app, engine, adapter, result = _place_case(tmp_path, monkeypatch, sector_failure="actual")
+    assert result.payload["block_reason"] == "market_regime_final_evidence_unavailable"
+    assert adapter.order_calls == []
+    engine.dispose()
+    with app.state.db_session_factory() as db:
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+        audit = event.payload["final_evidence"]["market_regime"]
+        assert audit["sector_context_status"] == "ready"
+        assert audit["sector_context_reason"] is None
+        assert audit["sector_observed_at"] == (NOW - timedelta(seconds=361)).isoformat()
+        assert audit["sector_context_fetched_at"] == NOW.isoformat()
+        assert audit["evaluated_at"] == NOW.isoformat()
+    engine.dispose()
+
+
+@pytest.mark.parametrize("evidence", ["valid", "stale"])
+def test_diagnostic_serialization_failure_preserves_submission_result(tmp_path, monkeypatch, evidence):
+    def broken_encoder(*_args, **_kwargs):
+        raise ValueError(SECRET)
+    monkeypatch.setattr(broker_orders, "jsonable_encoder", broken_encoder)
+    app, engine, adapter, result = _place_case(tmp_path, monkeypatch, evidence=evidence)
+    assert result.status_code == (201 if evidence == "valid" else 409)
+    assert len(adapter.order_calls) == (1 if evidence == "valid" else 0)
+    assert len(adapter.intraday_liquidity_calls) == 1
+    if evidence == "stale":
+        with app.state.db_session_factory() as db:
+            event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+            assert event.payload["final_evidence"] == {"diagnostics_error": "final_evidence_unavailable"}
+            assert SECRET not in json.dumps(event.payload)
+    engine.dispose()

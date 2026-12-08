@@ -9,10 +9,12 @@ from hashlib import sha256
 import hmac
 import json
 import logging
+import re
 from time import monotonic
 from typing import Iterator
 from zoneinfo import ZoneInfo
 
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import case, exists, func, or_, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -319,6 +321,7 @@ class AutomatedKisBuyMarketEvidence:
     is_domestic: bool
     liquidity_snapshot: BrokerIntradayLiquiditySnapshot | None = None
     failure: tuple[str, str] | None = None
+    liquidity_fetch_diagnostic: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -3121,12 +3124,14 @@ def _place_broker_order_serialized(
                 retryable_override=False,
                 permanent_rejection=True,
             )
+        market_evidence_diagnostics: dict[str, object] = {}
         market_evidence_failure = _automated_kis_buy_market_evidence_failure(
             settings=settings,
             command=routed_command,
             plan_item=plan_item,
             evidence=market_evidence,
             reference_at=final_market_reference_at,
+            diagnostics=market_evidence_diagnostics,
         )
         if market_evidence_failure is not None:
             block_reason, message = market_evidence_failure
@@ -3139,6 +3144,7 @@ def _place_broker_order_serialized(
                 control_state=control_state,
                 block_reason_override=block_reason,
                 message_override=message,
+                final_evidence=market_evidence_diagnostics,
                 retry_after_at_override=(
                     datetime.now(UTC)
                     + timedelta(
@@ -3737,6 +3743,7 @@ def _place_broker_order_serialized(
                 plan_item=plan_item,
                 evidence=market_evidence,
                 reference_at=final_market_reference_at,
+                diagnostics=market_evidence_diagnostics,
             )
             if market_evidence_failure is not None:
                 block_reason, message = market_evidence_failure
@@ -3749,6 +3756,7 @@ def _place_broker_order_serialized(
                     control_state=control_state,
                     block_reason_override=block_reason,
                     message_override=message,
+                    final_evidence=market_evidence_diagnostics,
                     retry_after_at_override=(
                         datetime.now(UTC)
                         + timedelta(
@@ -3781,6 +3789,7 @@ def _place_broker_order_serialized(
                     control_state=control_state,
                     block_reason_override=block_reason,
                     message_override=message,
+                    final_evidence={**market_evidence_diagnostics, "market_regime": metrics},
                     retry_after_at_override=(
                         datetime.now(UTC)
                         + timedelta(
@@ -4440,6 +4449,7 @@ def _place_broker_order_serialized(
                 plan_item=plan_item,
                 evidence=market_evidence,
                 reference_at=immediate_boundary_checked_at,
+                diagnostics=market_evidence_diagnostics,
             )
         )
         if immediate_market_evidence_failure is not None:
@@ -4453,6 +4463,7 @@ def _place_broker_order_serialized(
                 control_state=control_state,
                 block_reason_override=block_reason,
                 message_override=message,
+                final_evidence=market_evidence_diagnostics,
                 retry_after_at_override=(
                     datetime.now(UTC)
                     + timedelta(
@@ -4485,6 +4496,7 @@ def _place_broker_order_serialized(
                 control_state=control_state,
                 block_reason_override=block_reason,
                 message_override=message,
+                final_evidence={**market_evidence_diagnostics, "market_regime": metrics},
                 retry_after_at_override=(
                     datetime.now(UTC)
                     + timedelta(
@@ -5627,6 +5639,77 @@ def _transient_market_fence_restore_status(
     return "new_buy_retry_pending"
 
 
+def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]:
+    """Keep bounded public diagnostics; optional audit data must not fence orders."""
+    try:
+        allowed = {
+            "turnover": {
+                "valid", "turnover", "observed_at", "evaluated_at", "age_seconds",
+                "max_age_seconds", "max_future_skew_seconds", "source", "provider",
+                "endpoint", "tr_id", "fetch", "expected_symbol", "observed_symbol",
+                "expected_exchange", "observed_exchange",
+            },
+            "market_regime": {
+                "evaluated_at", "market_context_status", "market_context_stale_reason",
+                "market_context_as_of", "market_context_fetched_at", "sector_context_status",
+                "sector_context_reason", "sector_observed_at", "sector_context_fetched_at",
+                "sector_source", "sector_market_date", "sector_mapping_status",
+                "expected_market", "observed_market", "breadth_present", "reason_code",
+                "action", "posture", "submitted_quantity", "baseline_quantity", "adjusted_quantity",
+            },
+            "fetch": {"status", "exception_type", "code", "status_code"},
+        }
+        public_sources = {
+            "kis_exchange_intraday_minute_time", "kis",
+            "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice",
+            "kai-trading-core:/market/live-sector-projection",
+        }
+
+        def project(section: str, fields: dict[str, object]) -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key in allowed[section]:
+                if key not in fields:
+                    continue
+                scalar = fields[key]
+                if key == "fetch":
+                    result[key] = project("fetch", scalar) if isinstance(scalar, dict) else None
+                elif isinstance(scalar, Decimal) and not scalar.is_finite():
+                    result[key] = None
+                elif scalar is None or isinstance(scalar, (bool, int, float, Decimal)):
+                    result[key] = scalar
+                elif key in {"expected_symbol", "observed_symbol"}:
+                    result[key] = scalar if isinstance(scalar, str) and re.fullmatch(r"[0-9]{6}", scalar) else None
+                elif key in {"expected_exchange", "observed_exchange"}:
+                    result[key] = scalar if isinstance(scalar, str) and scalar in {"KRX", "KOSPI", "KOSDAQ", "NXT"} else None
+                elif key.endswith("_at") or key.endswith("_as_of") or key.endswith("_date"):
+                    if isinstance(scalar, datetime):
+                        result[key] = scalar.isoformat()
+                    elif isinstance(scalar, str):
+                        result[key] = datetime.fromisoformat(scalar).isoformat() if "T" in scalar else datetime.fromisoformat(scalar).date().isoformat()
+                    else:
+                        result[key] = None
+                elif isinstance(scalar, str):
+                    result[key] = (
+                        scalar if scalar in public_sources or re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,95}", scalar)
+                        else safe_broker_error_message(scalar)
+                    )
+                else:
+                    result[key] = None
+            return result
+
+        payload = {
+            key: project(key, fields)
+            for key, fields in value.items()
+            if key in {"turnover", "market_regime"} and isinstance(fields, dict)
+        }
+        encoded = jsonable_encoder(payload, custom_encoder={Decimal: str})
+        if len(json.dumps(encoded, allow_nan=False)) > 8192:
+            raise ValueError("audit budget exceeded")
+        return encoded
+    except Exception:
+        return {"diagnostics_error": "final_evidence_unavailable"}
+
+
 def _persist_runtime_safety_fence(
     *,
     settings: Settings,
@@ -5643,7 +5726,13 @@ def _persist_runtime_safety_fence(
     preserve_plan_item_status: bool = False,
     retryable_override: bool = True,
     permanent_rejection: bool = False,
+    final_evidence: dict[str, object] | None = None,
 ) -> PlaceBrokerOrderResult:
+    evidence_payload = (
+        {"final_evidence": _final_evidence_audit_payload(final_evidence)}
+        if final_evidence is not None
+        else {}
+    )
     observed_at = datetime.now(UTC)
     block_reason = (
         block_reason_override
@@ -5685,7 +5774,8 @@ def _persist_runtime_safety_fence(
     order.last_error_message = message
     order.last_error_retryable = retryable_override
     order.response_metadata = {
-        "runtime_safety_fence": runtime_safety_payload(control_state, settings=settings)
+        "runtime_safety_fence": runtime_safety_payload(control_state, settings=settings),
+        **evidence_payload,
     }
     order.raw_broker_payload = None
     request_metadata = dict(order.request_metadata or {})
@@ -5710,6 +5800,7 @@ def _persist_runtime_safety_fence(
                 "block_reason": block_reason,
                 "broker_call_started": False,
                 "safety": runtime_safety_payload(control_state, settings=settings),
+                **evidence_payload,
             },
             observed_at=observed_at,
         )
@@ -5733,6 +5824,7 @@ def _persist_runtime_safety_fence(
                     "broker_call_started": False,
                     "transient_market_filter_fence": True,
                     "restored_status": restored_status,
+                    **evidence_payload,
                 },
             )
         elif not preserve_plan_item_status:
@@ -5747,6 +5839,7 @@ def _persist_runtime_safety_fence(
                     "idempotency_key": order.idempotency_key,
                     "block_reason": block_reason,
                     "broker_call_started": False,
+                    **evidence_payload,
                 },
             )
     db.commit()
@@ -7273,13 +7366,16 @@ def _load_automated_kis_buy_market_evidence(
             ),
         )
     liquidity_snapshot: BrokerIntradayLiquiditySnapshot | None = None
+    liquidity_fetch_diagnostic: dict[str, object] = {"status": "not_requested"}
     if (
         is_domestic
         and plan_item is not None
         and is_short_term_watch_buy_intent(plan_item.intent)
     ):
         liquidity_getter = getattr(adapter, "get_intraday_liquidity_snapshot", None)
+        liquidity_fetch_diagnostic = {"status": "unsupported"}
         if callable(liquidity_getter):
+            liquidity_fetch_diagnostic = {"status": "missing"}
             try:
                 candidate_snapshot = liquidity_getter(
                     access_token,
@@ -7287,14 +7383,27 @@ def _load_automated_kis_buy_market_evidence(
                     exchange=exchange,
                     reference_at=reference_at,
                 )
-            except Exception:
+            except Exception as exc:
                 candidate_snapshot = None
+                try:
+                    code = getattr(exc, "code", None)
+                    status_code = getattr(exc, "status_code", None)
+                    liquidity_fetch_diagnostic = {
+                        "status": "fetch_failed",
+                        "exception_type": type(exc).__name__[:96],
+                        "code": safe_broker_error_code(code, provider="kis") if isinstance(code, str) else None,
+                        "status_code": status_code if type(status_code) is int and 100 <= status_code <= 599 else None,
+                    }
+                except Exception:
+                    liquidity_fetch_diagnostic = {"status": "diagnostics_error"}
             if isinstance(candidate_snapshot, BrokerIntradayLiquiditySnapshot):
                 liquidity_snapshot = candidate_snapshot
+                liquidity_fetch_diagnostic = {"status": "received"}
     return AutomatedKisBuyMarketEvidence(
         context=context,
         is_domestic=is_domestic,
         liquidity_snapshot=liquidity_snapshot,
+        liquidity_fetch_diagnostic=liquidity_fetch_diagnostic,
     )
 
 
@@ -7728,7 +7837,10 @@ def _automated_kis_buy_market_evidence_failure(
     plan_item: ExecutionPlanItem | None,
     evidence: AutomatedKisBuyMarketEvidence | None,
     reference_at: datetime,
+    diagnostics: dict[str, object] | None = None,
 ) -> tuple[str, str] | None:
+    if diagnostics is not None:
+        diagnostics.clear()
     if evidence is None:
         return None
     if evidence.failure is not None:
@@ -7926,12 +8038,37 @@ def _automated_kis_buy_market_evidence_failure(
                 f"live_buy_{economics.reason}",
                 "automated KIS buy failed deterministic final execution economics",
             )
+        proof_diagnostics: dict[str, object] = {}
         delegated_market_context = _broker_delegated_gate_market_context(
             settings=settings,
             evaluated_at=evaluated_at,
             plan_item=plan_item,
             liquidity_snapshot=evidence.liquidity_snapshot,
+            diagnostics=proof_diagnostics if diagnostics is not None else None,
         )
+        if diagnostics is not None:
+            try:
+                liquidity = evidence.liquidity_snapshot
+                raw_payload = liquidity.payload if liquidity is not None and isinstance(liquidity.payload, dict) else {}
+                observed_at = liquidity.observed_at if liquidity is not None else None
+                aware_observed_at = observed_at if isinstance(observed_at, datetime) and observed_at.tzinfo is not None and observed_at.utcoffset() is not None else None
+                diagnostics["turnover"] = {
+                    **proof_diagnostics,
+                    "valid": delegated_market_context["field_freshness"]["turnover"]["valid"],
+                    "turnover": liquidity.turnover if liquidity is not None else None,
+                    "observed_at": observed_at,
+                    "evaluated_at": evaluated_at,
+                    "age_seconds": (evaluated_at - aware_observed_at).total_seconds() if aware_observed_at is not None else None,
+                    "max_age_seconds": settings.monitoring_max_quote_age_seconds,
+                    "max_future_skew_seconds": settings.monitoring_max_quote_future_skew_seconds,
+                    "source": liquidity.freshness_source if liquidity is not None else None,
+                    "provider": raw_payload.get("provider"),
+                    "endpoint": raw_payload.get("endpoint"),
+                    "tr_id": raw_payload.get("tr_id"),
+                    "fetch": evidence.liquidity_fetch_diagnostic,
+                }
+            except Exception:
+                diagnostics["turnover"] = {"fetch": {"status": "diagnostics_error"}}
         if plan_item is not None and is_short_term_watch_buy_intent(plan_item.intent):
             live_turnover = trusted_live_market_decimal(
                 delegated_market_context,
@@ -8139,6 +8276,7 @@ def _broker_delegated_gate_market_context(
     evaluated_at: datetime,
     plan_item: ExecutionPlanItem | None,
     liquidity_snapshot: BrokerIntradayLiquiditySnapshot | None = None,
+    diagnostics: dict[str, object] | None = None,
 ) -> dict[str, object]:
     snapshot = liquidity_snapshot
     payload = snapshot.payload if isinstance(snapshot, BrokerIntradayLiquiditySnapshot) and isinstance(snapshot.payload, dict) else {}
@@ -8183,6 +8321,17 @@ def _broker_delegated_gate_market_context(
         - timedelta(seconds=settings.monitoring_max_quote_age_seconds)
     )
     turnover = snapshot.turnover if valid_proof and snapshot is not None else None
+    if diagnostics is not None:
+        try:
+            diagnostics.update({
+                "expected_symbol": plan_item.symbol if plan_item is not None else None,
+                "observed_symbol": snapshot.symbol if snapshot is not None else None,
+                "expected_exchange": expected_exchange,
+                "observed_exchange": snapshot.exchange if snapshot is not None else None,
+            })
+        except Exception:
+            diagnostics["observed_symbol"] = None
+            diagnostics["observed_exchange"] = None
     return {
         "live_execution_context_available": True,
         "turnover": turnover,
@@ -10584,6 +10733,8 @@ def _evaluate_final_market_regime_boundary(
                 "market_context_stale_reason": cached_live.get(
                     "market_context_stale_reason"
                 ),
+                "market_context_as_of": cached_live.get("market_context_as_of"),
+                "market_context_fetched_at": cached_live.get("market_context_fetched_at"),
                 "evaluated_at": evaluated_at.isoformat(),
             },
         )
@@ -10621,6 +10772,19 @@ def _evaluate_final_market_regime_boundary(
                 "symbol": command.symbol,
                 "sector_context_status": sector_status,
                 "sector_context_reason": cached_sector.get("sector_context_reason"),
+                "sector_observed_at": (
+                    selected_sector.get("observed_at")
+                    if isinstance(selected_sector, dict) else None
+                ),
+                "sector_source": (
+                    selected_sector.get("source")
+                    if isinstance(selected_sector, dict) else None
+                ),
+                "sector_market_date": (
+                    selected_sector.get("market_date")
+                    if isinstance(selected_sector, dict) else None
+                ),
+                "sector_context_fetched_at": cached_sector.get("sector_context_fetched_at"),
                 "evaluated_at": evaluated_at.isoformat(),
             },
         )
