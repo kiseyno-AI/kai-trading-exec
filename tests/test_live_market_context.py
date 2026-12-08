@@ -1260,6 +1260,16 @@ def test_live_sector_projection_ready_is_cached_and_final_boundary_readable(
     assert loaded["sector_identity"]["sector_name"] == "반도체"
     assert loaded["sector_context"]["relative_return_pct"] == 0.7
     assert cached["sector_context"] == loaded["sector_context"]
+    diagnostics: dict[str, object] = {}
+    with_diagnostics = load_cached_live_sector_regime_context(
+        settings=settings, symbol="005930", source_market_date="2026-11-04",
+        now=checked_at, diagnostics=diagnostics,
+    )
+    assert with_diagnostics == cached
+    assert diagnostics["sector_cache_loaded_at"] == checked_at.isoformat()
+    assert diagnostics["sector_context_fetched_at"] == checked_at.isoformat()
+    assert diagnostics["sector_observed_at"] == loaded["sector_context"]["observed_at"]
+    assert calls == [("005930", date(2026, 11, 4))]
 
 
 def test_pending_sector_projection_keeps_verified_identity_but_never_performance(

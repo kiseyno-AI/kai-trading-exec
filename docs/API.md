@@ -992,6 +992,28 @@ call. A new transaction then reacquires the account advisory lock and order-row
 lock and revalidates runtime, plan or intent, identity, route, protective-stop,
 and market-freshness authority before submission.
 
+Final turnover or market/sector evidence fences also persist an optional
+`final_evidence` object in order `response_metadata`, the `submission_blocked`
+order event, and the plan-item status audit. `turnover` records the evaluated and
+observed times, raw public turnover value, validation result, configured age
+limits, expected/observed symbol and venue, and provider/endpoint/TR identifier.
+Its `fetch` records only a bounded status, exception class, safe provider code,
+and HTTP status; exception messages and raw provider/account payloads are omitted.
+Known public provenance, context statuses, and producer reason codes remain readable;
+unknown context strings are stored only as correlation digests.
+`market_regime` retains the final failure's status/reason and available observation
+and cache timestamps, including a sector that was cached as ready but expired at
+submission. Expired raw cache values are diagnostic only; usable authority is
+unchanged. `sector_cache_loaded_at` and legacy `sector_context_fetched_at` retain
+the original pre-HTTP reference timestamp, not a post-response wire receipt or
+the final check's clock. Cache age/TTL and original cached status are separate
+from the final unavailable status. Missing cache timestamps remain `null`.
+Diagnostics survive database
+reload and do not alter the existing validation criteria, quote age limits,
+retry behavior, or broker calls. Optional diagnostic encoding failures produce
+`{"diagnostics_error":"final_evidence_unavailable"}` while retaining the original
+submission outcome.
+
 ### `GET /executions`
 List stored execution fills for the active runtime mode.
 Current readback includes `source_identity` when the fill is tied to a broker order created from an accepted execution-plan item.

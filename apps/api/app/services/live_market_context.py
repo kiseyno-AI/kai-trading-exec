@@ -229,9 +229,12 @@ def load_cached_live_sector_regime_context(
     symbol: str,
     source_market_date: date | str | None,
     now: datetime | None = None,
+    diagnostics: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Read current cached sector authority without network I/O."""
+    """Read current authority; optional original-cache diagnostics never authorize it."""
 
+    if diagnostics is not None:
+        diagnostics.clear()
     checked_at = _aware_checked_at(now or datetime.now(UTC))
     normalized_symbol = _normalize_symbol(symbol)
     normalized_source_date = _date_value(source_market_date)
@@ -251,6 +254,7 @@ def load_cached_live_sector_regime_context(
         settings=settings,
         cache_key=cache_key,
         checked_at=checked_at,
+        diagnostics=diagnostics,
     )
     if cached is not None:
         return cached
@@ -872,6 +876,7 @@ def _load_cached_sector_context(
     settings: Settings,
     cache_key: tuple[object, ...],
     checked_at: datetime,
+    diagnostics: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     with _SECTOR_CACHE_LOCK:
         entry = _SECTOR_CACHE.get(cache_key)
@@ -879,10 +884,39 @@ def _load_cached_sector_context(
             return None
         loaded_at = entry.get("loaded_at")
         context = entry.get("context")
+        if diagnostics is not None:
+            try:
+                raw_context = context if isinstance(context, dict) else {}
+                raw_sector = raw_context.get("sector_context")
+                raw_sector = raw_sector if isinstance(raw_sector, dict) else {}
+                # fetched_at/loaded_at retain the original pre-HTTP checked_at,
+                # not a post-response wire receipt or this read's clock.
+                fields = {
+                    "sector_context_fetched_at": raw_context.get("sector_context_fetched_at"),
+                    "sector_cache_loaded_at": loaded_at,
+                    "sector_cached_context_status": raw_context.get("sector_context_status"),
+                    "sector_observed_at": raw_sector.get("observed_at"),
+                    "sector_source": raw_sector.get("source"),
+                    "sector_market_date": raw_sector.get("market_date"),
+                }
+                diagnostics.update({
+                    key: value.isoformat() if isinstance(value, datetime) else value if isinstance(value, str) else None
+                    for key, value in fields.items()
+                })
+            except Exception:
+                diagnostics["sector_cache_diagnostics_error"] = True
         if not isinstance(loaded_at, datetime) or not isinstance(context, dict):
             return None
         age = checked_at - loaded_at
         ttl = timedelta(seconds=int(settings.market_context_cache_ttl_seconds))
+        if diagnostics is not None:
+            try:
+                diagnostics.update({
+                    "sector_cache_age_seconds": age.total_seconds(),
+                    "sector_cache_max_age_seconds": ttl.total_seconds(),
+                })
+            except Exception:
+                diagnostics["sector_cache_diagnostics_error"] = True
         if age < timedelta(0) or age >= ttl:
             return None
         status = str(context.get("sector_context_status") or "").strip().lower()
