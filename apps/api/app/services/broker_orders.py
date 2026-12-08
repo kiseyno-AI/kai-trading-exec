@@ -5654,6 +5654,8 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
                 "market_context_as_of", "market_context_fetched_at", "sector_context_status",
                 "sector_context_reason", "sector_observed_at", "sector_context_fetched_at",
                 "sector_source", "sector_market_date", "sector_mapping_status",
+                "sector_cache_loaded_at", "sector_cached_context_status", "sector_cache_age_seconds",
+                "sector_cache_max_age_seconds", "sector_cache_diagnostics_error",
                 "expected_market", "observed_market", "breadth_present", "reason_code",
                 "action", "posture", "submitted_quantity", "baseline_quantity", "adjusted_quantity",
             },
@@ -5669,6 +5671,7 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
             "sector_source": {"kai-trading-core:/market/live-sector-projection"},
             "market_context_status": {"ready", "partial", "stale", "unavailable"},
             "sector_context_status": {"ready", "pending_current_session", "unavailable"},
+            "sector_cached_context_status": {"ready", "pending_current_session", "unavailable"},
             "sector_mapping_status": {"ready", "incomplete", "unavailable"},
             "sector_context_reason": {
                 "final_boundary_cached_sector_identity_missing", "final_boundary_cached_sector_evidence_unavailable",
@@ -10777,11 +10780,13 @@ def _evaluate_final_market_regime_boundary(
         plan_item.quantity_policy,
     )
     context = merge_live_market_regime_context(base_context, cached_live)
+    sector_cache_diagnostics: dict[str, object] = {}
     cached_sector = load_cached_live_sector_regime_context(
         settings=settings,
         symbol=command.symbol,
         source_market_date=plan_item.source_market_date,
         now=evaluated_at,
+        diagnostics=sector_cache_diagnostics,
     )
     context = merge_live_sector_regime_context(context, cached_sector)
     sector_status = str(
@@ -10805,19 +10810,15 @@ def _evaluate_final_market_regime_boundary(
                 "symbol": command.symbol,
                 "sector_context_status": sector_status,
                 "sector_context_reason": cached_sector.get("sector_context_reason"),
-                "sector_observed_at": (
-                    selected_sector.get("observed_at")
-                    if isinstance(selected_sector, dict) else None
-                ),
-                "sector_source": (
-                    selected_sector.get("source")
-                    if isinstance(selected_sector, dict) else None
-                ),
-                "sector_market_date": (
-                    selected_sector.get("market_date")
-                    if isinstance(selected_sector, dict) else None
-                ),
-                "sector_context_fetched_at": cached_sector.get("sector_context_fetched_at"),
+                "sector_observed_at": sector_cache_diagnostics.get("sector_observed_at"),
+                "sector_source": sector_cache_diagnostics.get("sector_source"),
+                "sector_market_date": sector_cache_diagnostics.get("sector_market_date"),
+                "sector_context_fetched_at": sector_cache_diagnostics.get("sector_context_fetched_at"),
+                "sector_cache_loaded_at": sector_cache_diagnostics.get("sector_cache_loaded_at"),
+                "sector_cached_context_status": sector_cache_diagnostics.get("sector_cached_context_status"),
+                "sector_cache_age_seconds": sector_cache_diagnostics.get("sector_cache_age_seconds"),
+                "sector_cache_max_age_seconds": sector_cache_diagnostics.get("sector_cache_max_age_seconds"),
+                "sector_cache_diagnostics_error": sector_cache_diagnostics.get("sector_cache_diagnostics_error"),
                 "evaluated_at": evaluated_at.isoformat(),
             },
         )

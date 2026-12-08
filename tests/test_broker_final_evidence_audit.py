@@ -11,12 +11,13 @@ from app.api.schemas.execution import PlaceOrderRequest
 from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError, BrokerConfig, BrokerLiveMarketContext
 from app.core.config import Settings
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit
-from app.services import broker_orders
+from app.services import broker_orders, live_market_context
 from app.services.live_market_context import live_sector_regime_context_from_projection, market_regime_context_from_market_snapshot
 from test_broker_auth import (
     StubBrokerAdapter, _bound_kis_item_payloads, build_order_placement,
     build_test_app, build_token_grant,
 )
+from test_live_market_context import _live_sector_projection
 
 
 NOW = datetime(2026, 9, 9, 1, 0, tzinfo=UTC)
@@ -25,7 +26,8 @@ PROVENANCE_SECRET = "SENSITIVE_PROVIDER_ECHO_123"
 NUMERIC_SECRET = 81234567
 
 
-def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False, context_reason=None):
+def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False, context_reason=None,
+                cache_age=61, cache_ttl=60):
     class Adapter(StubBrokerAdapter):
         def get_live_market_context(self, _token, **kwargs):
             return BrokerLiveMarketContext(
@@ -54,7 +56,7 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
                              "tr_id": NUMERIC_SECRET} if evidence == "numeric_provenance" else {})},
             )
 
-    real_boundary = sector_failure in {"actual", "projection", "market_projection"}
+    real_boundary = sector_failure in {"cache_expired", "cache_missing", "projection", "market_projection"}
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'final-audit.db'}", runtime_mode="live",
         automation_enabled=False, domestic_order_session_routing_enabled=False,
@@ -64,6 +66,7 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
         market_context_enabled=real_boundary,
         market_regime_guard_enabled=real_boundary,
         market_context_base_url="http://core.invalid" if real_boundary else None,
+        market_context_cache_ttl_seconds=cache_ttl,
     )
     adapter = Adapter(config=BrokerConfig(provider="kis", mode="live", configured=True,
                                          api_base_url="https://broker.invalid"),
@@ -103,8 +106,39 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
         )
         for name in ("load_live_market_regime_context", "load_cached_live_market_regime_context"):
             monkeypatch.setattr(broker_orders, name, lambda **_kwargs: cached_market)
-        for name in ("load_live_sector_regime_context", "load_cached_live_sector_regime_context"):
-            monkeypatch.setattr(broker_orders, name, lambda **_kwargs: cached_sector)
+        if sector_failure in {"cache_expired", "cache_missing"}:
+            monkeypatch.setattr(live_market_context, "_SECTOR_CACHE", {})
+            fetched_at = NOW - timedelta(seconds=cache_age)
+            payload = _live_sector_projection(observed_at=fetched_at.isoformat())
+            payload["market_date"] = NOW.date().isoformat()
+            payload["source_market_date"] = (NOW.date() - timedelta(days=1)).isoformat()
+            payload["sector_identity"]["mapping_date"] = payload["source_market_date"]
+            payload["sector_identity"]["captured_at"] = (NOW - timedelta(days=1)).isoformat()
+            adapter.audit_sector_fetch_calls = []
+
+            def fetch_sector(**_kwargs):
+                adapter.audit_sector_fetch_calls.append(True)
+                return payload
+
+            monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fetch_sector)
+            loaded = live_market_context.load_live_sector_regime_context(
+                settings=settings, symbol="005930", source_market_date=payload["source_market_date"], now=fetched_at,
+            )
+            assert loaded["sector_context_status"] == "ready"
+            original_warm = broker_orders._warm_final_market_regime_sector_context
+
+            def earlier_warm(**kwargs):
+                # Model warming before the final locked check advances the clock.
+                if sector_failure == "cache_missing":
+                    with live_market_context._SECTOR_CACHE_LOCK:
+                        live_market_context._SECTOR_CACHE.clear()
+                    return
+                original_warm(**{**kwargs, "evaluated_at": fetched_at})
+
+            monkeypatch.setattr(broker_orders, "_warm_final_market_regime_sector_context", earlier_warm)
+        else:
+            for name in ("load_live_sector_regime_context", "load_cached_live_sector_regime_context"):
+                monkeypatch.setattr(broker_orders, name, lambda **_kwargs: cached_sector)
     elif sector_failure:
         monkeypatch.setattr(broker_orders, "_evaluate_final_market_regime_boundary", lambda **_kwargs: (
             "market_regime_final_evidence_unavailable", "current sector evidence unavailable", {
@@ -209,19 +243,46 @@ def test_final_evidence_audit_keeps_successful_broker_behavior(tmp_path, monkeyp
     engine.dispose()
 
 
-def test_actual_sector_guard_preserves_ready_but_expired_observation(tmp_path, monkeypatch):
-    app, engine, adapter, result = _place_case(tmp_path, monkeypatch, sector_failure="actual")
+@pytest.mark.parametrize("cache_age,cache_ttl", [(61, 60), (361, 600)])
+def test_actual_expired_sector_cache_preserves_original_evidence(tmp_path, monkeypatch, cache_age, cache_ttl):
+    app, engine, adapter, result = _place_case(
+        tmp_path, monkeypatch, sector_failure="cache_expired", cache_age=cache_age, cache_ttl=cache_ttl,
+    )
     assert result.payload["block_reason"] == "market_regime_final_evidence_unavailable"
     assert adapter.order_calls == []
+    assert adapter.audit_sector_fetch_calls == [True]
     engine.dispose()
     with app.state.db_session_factory() as db:
         event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
         audit = event.payload["final_evidence"]["market_regime"]
-        assert audit["sector_context_status"] == "ready"
-        assert audit["sector_context_reason"] is None
-        assert audit["sector_observed_at"] == (NOW - timedelta(seconds=361)).isoformat()
-        assert audit["sector_context_fetched_at"] == NOW.isoformat()
+        assert audit["sector_context_status"] == "unavailable"
+        assert audit["sector_context_reason"] == "final_boundary_cached_sector_evidence_unavailable"
+        assert audit["sector_observed_at"] == (NOW - timedelta(seconds=cache_age)).isoformat()
+        assert audit["sector_context_fetched_at"] == (NOW - timedelta(seconds=cache_age)).isoformat()
+        assert audit["sector_cache_loaded_at"] == (NOW - timedelta(seconds=cache_age)).isoformat()
+        assert audit["sector_cache_age_seconds"] == cache_age
+        assert audit["sector_cache_max_age_seconds"] == cache_ttl
+        assert audit["sector_cached_context_status"] == "ready"
+        assert audit["sector_source"] == "kai-trading-core:/market/live-sector-projection"
+        assert audit["sector_market_date"] == NOW.date().isoformat()
         assert audit["evaluated_at"] == NOW.isoformat()
+    engine.dispose()
+
+
+def test_actual_missing_sector_cache_has_no_synthetic_fetch_time(tmp_path, monkeypatch):
+    app, engine, adapter, result = _place_case(tmp_path, monkeypatch, sector_failure="cache_missing")
+    assert result.payload["block_reason"] == "market_regime_final_evidence_unavailable"
+    assert adapter.order_calls == []
+    assert adapter.audit_sector_fetch_calls == [True]
+    engine.dispose()
+    with app.state.db_session_factory() as db:
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+        audit = event.payload["final_evidence"]["market_regime"]
+        assert audit["sector_context_status"] == "unavailable"
+        assert audit["sector_observed_at"] is None
+        assert audit["sector_context_fetched_at"] is None
+        assert audit["sector_cache_loaded_at"] is None
+        assert audit["sector_cache_age_seconds"] is None
     engine.dispose()
 
 

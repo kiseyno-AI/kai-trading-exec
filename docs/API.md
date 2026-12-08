@@ -1003,7 +1003,12 @@ Known public provenance, context statuses, and producer reason codes remain read
 unknown context strings are stored only as correlation digests.
 `market_regime` retains the final failure's status/reason and available observation
 and cache timestamps, including a sector that was cached as ready but expired at
-submission. Missing observations remain `null`. Diagnostics survive database
+submission. Expired raw cache values are diagnostic only; usable authority is
+unchanged. `sector_cache_loaded_at` and legacy `sector_context_fetched_at` retain
+the original pre-HTTP reference timestamp, not a post-response wire receipt or
+the final check's clock. Cache age/TTL and original cached status are separate
+from the final unavailable status. Missing cache timestamps remain `null`.
+Diagnostics survive database
 reload and do not alter the existing validation criteria, quote age limits,
 retry behavior, or broker calls. Optional diagnostic encoding failures produce
 `{"diagnostics_error":"final_evidence_unavailable"}` while retaining the original
