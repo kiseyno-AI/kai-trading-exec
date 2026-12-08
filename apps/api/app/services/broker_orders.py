@@ -5659,10 +5659,12 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
             },
             "fetch": {"status", "exception_type", "code", "status_code"},
         }
-        public_sources = {
-            "kis_exchange_intraday_minute_time", "kis",
-            "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice",
-            "kai-trading-core:/market/live-sector-projection",
+        public_provenance = {
+            "source": {"kis_exchange_intraday_minute_time", "transport_received_at_untrusted"},
+            "provider": {"kis"},
+            "endpoint": {"/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice"},
+            "tr_id": {"FHKST03010200"},
+            "sector_source": {"kai-trading-core:/market/live-sector-projection"},
         }
 
         def project(section: str, fields: dict[str, object]) -> dict[str, object]:
@@ -5681,6 +5683,8 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
                     result[key] = scalar if isinstance(scalar, str) and re.fullmatch(r"[0-9]{6}", scalar) else None
                 elif key in {"expected_exchange", "observed_exchange"}:
                     result[key] = scalar if isinstance(scalar, str) and scalar in {"KRX", "KOSPI", "KOSDAQ", "NXT"} else None
+                elif key in public_provenance and isinstance(scalar, str):
+                    result[key] = scalar if scalar in public_provenance[key] else safe_broker_error_message(scalar)
                 elif key.endswith("_at") or key.endswith("_as_of") or key.endswith("_date"):
                     if isinstance(scalar, datetime):
                         result[key] = scalar.isoformat()
@@ -5690,7 +5694,7 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
                         result[key] = None
                 elif isinstance(scalar, str):
                     result[key] = (
-                        scalar if scalar in public_sources or re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,95}", scalar)
+                        scalar if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,95}", scalar)
                         else safe_broker_error_message(scalar)
                     )
                 else:
