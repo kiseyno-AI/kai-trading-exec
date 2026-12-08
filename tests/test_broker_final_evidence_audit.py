@@ -4,6 +4,7 @@ from decimal import Decimal
 import json
 
 from fastapi.testclient import TestClient
+from fastapi.responses import JSONResponse
 import pytest
 from sqlalchemy import select
 
@@ -251,6 +252,8 @@ def test_actual_expired_sector_cache_preserves_original_evidence(tmp_path, monke
     assert result.payload["block_reason"] == "market_regime_final_evidence_unavailable"
     assert adapter.order_calls == []
     assert adapter.audit_sector_fetch_calls == [True]
+    response = JSONResponse(status_code=result.status_code, content=result.payload)
+    assert json.loads(response.body)["block_reason"] == "market_regime_final_evidence_unavailable"
     engine.dispose()
     with app.state.db_session_factory() as db:
         event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))

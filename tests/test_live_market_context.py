@@ -1266,7 +1266,7 @@ def test_live_sector_projection_ready_is_cached_and_final_boundary_readable(
         now=checked_at, diagnostics=diagnostics,
     )
     assert with_diagnostics == cached
-    assert diagnostics["sector_cache_loaded_at"] == checked_at
+    assert diagnostics["sector_cache_loaded_at"] == checked_at.isoformat()
     assert diagnostics["sector_context_fetched_at"] == checked_at.isoformat()
     assert diagnostics["sector_observed_at"] == loaded["sector_context"]["observed_at"]
     assert calls == [("005930", date(2026, 11, 4))]

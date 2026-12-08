@@ -900,7 +900,7 @@ def _load_cached_sector_context(
                     "sector_market_date": raw_sector.get("market_date"),
                 }
                 diagnostics.update({
-                    key: value if isinstance(value, (str, datetime)) else None
+                    key: value.isoformat() if isinstance(value, datetime) else value if isinstance(value, str) else None
                     for key, value in fields.items()
                 })
             except Exception:
