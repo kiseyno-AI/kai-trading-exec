@@ -28,7 +28,7 @@ NUMERIC_SECRET = 81234567
 
 
 def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False, context_reason=None,
-                cache_age=61, cache_ttl=60):
+                cache_age=61, cache_ttl=60, http=False):
     class Adapter(StubBrokerAdapter):
         def get_live_market_context(self, _token, **kwargs):
             return BrokerLiveMarketContext(
@@ -143,9 +143,9 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
     elif sector_failure:
         monkeypatch.setattr(broker_orders, "_evaluate_final_market_regime_boundary", lambda **_kwargs: (
             "market_regime_final_evidence_unavailable", "current sector evidence unavailable", {
-                "evaluated_at": NOW, "sector_context_status": "pending_current_session",
-                "sector_context_reason": "projection_pending", "sector_observed_at": NOW - timedelta(seconds=61),
-                "observation_age_seconds": Decimal("61"), "account_number": SECRET,
+                "evaluated_at": NOW.isoformat(), "sector_context_status": "pending_current_session",
+                "sector_context_reason": "projection_pending", "sector_observed_at": (NOW - timedelta(seconds=61)).isoformat(),
+                "observation_age_seconds": 61, "account_number": SECRET,
             },
         ))
     with app.state.db_session_factory() as db:
@@ -158,17 +158,32 @@ def _place_case(tmp_path, monkeypatch, *, evidence="valid", sector_failure=False
         item = ExecutionPlanItem(id="audit-item", plan_item_index=0, symbol="005930", side="buy",
             intent="intraday_watch_buy", status="watch_buy_triggered", provider="kis", asset_class="stock",
             decision_agent_name="signal-decider", source_plan_item_id="audit-source", trigger_price=Decimal("70000"),
+            limit_price=Decimal("71010") if http else None,
             quantity_policy=quantity, risk_context=risk, source_market_date=NOW.date() - timedelta(days=1))
         db.add(ExecutionPlan(external_plan_id="audit-plan", source="test", market_date=NOW.date(),
                              mode="live", status="accepted", items=[item]))
         db.commit()
-        result = broker_orders.place_broker_order(
-            settings=settings, db=db, adapter=adapter, command=PlaceOrderRequest(
+        command = PlaceOrderRequest(
                 idempotency_key="audit-order", execution_plan_item_id=item.id, provider="kis", asset_class="stock",
                 symbol="005930", side="buy", quantity=1, order_type="limit", limit_price=Decimal("71010"),
-                time_in_force="day", exchange="KRX"),
-            request_source="monitoring:intraday_target_stop_monitor", now=NOW, freshness_reference_at=NOW,
-        )
+                time_in_force="day", exchange="KRX")
+        if http:
+            from app.api.routes import execution
+            original_place = execution.place_broker_order
+
+            def simulated_clock(**kwargs):
+                return original_place(**kwargs, now=NOW, freshness_reference_at=NOW)
+
+            monkeypatch.setattr(execution, "place_broker_order", simulated_clock)
+            response = TestClient(app).post("/orders", json=command.model_dump(mode="json"))
+            result = broker_orders.PlaceBrokerOrderResult(status_code=response.status_code, payload=response.json())
+        else:
+            result = broker_orders.place_broker_order(
+                settings=settings, db=db, adapter=adapter, command=command,
+                request_source="monitoring:intraday_target_stop_monitor", now=NOW, freshness_reference_at=NOW,
+            )
+    # Match the actual /orders handler's response encoding for every public result.
+    assert JSONResponse(status_code=result.status_code, content=result.payload).status_code == result.status_code
     return app, engine, adapter, result
 
 
@@ -286,6 +301,23 @@ def test_actual_missing_sector_cache_has_no_synthetic_fetch_time(tmp_path, monke
         assert audit["sector_context_fetched_at"] is None
         assert audit["sector_cache_loaded_at"] is None
         assert audit["sector_cache_age_seconds"] is None
+    engine.dispose()
+
+
+def test_http_orders_keeps_real_expired_cache_rejection_serializable(tmp_path, monkeypatch):
+    app, engine, adapter, result = _place_case(
+        tmp_path, monkeypatch, sector_failure="cache_expired", http=True,
+    )
+    assert result.status_code == 409
+    assert result.payload["block_reason"] == "market_regime_final_evidence_unavailable"
+    assert adapter.order_calls == []
+    assert adapter.audit_sector_fetch_calls == [True]
+    engine.dispose()
+    with app.state.db_session_factory() as db:
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+        audit = event.payload["final_evidence"]["market_regime"]
+        assert audit["sector_cache_loaded_at"] == (NOW - timedelta(seconds=61)).isoformat()
+        assert audit["sector_context_status"] == "unavailable"
     engine.dispose()
 
 
