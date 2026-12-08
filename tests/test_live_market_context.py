@@ -300,6 +300,83 @@ def test_bounded_breadth_reaches_actual_trigger_gate_without_weakening_risk_thre
     )
 
 
+def test_nested_only_accepted_market_selects_fresh_bounded_breadth_for_trigger_gate() -> None:
+    evaluated_at = datetime(2026, 7, 20, 4, 40, tzinfo=UTC)
+    kosdaq = _upper_bound_market(expected_count=1838, advancers=1000, unchanged=46,
+                                 decliners=700, status="bounded")
+    kosdaq["label"] = "KOSDAQ"
+    snapshot = _snapshot_with_market(_upper_bound_market(status="bounded"))
+    snapshot["markets"]["kosdaq"] = kosdaq
+    live = market_regime_context_from_market_snapshot(snapshot, fetched_at=evaluated_at)
+    base = {
+        "market": "KRX", "market_breadth": {"up_ratio": "0.99"},
+        "market_regime_context": {"posture": "opportunistic"},
+        "decider_handoff_context": {"market_regime_context": {"market": "KOSDAQ"}},
+    }
+    original_base, original_live = deepcopy(base), deepcopy(live)
+    merged = merge_live_market_regime_context(base, live)
+    breadth = merged["market_breadth"]
+    assert breadth["market"] == "KOSDAQ"
+    assert breadth["risk_count_basis"] == "unobserved_as_decliners"
+    assert breadth["observed_symbol_count"] == 1746
+    assert breadth["down_count"] == 792
+    assert live_market_context.market_regime_target_market(base) == "KOSDAQ"
+    item = SimpleNamespace(provider="kis", side="buy", asset_class="stock", symbol="140430",
+                           venue="KRX", risk_context=base, quantity_policy={})
+    gate, reason = evaluate_live_market_buy_authority_gate(
+        settings=Settings(runtime_mode="live"), item=item, live_payload=merged,
+        session_type="regular", evaluated_at=evaluated_at,
+    )
+    assert gate["status"] == "allowed"
+    assert reason is None
+    assert base == original_base
+    assert live == original_live
+
+
+@pytest.mark.parametrize("live_markets", [("KOSPI",), ("KOSDAQ",), ("KOSPI", "KOSDAQ")])
+@pytest.mark.parametrize("conflict_source", ["top", "accepted_breadth"])
+def test_nested_market_conflict_stays_closed_even_with_one_live_market(live_markets, conflict_source) -> None:
+    base = {"market": "KOSPI", "decider_handoff_context": {
+        "market_regime_context": {"market": "KOSDAQ"},
+    }}
+    if conflict_source == "accepted_breadth":
+        base["market"] = "KRX"
+        base["decider_handoff_context"]["market_regime_context"]["market_breadth"] = {"market": "KOSPI"}
+    live = {"market_context_status": "ready", "market_regime_context": {"markets": {
+        market: {"market": market, "up_ratio": "0.80"} for market in live_markets
+    }}}
+    original_base, original_live = deepcopy(base), deepcopy(live)
+    merged = merge_live_market_regime_context(base, live)
+    assert "market_breadth" not in merged
+    assert "market_breadth" not in merged["market_regime_context"]
+    assert live_market_context.market_regime_target_market(base) is None
+    assert base == original_base
+    assert live == original_live
+
+
+@pytest.mark.parametrize("identity", [None, "KRX", "unknown", [], {}])
+def test_unknown_nested_market_cannot_choose_between_live_markets(identity) -> None:
+    base = {"market": "KRX", "decider_handoff_context": {
+        "market_regime_context": {"market": identity},
+    }}
+    live = {"market_context_status": "ready", "market_regime_context": {"markets": {
+        market: {"market": market, "up_ratio": "0.80"} for market in ("KOSPI", "KOSDAQ")
+    }}}
+    merged = merge_live_market_regime_context(base, live)
+    assert "market_breadth" not in merged
+    assert live_market_context.market_regime_target_market(base) is None
+
+
+def test_nested_target_does_not_borrow_the_other_live_market() -> None:
+    merged = merge_live_market_regime_context(
+        {"market": "KRX", "decider_handoff_context": {"market_regime_context": {"market": "KOSDAQ"}}},
+        {"market_context_status": "ready", "market_regime_context": {
+            "markets": {"KOSPI": {"market": "KOSPI", "up_ratio": "0.80"}},
+        }},
+    )
+    assert "market_breadth" not in merged
+
+
 @pytest.mark.parametrize(
     "invalidity",
     [

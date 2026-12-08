@@ -1673,6 +1673,14 @@ Updates a failure's operator status (`ExecutionFailureStatusUpdateRequest`: `sta
 ## Core market snapshot input
 
 Exec reads Core's authenticated `GET /market/snapshot` for current KRX breadth.
+The target listing market also uses the accepted
+`risk_context.decider_handoff_context.market_regime_context.market` and its
+attached breadth identity. These hints use the same KOSPI/KOSDAQ normalizer as
+top-level context; `KRX` is a venue. Conflicting listing identities prevent
+selection even when only one market has fresh data. Original context remains
+unchanged, and the selected live breadth must still satisfy every proof and
+freshness check at the trigger and final broker boundaries.
+
 An explicit `upper_bound` proof may have `breadth_completeness.status` equal to
 `bounded`: observed directional count `O` can be less than completed KIS-master
 count `E`. Its same-session master date, completion time, membership digest,
