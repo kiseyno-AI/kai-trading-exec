@@ -1669,3 +1669,23 @@ Lists persisted actionable execution failures. Optional filters: `classification
 ### `PATCH /execution-failures/{failure_id}`
 
 Updates a failure's operator status (`ExecutionFailureStatusUpdateRequest`: `status`, `actor`, `source`, `reason`).
+
+## Core market snapshot input
+
+Exec reads Core's authenticated `GET /market/snapshot` for current KRX breadth.
+An explicit `upper_bound` proof may have `breadth_completeness.status` equal to
+`bounded`: observed directional count `O` can be less than completed KIS-master
+count `E`. Its same-session master date, completion time, membership digest,
+bucket consistency, limit-bucket subsets and `coverage_ratio=round(O/E, 6)` are
+independently checked. A completion after the provider observation is allowed
+only when it is no later than the current fetch time. Existing exact/disjoint
+proofs keep their previous timestamp-validation behavior.
+
+For this protocol, `raw_buckets` preserve provider counts. Risk evaluation uses
+`market_symbol_count=E`, unchanged observed advancing and flat counts, and
+`down_count=observed_decliners+(E-O)`. The converted context exposes
+`observed_symbol_count`, `unobserved_symbol_count`, `coverage_ratio`,
+`breadth_completeness_status` and `risk_count_basis="unobserved_as_decliners"`.
+`unobserved_symbol_count` and `risk_count_basis` are required on new `bounded` inputs;
+older `verified` upper-bound proofs may omit them. Thus every unobserved member
+is treated as declining without changing market-risk or freshness thresholds.

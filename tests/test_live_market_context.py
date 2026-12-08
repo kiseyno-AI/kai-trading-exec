@@ -199,6 +199,45 @@ def test_upper_bound_master_may_complete_between_provider_observation_and_fetch(
     assert context["market_regime_context"]["markets"]["KOSPI"]["down_count"] == 260
 
 
+@pytest.mark.parametrize("disjoint", [False, True])
+@pytest.mark.parametrize("completed_at", [
+    "2026-07-19T08:00:00+09:00",
+    "2026-07-20T13:40:01+09:00",
+])
+def test_legacy_exact_proofs_keep_existing_completion_timestamp_handling(
+    disjoint: bool, completed_at: str,
+) -> None:
+    row = _ready_market(
+        "KOSPI", "2026-07-20T13:38:49+09:00",
+        upper_limit_count=2 if disjoint else 0,
+        lower_limit_count=3 if disjoint else 0,
+    )
+    row["breadth_completeness"]["expected_universe"]["completed_at"] = completed_at
+    context = market_regime_context_from_market_snapshot(
+        _snapshot_with_market(row), fetched_at=datetime(2026, 7, 20, 4, 40, tzinfo=UTC),
+    )
+    breadth = context["market_regime_context"]["markets"]["KOSPI"]
+    assert breadth["up_count"] == (502 if disjoint else 500)
+    assert breadth["down_count"] == (403 if disjoint else 400)
+    assert breadth["market_symbol_count"] == (915 if disjoint else 910)
+
+
+@pytest.mark.parametrize("status", ["verified", "bounded"])
+@pytest.mark.parametrize("completed_at", [
+    "2026-07-19T08:00:00+09:00",
+    "2026-07-20T13:40:01+09:00",
+])
+def test_upper_bound_completion_timestamp_is_verified_for_both_statuses(
+    status: str, completed_at: str,
+) -> None:
+    row = _upper_bound_market(status=status)
+    row["breadth_completeness"]["expected_universe"]["completed_at"] = completed_at
+    context = market_regime_context_from_market_snapshot(
+        _snapshot_with_market(row), fetched_at=datetime(2026, 7, 20, 4, 40, tzinfo=UTC),
+    )
+    assert context["market_regime_context"]["markets"] == {}
+
+
 @pytest.mark.parametrize(
     ("advancers", "unchanged", "decliners", "expected_count", "expected_gate"),
     [

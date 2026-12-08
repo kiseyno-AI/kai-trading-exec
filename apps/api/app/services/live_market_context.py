@@ -1115,7 +1115,6 @@ def _verified_market_breadth_counts(
         expected_universe,
         expected_count=expected_count,
         observed_at=observed_at,
-        checked_at=checked_at,
     ):
         return None
 
@@ -1125,8 +1124,13 @@ def _verified_market_breadth_counts(
         or completeness.get("master_count_relation") is not None
         or completeness.get("verification_basis") is not None
     ):
+        completed_at = _aware_datetime(expected_universe.get("completed_at"))
         if (
-            completeness.get("verification_basis")
+            completed_at is None
+            or completed_at.astimezone(_KRX_TIMEZONE).date()
+            != observed_at.astimezone(_KRX_TIMEZONE).date()
+            or completed_at > checked_at
+            or completeness.get("verification_basis")
             != "kis_directional_buckets_with_same_date_completed_master_upper_bound"
             or completeness.get("master_count_relation") != "upper_bound"
             or expected_universe.get("relation_to_observed_count") != "upper_bound"
@@ -1206,7 +1210,6 @@ def _expected_universe_is_verified(
     *,
     expected_count: int,
     observed_at: datetime,
-    checked_at: datetime,
 ) -> bool:
     if not isinstance(value, dict) or value.get("provider") != "kis_master":
         return False
@@ -1215,12 +1218,7 @@ def _expected_universe_is_verified(
     if _nonnegative_int(value.get("symbol_count")) != expected_count:
         return False
     completed_at = _aware_datetime(value.get("completed_at"))
-    if (
-        completed_at is None
-        or completed_at.astimezone(_KRX_TIMEZONE).date()
-        != observed_at.astimezone(_KRX_TIMEZONE).date()
-        or completed_at > checked_at
-    ):
+    if completed_at is None:
         return False
     membership_sha256 = value.get("membership_sha256")
     return bool(
