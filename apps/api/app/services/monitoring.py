@@ -76,6 +76,7 @@ from app.services.execution_account_route import (
     validate_kis_account_route,
 )
 from app.services.execution_semantics import (
+    INTRADAY_WATCH_BUY_INTENTS,
     KRX_ASSET_CLASS_ALIASES,
     KRX_EXCHANGES,
     WATCH_BUY_INTENTS,
@@ -131,9 +132,14 @@ from app.services.risk_sizing import (
     effective_stop_price,
     resolve_risk_based_buy_quantity,
 )
-from app.services.market_regime_guardrails import evaluate_market_regime_guardrail, market_regime_context_from_item_payloads
+from app.services.market_regime_guardrails import (
+    MarketRegimeGuardrailResult,
+    evaluate_market_regime_guardrail,
+    market_regime_context_from_item_payloads,
+)
 from app.services.live_market_context import (
     enrich_account_context_with_live_sector_identity,
+    live_market_breadth_is_current,
     load_live_market_regime_context,
     load_live_sector_regime_context,
     market_regime_account_context_from_snapshot,
@@ -14380,7 +14386,7 @@ def _resolve_watch_buy_order(
     if pre_submit_guard is not None:
         return pre_submit_guard
     if isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized':
-        from app.services.core_quantity import executable_core_quantity
+        from app.services.core_quantity import core_quantity_state, executable_core_quantity
 
         remaining = executable_core_quantity(db=db, item=item)
         if remaining <= 0:
@@ -14388,7 +14394,66 @@ def _resolve_watch_buy_order(
                 quantity=None, reason='core_quantity_exhausted',
                 message='Core quantity authority is exhausted, expired, or awaiting broker truth',
             )
-        # Exec enforces live account/order fences; it does not rescore or rewrite Core's size/stop.
+        if (
+            settings.watch_buy_live_breadth_caution_downsize_allowed
+            and item.intent in INTRADAY_WATCH_BUY_INTENTS
+            and _live_watch_buy_veto_applies(settings=settings, item=item)
+        ):
+            state = core_quantity_state(db=db, item=item)
+            guardrail = evaluate_market_regime_guardrail(
+                settings=settings,
+                context=_live_market_regime_context_for_item(
+                    settings=settings, item=item, evaluated_at=live_veto_recorded_at,
+                ),
+                market_date=live_filter_market_date,
+                original_quantity=state['target_quantity'],
+                original_notional=entry_price * state['target_quantity'],
+                reference_price=entry_price,
+                account_context=_live_sector_account_context(
+                    settings=settings, snapshot=snapshot,
+                    source_market_date=item.source_market_date, evaluated_at=live_veto_recorded_at,
+                ),
+                now=live_veto_recorded_at,
+            )
+            if guardrail.rejected or (
+                guardrail.action == 'downsize'
+                and not _live_watch_buy_fresh_caution_downsize_applies(
+                    settings=settings, item=item, guardrail=guardrail,
+                    evaluated_at=live_veto_recorded_at,
+                )
+            ):
+                return WatchBuyOrderApproval(
+                    quantity=None, reason=guardrail.reason_code,
+                    message='current market regime does not permit a Core-sized caution buy',
+                    details={'market_regime_guardrail': guardrail.audit},
+                )
+            if guardrail.action == 'downsize':
+                committed = state['filled_quantity'] + state['open_quantity']
+                capped = max(0, min(remaining, int(guardrail.audit['adjusted_quantity']) - committed))
+                event = {
+                    'event': 'watch_buy_core_market_regime_capped',
+                    'quantity': capped,
+                    'core_quantity_revision': state['revision'],
+                    'committed_quantity': committed,
+                    'remaining_quantity': remaining,
+                    'market_regime_guardrail': guardrail.audit,
+                    'recorded_at': live_veto_recorded_at.isoformat(),
+                }
+                _record_monitoring_event(item=item, event=event)
+                db.add(ExecutionPlanItemAudit(
+                    execution_plan_item_id=item.id,
+                    event_type='watch_buy_core_market_regime_capped',
+                    source=MONITORING_WORKER_NAME,
+                    summary={'status': 'capped', 'reason': guardrail.reason_code, 'symbol': item.symbol},
+                    payload=event, occurred_at=live_veto_recorded_at,
+                ))
+                return WatchBuyOrderApproval(
+                    quantity=capped or None,
+                    reason=None if capped else 'market_regime_min_lot_rejected',
+                    message=None if capped else 'market-regime allowance has no additional whole share',
+                    details={'market_regime_guardrail': guardrail.audit},
+                )
+        # Core's cumulative target and original stop remain immutable.
         return WatchBuyOrderApproval(quantity=remaining)
     effective_stop = effective_stop_price(
         settings=settings,
@@ -14649,6 +14714,8 @@ def _live_watch_buy_submission_veto(
     elif _live_watch_buy_market_regime_downsize_veto_applies(
         settings=settings,
         action=market_guardrail.action,
+    ) and not _live_watch_buy_fresh_caution_downsize_applies(
+        settings=settings, item=item, guardrail=market_guardrail, evaluated_at=recorded_at,
     ):
         reasons.append(market_guardrail.reason_code)
 
@@ -14868,6 +14935,26 @@ def _live_watch_buy_market_regime_downsize_veto_applies(
     if settings.watch_buy_live_market_regime_downsize_allowed:
         return False
     return action in {"downsize", "caution"}
+
+
+def _live_watch_buy_fresh_caution_downsize_applies(
+    *, settings: Settings, item: ExecutionPlanItem,
+    guardrail: MarketRegimeGuardrailResult, evaluated_at: datetime,
+) -> bool:
+    if not (
+        settings.watch_buy_live_breadth_caution_downsize_allowed
+        and item.intent in INTRADAY_WATCH_BUY_INTENTS
+        and isinstance(item.quantity_policy, dict)
+        and item.quantity_policy.get('type') == 'core_sized'
+        and guardrail.action == 'downsize'
+        and guardrail.posture == 'caution'
+        and guardrail.reason_code in {'market_breadth_caution', 'market_breadth_below_normal'}
+    ):
+        return False
+    freshness = guardrail.audit.get('breadth_freshness')
+    return isinstance(freshness, dict) and live_market_breadth_is_current(
+        freshness, checked_at=evaluated_at,
+    )
 
 
 def _live_watch_buy_breadth_override(*, item: ExecutionPlanItem) -> dict[str, object] | None:

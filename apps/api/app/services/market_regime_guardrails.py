@@ -571,6 +571,7 @@ def _freshness_audit(breadth: dict[str, object] | None) -> dict[str, object] | N
     if breadth is None:
         return None
     return {
+        "market": _text(breadth.get("market")),
         "source": _text(_first_present(breadth, ("source", "provider"))),
         "market_date": _text(_first_present(breadth, ("market_date", "date", "as_of_date", "trading_date"))),
         "observed_at": _text(_first_present(breadth, ("observed_at", "as_of", "created_at", "updated_at"))),

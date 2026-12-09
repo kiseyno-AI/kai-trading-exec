@@ -1,0 +1,213 @@
+from copy import deepcopy
+from datetime import timedelta
+from decimal import Decimal
+
+from fastapi.testclient import TestClient
+import pytest
+
+from app.broker.base import BrokerAccountSnapshot, BrokerConfig, BrokerLiveMarketContext
+from app.core.config import Settings
+from app.models.runtime import ExecutionPlan, ExecutionPlanItem
+from app.services import broker_orders, core_handoff_v4, core_quantity, monitoring
+from test_broker_auth import (
+    StubBrokerAdapter,
+    _bound_kis_item_payloads,
+    build_order_placement,
+    build_test_app,
+    build_token_grant,
+)
+from test_monitoring_order_relative_liquidity import NOW, FrozenDatetime
+from test_trigger_time_market_integrity import _core_live_breadth_context
+
+
+def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
+                            caution_max_notional=1000000):
+    class Adapter(StubBrokerAdapter):
+        def get_live_market_context(self, access_token, *, symbol, **_kwargs):
+            assert access_token
+            return BrokerLiveMarketContext(
+                symbol=symbol, exchange="KRX", observed_at=NOW,
+                bid=Decimal("99.9"), ask=Decimal("100"),
+                normal_ordering_available=True,
+                freshness_source="kis_exchange_orderbook_time",
+            )
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'caution-broker.db'}",
+        runtime_mode="live", automation_enabled=True,
+        domestic_order_session_routing_enabled=False,
+        nxt_eligible_sync_enabled=False,
+        watch_buy_liquidity_policy="legacy",
+        watch_buy_live_breadth_caution_downsize_allowed=True,
+        watch_buy_live_market_regime_downsize_allowed=False,
+        market_regime_guard_enabled=True, market_context_enabled=True,
+        market_regime_caution_max_notional_krw=caution_max_notional,
+        market_context_base_url="http://core.invalid",
+        kis_app_key="test-key", kis_app_secret="test-secret", kis_account_number="12345678",
+        kis_token_cache_directory=str(tmp_path / "tokens"),
+        account_drawdown_recovery_scope_secret="test-caution-scope-secret-at-least-32-bytes",
+        account_drawdown_gate_enabled=False,
+    )
+    adapter = Adapter(
+        config=BrokerConfig(provider="kis", mode="live", configured=True,
+                            api_base_url="https://broker.invalid"),
+        token_grant=build_token_grant(),
+        order_placement=build_order_placement(broker_order_id="caution-broker-order"),
+        account_snapshot=BrokerAccountSnapshot(
+            observed_at=NOW, source="test:account", available_cash=Decimal("10000000"),
+            buying_power=Decimal("10000000"), total_asset_value=Decimal("10000000"),
+            previous_total_asset_value=Decimal("10000000"), holdings=[], open_orders=[],
+            holdings_complete=True, open_orders_complete=True,
+        ),
+    )
+    monkeypatch.setattr(core_quantity, "utc_now", lambda: NOW)
+    monkeypatch.setattr(monitoring, "datetime", FrozenDatetime)
+    monkeypatch.setattr(broker_orders, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", lambda **_kwargs: NOW)
+    # Start after Core intake authorization; legacy-contract restoration has separate coverage.
+    monkeypatch.setattr(core_handoff_v4, "fence_unproven_legacy_core_buy_authority", lambda **_kwargs: False)
+    market = _core_live_breadth_context(up_count=442, down_count=449, observed_at=NOW)
+    market["market_context_fetched_at"] = NOW.isoformat()
+    sector = {
+        "source": "kai-trading-core:/market/live-sector-projection",
+        "symbol": "005930", "market": "KOSPI", "market_date": NOW.date().isoformat(),
+        "source_market_date": (NOW - timedelta(days=1)).date().isoformat(),
+        "observed_at": NOW.isoformat(),
+        "sector_name": "전기전자", "relative_return_pct": "1.2",
+    }
+    sector_context = {
+        "sector_context_status": "ready", "sector_context_fetched_at": NOW.isoformat(),
+        "sector_context": sector,
+        "sector_identity": {"sector_name": "전기전자", "market": "KOSPI",
+                            "source_market_date": sector["source_market_date"]},
+        "market_regime_context": {"sector_context": sector},
+    }
+    for module in (monitoring, broker_orders):
+        monkeypatch.setattr(module, "load_live_market_regime_context", lambda **_kwargs: deepcopy(market))
+        monkeypatch.setattr(module, "load_live_sector_regime_context", lambda **_kwargs: deepcopy(sector_context))
+    cached_market = deepcopy(market)
+    cached_sector = deepcopy(sector_context)
+    # Monitoring sees fresh caution; only the broker's final cached evidence changes.
+    if final_evidence == "risk_off":
+        cached_market = _core_live_breadth_context(up_count=200, down_count=650, observed_at=NOW)
+        cached_market["market_context_fetched_at"] = NOW.isoformat()
+    elif final_evidence == "market_missing":
+        cached_market = {"market_context_status": "unavailable"}
+    elif final_evidence == "market_stale":
+        cached_market["market_regime_context"]["markets"]["KOSPI"]["observed_at"] = (
+            NOW - timedelta(seconds=361)).isoformat()
+    elif final_evidence == "sector_missing":
+        cached_sector = {"sector_context_status": "unavailable"}
+    elif final_evidence == "sector_stale":
+        cached_sector["sector_context"]["observed_at"] = (NOW - timedelta(seconds=361)).isoformat()
+    monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context",
+                        lambda **_kwargs: deepcopy(cached_market))
+    monkeypatch.setattr(broker_orders, "load_cached_live_sector_regime_context",
+                        lambda **_kwargs: deepcopy(cached_sector))
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    try:
+        with TestClient(app) as client:
+            assert client.post("/controls/resume").status_code == 200
+            risk, quantity_policy = _bound_kis_item_payloads(
+                settings=app.state.settings,
+                risk_context={
+                    "market": "KOSPI", "exchange": "KRX", "trigger_direction": "at_or_below",
+                    "stop_price": "95", "target_price": "120", "chase_limit_price": "100",
+                },
+                quantity_policy={
+                    "type": "core_sized", "target_quantity": 7, "revision": 1,
+                    "calculated_at": (NOW - timedelta(minutes=1)).isoformat(),
+                    "valid_until": (NOW + timedelta(hours=1)).isoformat(),
+                    "sizing_inputs": {"price_contract_digest": "a" * 64, "sizing_price": "100"},
+                },
+            )
+            with app.state.db_session_factory() as db:
+                plan = ExecutionPlan(
+                    external_plan_id="caution-broker-plan", source="kai-trading-core",
+                    mode="live", market_date=NOW.date(), accepted_at=NOW - timedelta(minutes=1),
+                    raw_payload={"items": [{
+                        "core_item_key": "caution-entry", "intent": "intraday_watch_buy",
+                        "risk_context": {"chase_limit_price": "100"},
+                        "quantity_policy": quantity_policy,
+                    }, *[
+                        {"intent": intent, "trigger_price": price,
+                         "quantity_policy": {"linked_entry_item_key": "caution-entry"}}
+                        for intent, price in (("target_sell", "120"), ("stop_sell", "95"))
+                    ]]},
+                )
+                db.add(ExecutionPlanItem(
+                    plan=plan, symbol="005930", side="buy", intent="intraday_watch_buy",
+                    status="watch_monitoring_active", provider="kis", venue="KRX", asset_class="stock",
+                    decision_agent_name="signal-decider", source_plan_item_id="caution-entry",
+                    source_market_date=(NOW - timedelta(days=1)).date(),
+                    trigger_price=Decimal("100"), limit_price=Decimal("100"),
+                    quantity_policy=quantity_policy, risk_context=risk,
+                ))
+                db.commit()
+            response = client.post("/monitoring/evaluate", json={
+                "observed_at": NOW.isoformat(),
+                "prices": [{
+                    "symbol": "005930", "price": "100", "bid": "99.9", "ask": "100",
+                    "observed_at": NOW.isoformat(), "freshness_source": "kis_exchange_orderbook_time",
+                    "turnover": "5000000000", "volume": "10000", "day_high": "103", "day_low": "95",
+                    "session_type": "regular", "normal_ordering_available": True,
+                    "provenance": {"field_sources": {side: {
+                        "freshness_source": "kis_exchange_orderbook_time", "observed_at": NOW.isoformat(),
+                    } for side in ("bid", "ask")}},
+                }],
+            })
+            assert response.status_code == 200, response.json()
+            readback = client.get("/execution-plans")
+            assert readback.status_code == 200, readback.json()
+            return response.json(), adapter, readback.json()[0]["items"][0]
+    finally:
+        engine.dispose()
+
+
+def test_scoped_caution_downsize_reaches_broker_without_rewriting_core_target(monkeypatch, tmp_path):
+    result, adapter, item = _evaluate_caution_watch(monkeypatch, tmp_path)
+
+    assert [order.quantity for order in adapter.order_calls] == [2], result["items"]
+    assert result["submitted_order_count"] == 1
+    assert item["quantity_policy"]["target_quantity"] == 7
+    adjustment = next(event["market_regime_guardrail"]
+                      for event in item["risk_context"]["monitoring_events"]
+                      if event["event"] == "watch_buy_core_market_regime_capped")
+    assert adjustment["original_quantity"] == 7
+    assert adjustment["adjusted_quantity"] == 2
+
+
+@pytest.mark.parametrize(("final_evidence", "reason"), [
+    ("risk_off", "market_regime_final_boundary_changed"),
+    ("market_missing", "market_regime_final_evidence_unavailable"),
+    ("market_stale", "market_regime_final_evidence_unavailable"),
+    ("sector_missing", "market_regime_final_evidence_unavailable"),
+    ("sector_stale", "market_regime_final_evidence_unavailable"),
+])
+def test_caution_downsize_preserves_final_market_evidence_gate(monkeypatch, tmp_path, final_evidence, reason):
+    result, adapter, item = _evaluate_caution_watch(monkeypatch, tmp_path, final_evidence=final_evidence)
+
+    assert adapter.order_calls == [], result["items"]
+    assert result["submitted_order_count"] == 0
+    assert result["items"][0]["block_reason"] == reason
+    assert item["quantity_policy"]["target_quantity"] == 7
+    adjustment = next(event["market_regime_guardrail"]
+                      for event in item["risk_context"]["monitoring_events"]
+                      if event["event"] == "watch_buy_core_market_regime_capped")
+    assert adjustment["original_quantity"] == 7
+    assert adjustment["adjusted_quantity"] == 2
+
+
+def test_caution_downsize_still_blocks_risk_off_when_numeric_cap_would_allow_one_share(monkeypatch, tmp_path):
+    result, adapter, item = _evaluate_caution_watch(
+        monkeypatch, tmp_path, final_evidence="risk_off", caution_max_notional=100,
+    )
+
+    assert adapter.order_calls == [], result["items"]
+    assert result["submitted_order_count"] == 0
+    assert result["items"][0]["block_reason"] == "market_regime_final_boundary_changed"
+    adjustment = next(event["market_regime_guardrail"]
+                      for event in item["risk_context"]["monitoring_events"]
+                      if event["event"] == "watch_buy_core_market_regime_capped")
+    assert adjustment["original_quantity"] == 7
+    assert adjustment["adjusted_quantity"] == 1

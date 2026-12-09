@@ -30,15 +30,17 @@ class FrozenDatetime(datetime):
 
 def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=None,
              policy="order_relative_v1", quantity_type="core_sized", price_overrides=None,
-             cycles=None, final_reason="live_buy_recent_liquidity_unavailable"):
-    settings = Settings(
-        database_url=f"sqlite:///{tmp_path / 'monitor.db'}", runtime_mode="live",
-        automation_enabled=True, watch_buy_liquidity_policy=policy,
-        kis_app_key="test-key", kis_app_secret="test-secret", kis_account_number="12345678",
-        kis_token_cache_directory=str(tmp_path / "tokens"),
-        account_drawdown_recovery_scope_secret="test-liquidity-scope-secret-at-least-32-bytes",
-        account_drawdown_gate_enabled=False, market_regime_guard_enabled=False,
-    )
+             cycles=None, final_reason="live_buy_recent_liquidity_unavailable",
+             settings_overrides=None, market_context=None, risk_overrides=None):
+    settings = Settings(**{
+        "database_url": f"sqlite:///{tmp_path / 'monitor.db'}", "runtime_mode": "live",
+        "automation_enabled": True, "watch_buy_liquidity_policy": policy,
+        "kis_app_key": "test-key", "kis_app_secret": "test-secret", "kis_account_number": "12345678",
+        "kis_token_cache_directory": str(tmp_path / "tokens"),
+        "account_drawdown_recovery_scope_secret": "test-liquidity-scope-secret-at-least-32-bytes",
+        "account_drawdown_gate_enabled": False, "market_regime_guard_enabled": False,
+        **(settings_overrides or {}),
+    })
     adapter = StubBrokerAdapter(
         config=BrokerConfig(provider="kis", mode="live", configured=True, api_base_url="https://broker.invalid"),
         token_grant=build_token_grant(),
@@ -50,7 +52,9 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
     )
     monkeypatch.setattr(core_quantity, "utc_now", lambda: NOW)
     monkeypatch.setattr(monitoring, "datetime", FrozenDatetime)
-    market = _core_live_breadth_context(up_count=650, down_count=250, observed_at=NOW)
+    market = deepcopy(market_context) if market_context is not None else _core_live_breadth_context(
+        up_count=650, down_count=250, observed_at=NOW,
+    )
     market["market_context_fetched_at"] = NOW.isoformat()
     monkeypatch.setattr(monitoring, "load_live_market_regime_context", lambda **kwargs: deepcopy(market))
     monkeypatch.setattr(monitoring, "load_live_sector_regime_context", lambda **kwargs: {})
@@ -77,6 +81,7 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
             risk = {
                 "market": "KOSPI", "exchange": "KRX", "trigger_direction": "at_or_below",
                 "stop_price": "95", "target_price": "120", "chase_limit_price": "100",
+                **(risk_overrides or {}),
             }
             if tier is not None:
                 risk["execution_feasibility_context"] = {"liquidity_tier": tier}
