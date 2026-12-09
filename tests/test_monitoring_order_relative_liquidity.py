@@ -5,17 +5,19 @@ from decimal import Decimal
 from fastapi.testclient import TestClient
 import pytest
 
-from app.broker.base import BrokerAccountSnapshot, BrokerConfig
+from app.broker.base import BrokerAccountHolding, BrokerAccountSnapshot, BrokerConfig
 from app.core.config import Settings
-from app.models.runtime import ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit
+from app.models.runtime import ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit, ExecutionPosition
 from sqlalchemy import select
-from app.services import core_quantity, monitoring
+from app.services import core_quantity, live_market_context, monitoring
 from app.services.broker_orders import PlaceBrokerOrderResult
+from app.services.position_identity import build_position_identity
 from test_broker_auth import (
     StubBrokerAdapter,
     _bound_kis_item_payloads,
     build_test_app,
     build_token_grant,
+    _seed_exact_strategy_family_for_sell_items,
 )
 from test_trigger_time_market_integrity import _core_live_breadth_context
 
@@ -32,7 +34,10 @@ class FrozenDatetime(datetime):
 def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=None,
              policy="order_relative_v1", quantity_type="core_sized", price_overrides=None,
              cycles=None, final_reason="live_buy_recent_liquidity_unavailable",
-             settings_overrides=None, market_context=None, risk_overrides=None, cap_audits=None):
+             settings_overrides=None, market_context=None, risk_overrides=None, cap_audits=None,
+             stock_baseline=None, price_cycles=None,
+             decision_agent_name='signal-decider', sector_loads=None,
+             market_snapshot=None, core_fetches=None, watch_symbols=None, protective_sell=False):
     settings = Settings(**{
         "database_url": f"sqlite:///{tmp_path / 'monitor.db'}", "runtime_mode": "live",
         "automation_enabled": True, "watch_buy_liquidity_policy": policy,
@@ -47,7 +52,10 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
         token_grant=build_token_grant(),
         account_snapshot=BrokerAccountSnapshot(
             observed_at=NOW, source="test:account", available_cash=Decimal("10000000"),
-            buying_power=Decimal("10000000"), holdings=[], open_orders=[],
+            buying_power=Decimal("10000000"),
+            holdings=[BrokerAccountHolding(symbol='099999', quantity=1, sellable_quantity=1,
+                                          average_price=Decimal('100'))] if protective_sell else [],
+            open_orders=[],
             holdings_complete=True, open_orders_complete=True,
         ),
     )
@@ -58,7 +66,22 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
     )
     market["market_context_fetched_at"] = NOW.isoformat()
     monkeypatch.setattr(monitoring, "load_live_market_regime_context", lambda **kwargs: deepcopy(market))
-    monkeypatch.setattr(monitoring, "load_live_sector_regime_context", lambda **kwargs: {})
+    if market_snapshot is not None:
+        def fetch_market_snapshot(**_kwargs):
+            if core_fetches is not None:
+                core_fetches.append(1)
+            if isinstance(market_snapshot, Exception):
+                raise market_snapshot
+            return deepcopy(market_snapshot)
+
+        monkeypatch.setattr(live_market_context, '_fetch_market_snapshot', fetch_market_snapshot)
+        monkeypatch.setattr(monitoring, 'load_live_market_regime_context', live_market_context.load_live_market_regime_context)
+    def sector_context(**kwargs):
+        if sector_loads is not None:
+            sector_loads.append(kwargs['now'])
+        return {}
+
+    monkeypatch.setattr(monitoring, "load_live_sector_regime_context", sector_context)
     final_calls = []
 
     def final_boundary(**kwargs):
@@ -75,10 +98,13 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
             assert client.post("/controls/resume").status_code == 200
             quantity_policy = {
                 "type": "core_sized", "target_quantity": quantity, "revision": 1,
-                "calculated_at": (NOW - timedelta(minutes=1)).isoformat(),
+                "calculated_at": (NOW + timedelta(seconds=price_cycles[0]['seconds'] if price_cycles else 0)
+                                  - timedelta(minutes=1)).isoformat(),
                 "valid_until": (NOW + timedelta(hours=1)).isoformat(),
                 "sizing_inputs": {"price_contract_digest": "a" * 64, "sizing_price": "100"},
             } if quantity_type == "core_sized" else {"kind": "shares", "quantity": quantity}
+            if stock_baseline is not None:
+                quantity_policy['sizing_inputs']['stock_relative_baseline'] = stock_baseline
             risk = {
                 "market": "KOSPI", "exchange": "KRX", "trigger_direction": "at_or_below",
                 "stop_price": "95", "target_price": "120", "chase_limit_price": "100",
@@ -99,14 +125,37 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
                         for intent, level in (("target_sell", "120"), ("stop_sell", "95"))
                     ]},
                 )
-                db.add(ExecutionPlanItem(
-                    plan=plan, symbol="005930", side="buy", intent="intraday_watch_buy",
-                    status="watch_monitoring_active", provider="kis", venue="KRX", asset_class="stock",
-                    decision_agent_name="signal-decider", source_plan_item_id="relative-entry",
-                    trigger_price=Decimal("100"), limit_price=Decimal("100"),
-                    quantity_policy=quantity_policy, risk_context=risk,
-                ))
+                symbols = watch_symbols or ['005930']
+                for symbol in symbols:
+                    db.add(ExecutionPlanItem(
+                        plan=plan, symbol=symbol, side="buy", intent="intraday_watch_buy",
+                        status="watch_monitoring_active", provider="kis", venue="KRX", asset_class="stock",
+                        decision_agent_name=decision_agent_name, source_plan_item_id="relative-entry",
+                        decision_snapshot_id=str(stock_baseline['snapshot_id']) if stock_baseline else None,
+                        source_market_date=datetime.fromisoformat(stock_baseline['previous_market_date']).date()
+                        if stock_baseline else None,
+                        trigger_price=Decimal("100"), limit_price=Decimal("100"),
+                        quantity_policy=deepcopy(quantity_policy), risk_context=deepcopy(risk),
+                    ))
+                if protective_sell:
+                    sell_item = ExecutionPlanItem(
+                        plan=plan, symbol='099999', side='sell', intent='stop_sell',
+                        status='stop_sell_monitoring', provider='kis', venue='KRX', asset_class='stock',
+                        trigger_price=Decimal('100'), quantity_policy={'kind': 'shares', 'quantity': 1},
+                        risk_context=deepcopy(risk),
+                    )
+                    db.add(sell_item)
+                    identity = build_position_identity(settings=settings, provider='kis', exchange='KRX')
+                    db.add(ExecutionPosition(mode='live', symbol='099999', quantity=1,
+                                             provider=identity.provider, account_scope=identity.account_scope,
+                                             exchange=identity.exchange,
+                                             average_price=Decimal('100'), updated_from='reconciliation'))
                 db.commit()
+                if protective_sell:
+                    sell_id = sell_item.id
+            if protective_sell:
+                _seed_exact_strategy_family_for_sell_items(app, sell_item_ids=[sell_id], quantity=1,
+                                                           entry_price=Decimal('100'))
             price = {
                 "symbol": "005930", "price": "100", "bid": "99.9", "ask": "100",
                 "observed_at": NOW.isoformat(), "freshness_source": "kis_exchange_orderbook_time",
@@ -118,14 +167,36 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
                 **(price_overrides or {}),
             }
             results = []
-            for seconds, cycle_turnover in cycles or [(0, turnover)]:
+            observations = price_cycles or [
+                {'seconds': seconds, 'turnover': cycle_turnover}
+                for seconds, cycle_turnover in cycles or [(0, turnover)]
+            ]
+            for observation in observations:
+                seconds, cycle_turnover = observation['seconds'], observation.get('turnover', turnover)
                 cycle_price = deepcopy(price)
-                observed_at = (NOW + timedelta(seconds=seconds)).isoformat()
+                cycle_at = NOW + timedelta(seconds=seconds)
+                observed_at = cycle_at.isoformat()
+                if price_cycles:
+                    class CycleDatetime(datetime):
+                        @classmethod
+                        def now(cls, tz=None):
+                            return cycle_at.astimezone(tz) if tz is not None else cycle_at.replace(tzinfo=None)
+
+                    monkeypatch.setattr(monitoring, 'datetime', CycleDatetime)
+                    monkeypatch.setattr(core_quantity, 'utc_now', lambda: cycle_at)
+                    market.clear()
+                    market.update(deepcopy(observation['market_context']))
+                    market['market_context_fetched_at'] = observed_at
+                    cycle_price.update({key: observation[key] for key in ('price', 'bid', 'ask') if key in observation})
                 cycle_price.update(observed_at=observed_at, turnover=cycle_turnover)
                 for evidence in cycle_price["provenance"]["field_sources"].values():
                     evidence["observed_at"] = observed_at
                 response = client.post("/monitoring/evaluate", json={
-                    "observed_at": observed_at, "prices": [cycle_price],
+                    "observed_at": observed_at,
+                    "prices": [{**cycle_price, 'symbol': symbol} for symbol in symbols] + (
+                        [{**cycle_price, 'symbol': '099999', 'price': '95', 'bid': '95', 'ask': '95.1'}]
+                        if protective_sell else []
+                    ),
                 })
                 assert response.status_code == 200, response.json()
                 results.append(response.json())

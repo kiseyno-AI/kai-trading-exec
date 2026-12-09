@@ -21,13 +21,14 @@ from test_trigger_time_market_integrity import _core_live_breadth_context
 
 
 def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
-                            caution_max_notional=1000000):
+                            caution_max_notional=1000000, recovery=False):
     class Adapter(StubBrokerAdapter):
         def get_live_market_context(self, access_token, *, symbol, **_kwargs):
             assert access_token
             return BrokerLiveMarketContext(
                 symbol=symbol, exchange="KRX", observed_at=NOW,
-                bid=Decimal("99.9"), ask=Decimal("100"),
+                bid=Decimal('98.9' if final_evidence == 'stock_day_strength_lost' else '99.9'),
+                ask=Decimal('99' if final_evidence == 'stock_day_strength_lost' else '100'),
                 normal_ordering_available=True,
                 freshness_source="kis_exchange_orderbook_time",
             )
@@ -39,6 +40,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         nxt_eligible_sync_enabled=False,
         watch_buy_liquidity_policy="legacy",
         watch_buy_live_breadth_caution_downsize_allowed=True,
+        watch_buy_krx_market_recovery_enabled=recovery,
         watch_buy_live_market_regime_downsize_allowed=False,
         market_regime_guard_enabled=True, market_context_enabled=True,
         market_regime_caution_max_notional_krw=caution_max_notional,
@@ -67,6 +69,10 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     # Start after Core intake authorization; legacy-contract restoration has separate coverage.
     monkeypatch.setattr(core_handoff_v4, "fence_unproven_legacy_core_buy_authority", lambda **_kwargs: False)
     market = _core_live_breadth_context(up_count=442, down_count=449, observed_at=NOW)
+    if recovery:
+        from test_krx_market_recovery import recovery_market_context
+
+        market = recovery_market_context()
     market["market_context_fetched_at"] = NOW.isoformat()
     sector = {
         "source": "kai-trading-core:/market/live-sector-projection",
@@ -96,12 +102,23 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     elif final_evidence == "market_stale":
         cached_market["market_regime_context"]["markets"]["KOSPI"]["observed_at"] = (
             NOW - timedelta(seconds=361)).isoformat()
+    elif final_evidence == 'market_recovery_lost':
+        cached_market['market_regime_context']['markets']['KOSPI'].pop('intraday_context')
     elif final_evidence == "sector_missing":
         cached_sector = {"sector_context_status": "unavailable"}
     elif final_evidence == "sector_stale":
         cached_sector["sector_context"]["observed_at"] = (NOW - timedelta(seconds=361)).isoformat()
-    monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context",
-                        lambda **_kwargs: deepcopy(cached_market))
+    cached_reads = 0
+
+    def cached_market_read(**_kwargs):
+        nonlocal cached_reads
+        cached_reads += 1
+        value = deepcopy(cached_market)
+        if final_evidence == 'second_market_recovery_lost' and cached_reads >= 2:
+            value['market_regime_context']['markets']['KOSPI'].pop('intraday_context', None)
+        return value
+
+    monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context", cached_market_read)
     monkeypatch.setattr(broker_orders, "load_cached_live_sector_regime_context",
                         lambda **_kwargs: deepcopy(cached_sector))
     app, engine = build_test_app(settings=settings, broker_adapter=adapter)
@@ -121,6 +138,12 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                     "sizing_inputs": {"price_contract_digest": "a" * 64, "sizing_price": "100"},
                 },
             )
+            if recovery:
+                from test_krx_market_recovery import stock_baseline
+
+                quantity_policy['sizing_inputs']['stock_relative_baseline'] = stock_baseline(
+                    close='98.6' if final_evidence == 'stock_day_strength_lost' else '95',
+                )
             with app.state.db_session_factory() as db:
                 plan = ExecutionPlan(
                     external_plan_id="caution-broker-plan", source="kai-trading-core",
@@ -139,6 +162,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                     plan=plan, symbol="005930", side="buy", intent="intraday_watch_buy",
                     status="watch_monitoring_active", provider="kis", venue="KRX", asset_class="stock",
                     decision_agent_name="signal-decider", source_plan_item_id="caution-entry",
+                    decision_snapshot_id='test-snapshot' if recovery else None,
                     source_market_date=(NOW - timedelta(days=1)).date(),
                     trigger_price=Decimal("100"), limit_price=Decimal("100"),
                     quantity_policy=quantity_policy, risk_context=risk,

@@ -7,6 +7,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.core.config import Settings
+from app.services.krx_watch_market_context import krx_watch_recovery_evidence
 
 
 _MARKET_BREADTH_MAX_FUTURE_SKEW_SECONDS = 30
@@ -36,6 +37,7 @@ def evaluate_market_regime_guardrail(
     reference_price: Decimal | None = None,
     account_context: dict[str, object] | None = None,
     now: datetime | None = None,
+    krx_core_watch: bool = False,
 ) -> MarketRegimeGuardrailResult:
     evaluated_at = now or datetime.now(UTC)
     enabled = bool(getattr(settings, "market_regime_guard_enabled", True))
@@ -109,6 +111,7 @@ def evaluate_market_regime_guardrail(
     action = "allow"
     multiplier = Decimal("1")
     cap_notional = None
+    recovery_evidence = None
     if posture == "risk_off":
         action = "downsize"
         multiplier = min(multiplier, Decimal(str(settings.market_regime_risk_off_sizing_multiplier)))
@@ -117,6 +120,16 @@ def evaluate_market_regime_guardrail(
         action = "downsize"
         multiplier = min(multiplier, Decimal(str(settings.market_regime_caution_sizing_multiplier)))
         cap_notional = _positive_decimal(settings.market_regime_caution_max_notional_krw)
+        if (krx_core_watch and settings.watch_buy_krx_market_recovery_enabled
+            and settings.watch_buy_live_breadth_caution_downsize_allowed
+            and settings.runtime_mode == 'live' and settings.automation_enabled
+            and posture == 'caution'
+            and reason_code in {'market_breadth_caution', 'market_breadth_below_normal'}):
+            recovery_evidence = krx_watch_recovery_evidence(
+                context=payload, breadth=breadth, evaluated_at=evaluated_at,
+            )
+            if recovery_evidence['status'] == 'restored':
+                multiplier = Decimal('1')
     if sector_action == "reject":
         action = "reject"
         reason_code = sector_reason
@@ -170,6 +183,8 @@ def evaluate_market_regime_guardrail(
         market_date=market_date,
         account_context=account_context,
     )
+    if recovery_evidence is not None:
+        audit['krx_market_recovery'] = recovery_evidence
     return MarketRegimeGuardrailResult(
         action=action,
         posture=posture,
