@@ -109,6 +109,7 @@ from app.services.execution_account_route import (
     validate_kis_account_route,
 )
 from app.services.execution_semantics import (
+    INTRADAY_WATCH_BUY_INTENTS,
     KRX_EXCHANGES,
     canonical_execution_asset_class,
     is_short_term_watch_buy_intent,
@@ -3797,6 +3798,7 @@ def _place_broker_order_serialized(
                 snapshot=symbol_exposure_snapshot,
                 snapshot_error=symbol_exposure_snapshot_error,
                 evaluated_at=final_market_reference_at,
+                db=db, current_order_id=order.id,
             )
             if final_market_regime_failure is not None:
                 block_reason, message, metrics = final_market_regime_failure
@@ -4507,6 +4509,7 @@ def _place_broker_order_serialized(
             snapshot=symbol_exposure_snapshot,
             snapshot_error=symbol_exposure_snapshot_error,
             evaluated_at=immediate_boundary_checked_at,
+            db=db, current_order_id=order.id,
         )
         if immediate_market_regime_failure is not None:
             block_reason, message, metrics = immediate_market_regime_failure
@@ -10917,6 +10920,8 @@ def _evaluate_final_market_regime_boundary(
     snapshot: BrokerAccountSnapshot | None,
     snapshot_error: str | None,
     evaluated_at: datetime,
+    db: Session | None = None,
+    current_order_id: str | None = None,
 ) -> tuple[str, str, dict[str, object]] | None:
     """Recheck changing breadth/sector authority at the last no-I/O boundary."""
 
@@ -11063,10 +11068,33 @@ def _evaluate_final_market_regime_boundary(
     submitted_quantity = command.quantity
     if submitted_quantity is None or submitted_quantity <= 0:
         return None
-    baseline_quantity = _latest_market_regime_baseline_quantity(
-        plan_item=plan_item,
-        submitted_quantity=submitted_quantity,
+    scoped_core_watch = (
+        settings.watch_buy_live_breadth_caution_downsize_allowed
+        and isinstance(plan_item.quantity_policy, dict)
+        and plan_item.quantity_policy.get('type') == 'core_sized'
+        and plan_item.intent in INTRADAY_WATCH_BUY_INTENTS
     )
+    committed_quantity = 0
+    if scoped_core_watch:
+        if db is None:
+            return (
+                'market_regime_final_evidence_unavailable',
+                'final caution boundary requires current Core quantity authority', {},
+            )
+        from app.services.core_quantity import core_quantity_state
+
+        state = core_quantity_state(db=db, item=plan_item, exclude_order_id=current_order_id)
+        if state['submission_uncertain'] or state['entry_closed']:
+            return (
+                'market_regime_final_boundary_changed',
+                'Core quantity commitments no longer permit an additional caution buy', {},
+            )
+        baseline_quantity = state['target_quantity']
+        committed_quantity = state['filled_quantity'] + state['open_quantity']
+    else:
+        baseline_quantity = _latest_market_regime_baseline_quantity(
+            plan_item=plan_item, submitted_quantity=submitted_quantity,
+        )
     live_context = market_evidence.context if market_evidence is not None else None
     reference_price = command.limit_price
     if reference_price is None and live_context is not None:
@@ -11089,10 +11117,15 @@ def _evaluate_final_market_regime_boundary(
         now=evaluated_at,
     )
     adjusted_quantity = _positive_integer(decision.audit.get("adjusted_quantity"))
+    available_quantity = (
+        max(0, adjusted_quantity - committed_quantity)
+        if adjusted_quantity is not None else 0
+    )
     if (
         not decision.rejected
+        and not (scoped_core_watch and decision.posture == 'risk_off')
         and adjusted_quantity is not None
-        and adjusted_quantity >= submitted_quantity
+        and available_quantity >= submitted_quantity
     ):
         return None
     return (
@@ -11102,6 +11135,8 @@ def _evaluate_final_market_regime_boundary(
             "submitted_quantity": submitted_quantity,
             "baseline_quantity": baseline_quantity,
             "adjusted_quantity": adjusted_quantity,
+            "committed_quantity": committed_quantity,
+            "available_quantity": available_quantity,
             "reason_code": decision.reason_code,
             "action": decision.action,
             "posture": decision.posture,

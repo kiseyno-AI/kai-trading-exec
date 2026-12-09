@@ -117,6 +117,25 @@ def _live_sector() -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_caution_watch_opt_in_preserves_legacy_next_open_policy(monkeypatch, enabled):
+    settings = _settings().model_copy(update={"watch_buy_live_breadth_caution_downsize_allowed": enabled})
+    breadth = _live_breadth()
+    breadth["market_regime_context"]["markets"]["KOSPI"].update(up_count=200, down_count=650)
+    monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context", lambda **kw: breadth)
+    monkeypatch.setattr(broker_orders, "load_cached_live_sector_regime_context", lambda **kw: _live_sector())
+    monkeypatch.setattr(broker_orders, "enrich_account_context_with_live_sector_identity",
+                        lambda **kw: {**kw["account_context"], "sector_mapping_complete": True})
+    item = _plan_item()
+    item.intent = "next_open_buy"
+    item.quantity_policy = {"type": "core_sized", "target_quantity": 10}
+    item.risk_context["monitoring_events"] = [{"market_regime_guardrail": {"original_quantity": 10}}]
+    assert broker_orders._evaluate_final_market_regime_boundary(
+        settings=settings, command=_command(quantity=1), plan_item=item,
+        market_evidence=None, snapshot=_snapshot(), snapshot_error=None, evaluated_at=CHECKED_AT,
+    ) is None
+
+
 @pytest.mark.parametrize("identity", ["top", "nested", "conflicting", "unknown"])
 def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadth(monkeypatch, identity) -> None:
     observed_at = "2026-11-05T00:59:30+00:00"
