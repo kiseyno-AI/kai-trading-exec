@@ -56,11 +56,15 @@ identity. Other reservations, including unknown submission outcomes, remain
 counted until broker truth releases them. Final usage is reloaded under existing
 account serialization before submission. Fills after the provider observation
 still consume capacity; an older denominator must not create a fresh allowance.
-Broker-reported partial progress and completed orders submitted on this session
-date must reconcile with persisted actual fills. Missing or future-dated fills,
-including a partially filled broker-only order, leave usage unavailable until
-reconciliation supplies the missing proof. A later broker synchronization time
-does not reclassify an old completed order as today's execution.
+Broker-reported partial progress and completed orders must reconcile with
+persisted actual fills. This includes canceled/expired IOC orders with executed
+shares. Missing or future-dated fills, including a partially filled broker-only
+order, leave usage unavailable until reconciliation supplies the missing proof.
+An absent submission date is not evidence of zero use; complete actual fills
+prove whether an older order consumed this session's capacity. Canceled/expired
+orders require verified execution progress, including explicit zero when no
+shares filled. A later synchronization time does not turn an old trade into
+today's execution, and a later zero cannot erase prior known positive progress.
 
 If a denominator or usage cannot be proved, the result is `unavailable`, not an
 assumed zero or permission to submit. A proven zero-flow window has zero capacity.

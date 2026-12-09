@@ -14,10 +14,14 @@ from sqlalchemy.orm import Session, selectinload, undefer
 
 from app.broker.base import BrokerAccountSnapshot, BrokerAdapter
 from app.core.config import Settings
-from app.models.runtime import BrokerOrder, ExecutionFill
+from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill
 from app.services.broker_order_state import CAPITAL_RESERVING_ORDER_STATUSES
 from app.services.execution_liquidity import LiquidityUsage
 from app.services.fill_idempotency import (
+    BROKER_FILLED_QUANTITY_KEYS,
+    TERMINAL_FILL_EVIDENCE_STATUSES,
+    _nested_payload_items,
+    broker_reported_filled_quantity,
     dedupe_execution_fills,
     execution_fills_have_relevant_conflicting_identity,
 )
@@ -26,6 +30,49 @@ from app.services.fill_idempotency import (
 def _utc(value: datetime) -> datetime:
     # SQLite drops the timezone of persisted UTC timestamps.
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _terminal_fill_hint(order: BrokerOrder, evaluated_at: datetime) -> tuple[Decimal | None, bool]:
+    """Validate the latest explicit evidence without erasing prior positive progress."""
+    groups = {(
+        _utc(order.last_broker_sync_at) if order.last_broker_sync_at else datetime.min.replace(tzinfo=UTC),
+        0,
+    ): [order.response_metadata, order.raw_broker_payload]}
+    for event in order.events:
+        if str(event.event_source or "").strip().lower() in {"reconciliation", "realtime"}:
+            groups.setdefault((_utc(event.observed_at), 1), []).extend(
+                [event.payload, event.response_payload],
+            )
+    positive = broker_reported_filled_quantity(order)
+    latest = max(groups)
+    if latest[0] > evaluated_at:
+        return None, False
+    fields = [
+        (key.strip().lower(), value)
+        for payload in groups[latest] for key, value in _nested_payload_items(payload)
+        if key.strip().lower() in BROKER_FILLED_QUANTITY_KEYS
+        or key.strip().lower() == "fill_delta_anomalies"
+    ]
+    quantities = []
+    try:
+        for key, value in fields:
+            if key == "fill_delta_anomalies":
+                if value:
+                    return None, False
+                continue
+            if value is None or isinstance(value, bool):
+                return None, False
+            quantity = Decimal(str(value).replace(",", "").strip())
+            if not quantity.is_finite() or quantity < 0 or quantity != quantity.to_integral_value():
+                return None, False
+            quantities.append(quantity)
+    except (DecimalException, TypeError, ValueError):
+        return None, False
+    if quantities:
+        return max(positive or Decimal("0"), *quantities), True
+    return positive, order.status == "filled" or (
+        order.status in {"failed", "rejected"} and positive is None
+    )
 
 
 def load_liquidity_usage(
@@ -168,11 +215,16 @@ def load_liquidity_usage(
         BrokerOrder.broker_name == adapter.provider,
         BrokerOrder.mode == settings.runtime_mode,
         BrokerOrder.side == "buy", BrokerOrder.symbol == current_order.symbol,
-        BrokerOrder.status == "filled",
-        BrokerOrder.submitted_at >= day_start, BrokerOrder.submitted_at <= evaluated_at,
+        BrokerOrder.status.in_(TERMINAL_FILL_EVIDENCE_STATUSES),
     ).options(
-        undefer(BrokerOrder.request_metadata), selectinload(BrokerOrder.fills),
+        undefer(BrokerOrder.request_metadata), undefer(BrokerOrder.response_metadata),
+        undefer(BrokerOrder.raw_broker_payload), selectinload(BrokerOrder.fills),
+        selectinload(BrokerOrder.events).undefer(BrokerOrderEvent.response_payload),
     ).execution_options(populate_existing=True)).all()
+    reported = {order.id: _terminal_fill_hint(order, evaluated_at) for order in completed}
+    completed = [order for order in completed
+                 if order.status in {"filled", "canceled", "expired"}
+                 or reported[order.id][0] is not None or not reported[order.id][1]]
     completed_ids = {order.id for order in completed}
     orders = db.scalars(select(BrokerOrder).where(
         BrokerOrder.broker_name == adapter.provider,
@@ -194,20 +246,32 @@ def load_liquidity_usage(
     for order in selection.matching_orders:
         fills = list(order.fills)
         try:
-            if order.id in completed_ids and (
-                _self_cross_local_order_remaining_quantity(order) != 0
-                or sum((Decimal(fill.quantity) for fill in dedupe_execution_fills(fills)), Decimal("0"))
-                != order.quantity
-                or any(not _utc(order.submitted_at) <= _utc(fill.filled_at) <= evaluated_at
-                       for fill in fills)
-            ):
-                return None, "liquidity_usage_fills_indeterminate"
+            complete_progress = order.id in completed_ids
+            if complete_progress:
+                remaining = _self_cross_local_order_remaining_quantity(order)
+                expected, valid_hint = reported[order.id]
+                if not valid_hint:
+                    return None, "liquidity_usage_fills_indeterminate"
+                if order.status == "filled" and remaining is not None:
+                    expected = max(expected or Decimal("0"), Decimal(order.quantity))
+                actual_quantity = sum((Decimal(fill.quantity) for fill in dedupe_execution_fills(fills)), Decimal("0"))
+                if (
+                    remaining is None or expected is None or actual_quantity < expected
+                    or actual_quantity > order.quantity
+                    or (expected == 0 and actual_quantity != 0)
+                ):
+                    return None, "liquidity_usage_fills_indeterminate"
             relevant = lambda fill: day_start <= _utc(fill.filled_at) <= evaluated_at
             if execution_fills_have_relevant_conflicting_identity(fills, is_relevant=relevant):
                 return None, "liquidity_usage_fills_indeterminate"
             for fill in dedupe_execution_fills(fills):
                 filled_at = _utc(fill.filled_at)
-                if not day_start <= filled_at <= evaluated_at:
+                if complete_progress and (
+                    filled_at > evaluated_at
+                    or (order.submitted_at is not None and filled_at < _utc(order.submitted_at))
+                ):
+                    return None, "liquidity_usage_fills_indeterminate"
+                if not complete_progress and not day_start <= filled_at <= evaluated_at:
                     continue
                 price = Decimal(fill.price)
                 if (
@@ -216,6 +280,8 @@ def load_liquidity_usage(
                     or not price.is_finite() or price <= 0
                 ):
                     return None, "liquidity_usage_fills_indeterminate"
+                if not day_start <= filled_at <= evaluated_at:
+                    continue
                 notional = price * fill.quantity
                 day_filled += notional
                 if window_start_at < filled_at:

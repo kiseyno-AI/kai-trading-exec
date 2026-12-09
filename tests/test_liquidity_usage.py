@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.broker.base import BrokerAccountOpenOrder, BrokerAccountSnapshot
 from app.core.config import Settings
 from app.db.base import Base
-from app.models.runtime import BrokerOrder, ExecutionFill, ExecutionPlan, ExecutionPlanItem
+from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlan, ExecutionPlanItem
 from app.services.execution_liquidity import LiquidityUsage
 from app.services.liquidity_usage import load_liquidity_usage
 
@@ -83,10 +83,9 @@ def load(db, current, *, snapshot=None, **overrides):
 def test_same_session_actual_fills_include_the_current_order_and_recent_window(db):
     current = order(db, status="submission_pending")
     fill(db, current, quantity=2, price="1020", at=NOW - timedelta(minutes=2))
-    prior = order(db)
+    prior = order(db, quantity=4)
     fill(db, prior, quantity=3, price="990", at=NOW - timedelta(hours=1))
     fill(db, prior, price="5000", at=NOW - timedelta(days=1))
-    fill(db, prior, price="7000", at=NOW + timedelta(minutes=1))
 
     usage, reason = load(db, current)
 
@@ -225,7 +224,7 @@ def test_unknown_remaining_reservation_or_incomplete_snapshot_fails_closed(db, m
 
 def test_day_scope_is_the_krx_calendar_date_and_window_start_is_excluded(db):
     current = order(db, status="submission_pending")
-    peer = order(db)
+    peer = order(db, quantity=4)
     fill(db, peer, price="1200", at=NOW - timedelta(hours=9))
     fill(db, peer, price="7000", at=NOW - timedelta(hours=11))
     fill(db, peer, price="1500", at=WINDOW_START)
@@ -262,12 +261,12 @@ def test_an_ambiguous_broker_identity_cannot_exclude_another_order_reservation(d
     )
 
 
-def test_future_only_fills_do_not_affect_this_observation(db):
+def test_future_only_fills_do_not_prove_a_completed_order_has_zero_current_usage(db):
     current = order(db, status="submission_pending")
-    future = order(db, request_metadata=None)
+    future = order(db, quantity=1)
     fill(db, future, at=NOW + timedelta(days=1))
 
-    assert load(db, current) == (LiquidityUsage(), None)
+    assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
 
 
 def test_repeated_evaluation_refreshes_another_sessions_committed_fills_and_reservation(tmp_path):
@@ -352,9 +351,9 @@ def test_future_dated_fills_cannot_prove_an_already_executed_broker_quantity(db)
     (NOW - timedelta(minutes=5), 0, None),
     (NOW - timedelta(minutes=5), 2, None),
     (NOW - timedelta(minutes=5), 10, Decimal("10000")),
-    (NOW - timedelta(days=1), 0, Decimal("0")),
-    (None, 0, Decimal("0")),
-    (NOW + timedelta(minutes=1), 0, Decimal("0")),
+    (NOW - timedelta(days=1), 0, None),
+    (None, 0, None),
+    (NOW + timedelta(minutes=1), 0, None),
 ])
 def test_filled_orders_submitted_this_session_require_complete_actual_fills(
     db, submission, actual_quantity, expected,
@@ -397,3 +396,232 @@ def test_missing_fills_in_another_verified_account_do_not_block_this_account(db)
     })
 
     assert load(db, current) == (LiquidityUsage(), None)
+
+
+@pytest.mark.parametrize("evidence", ["old_filled_partial", "canceled_raw", "expired_event"])
+def test_terminal_execution_progress_without_complete_actual_fills_is_unknown(db, evidence):
+    current = order(db, status="submission_pending")
+    peer = order(
+        db, status="filled" if evidence == "old_filled_partial" else evidence.split("_")[0],
+        submitted_at=NOW - timedelta(days=1),
+    )
+    if evidence == "old_filled_partial":
+        fill(db, peer, quantity=2, at=NOW - timedelta(days=1))
+    elif evidence == "canceled_raw":
+        peer.raw_broker_payload = {"ord_qty": "10", "tot_ccld_qty": "4", "rmn_qty": "0"}
+    else:
+        db.add(BrokerOrderEvent(
+            broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+            normalized_status="expired", payload={"filled_quantity": 4}, observed_at=NOW,
+        ))
+
+    assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+
+def test_explicit_zero_broker_fill_proof_preserves_a_canceled_retry(db):
+    current = order(db, status="submission_pending")
+    order(db, status="canceled", response_metadata={"filled_quantity": 0})
+
+    assert load(db, current) == (LiquidityUsage(), None)
+
+
+@pytest.mark.parametrize("submission", [None, NOW - timedelta(days=2)])
+def test_complete_old_fills_prove_zero_current_usage_without_inferring_trade_date(db, submission):
+    current = order(db, status="submission_pending")
+    peer = order(db, submitted_at=submission, last_broker_sync_at=NOW)
+    fill(db, peer, quantity=10, at=NOW - timedelta(days=1))
+
+    assert load(db, current) == (LiquidityUsage(), None)
+
+
+@pytest.mark.parametrize(("quantity", "expected"), [(4, "4000"), (6, "6000")])
+def test_canceled_positive_progress_is_covered_by_complete_actual_economics(db, quantity, expected):
+    current = order(db, status="submission_pending")
+    peer = order(
+        db, status="canceled", submitted_at=NOW - timedelta(minutes=5),
+        response_metadata={"filled_quantity": 4},
+    )
+    fill(db, peer, quantity=quantity, at=NOW - timedelta(minutes=2))
+
+    assert load(db, current) == (LiquidityUsage(
+        day_filled_notional=Decimal(expected), recent_filled_notional=Decimal(expected),
+    ), None)
+
+
+def test_canceled_status_without_fill_progress_proof_is_unknown(db):
+    current = order(db, status="submission_pending")
+    order(db, status="canceled")
+
+    assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+
+@pytest.mark.parametrize("hint", [None, True, "bad", "NaN", "-1", "1.5"])
+def test_malformed_terminal_progress_is_not_promoted_to_zero(db, hint):
+    current = order(db, status="submission_pending")
+    order(db, status="canceled", raw_broker_payload={"filled_quantity": hint})
+
+    assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+
+def test_latest_reconciliation_anomaly_invalidates_an_apparent_zero_fill(db):
+    current = order(db, status="submission_pending")
+    peer = order(db, status="expired")
+    db.add(BrokerOrderEvent(
+        broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+        payload={"filled_quantity": 0, "fill_delta_anomalies": [{"code": "invalid_delta"}]},
+        observed_at=NOW,
+    ))
+
+    assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+
+def test_before_submission_failure_and_rejection_do_not_create_a_new_fill_claim(db):
+    current = order(db, status="submission_pending")
+    order(db, status="failed")
+    order(db, status="rejected")
+
+    assert load(db, current) == (LiquidityUsage(), None)
+
+
+def test_repeated_evaluation_refreshes_events_and_preserves_prior_positive_progress(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'progress.db'}")
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False) as db:
+        current = order(db, status="submission_pending")
+        peer = order(
+            db, status="canceled", submitted_at=NOW - timedelta(minutes=5),
+            raw_broker_payload={"tot_ccld_qty": "0"},
+            last_broker_sync_at=NOW - timedelta(minutes=4),
+        )
+        original = BrokerOrderEvent(
+            broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+            payload={"filled_quantity": 0}, observed_at=NOW - timedelta(minutes=4),
+        )
+        db.add(original)
+        db.commit()
+        assert load(db, current) == (LiquidityUsage(), None)
+
+        with Session(engine) as writer:
+            changed = writer.get(BrokerOrderEvent, original.id)
+            changed.payload = {"filled_quantity": 4}
+            changed.observed_at = NOW - timedelta(minutes=3)
+            writer.get(BrokerOrder, peer.id).last_broker_sync_at = NOW - timedelta(minutes=1)
+            writer.add(BrokerOrderEvent(
+                broker_order_pk=peer.id, event_type="reconcile_result", event_source="realtime",
+                payload={"filled_quantity": 0}, observed_at=NOW - timedelta(minutes=1),
+            ))
+            writer.commit()
+
+        assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+        with Session(engine) as writer:
+            fill(writer, writer.get(BrokerOrder, peer.id), quantity=4,
+                 at=NOW - timedelta(minutes=3, seconds=30))
+            writer.commit()
+
+        assert load(db, current) == (LiquidityUsage(
+            day_filled_notional=Decimal("4000"), recent_filled_notional=Decimal("4000"),
+        ), None)
+    engine.dispose()
+
+
+def test_repeated_evaluation_accepts_later_verified_zero_after_malformed_evidence(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'corrected-progress.db'}")
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False) as db:
+        current = order(db, status="submission_pending")
+        peer = order(
+            db, status="canceled", raw_broker_payload={"filled_quantity": "bad"},
+            last_broker_sync_at=NOW - timedelta(minutes=4),
+        )
+        db.add(BrokerOrderEvent(
+            broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+            payload={"filled_quantity": "bad"}, observed_at=NOW - timedelta(minutes=4),
+        ))
+        db.commit()
+        assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+        with Session(engine) as writer:
+            writer.get(BrokerOrder, peer.id).last_broker_sync_at = NOW - timedelta(minutes=1)
+            writer.add(BrokerOrderEvent(
+                broker_order_pk=peer.id, event_type="reconcile_result", event_source="reconciliation",
+                payload={"filled_quantity": 0}, observed_at=NOW - timedelta(minutes=1),
+            ))
+            writer.commit()
+
+        assert load(db, current) == (LiquidityUsage(), None)
+    engine.dispose()
+
+
+def test_same_observation_conflicting_event_evidence_cannot_choose_the_zero(db):
+    current = order(db, status="submission_pending")
+    peer = order(db, status="canceled")
+    for value in (0, "bad"):
+        db.add(BrokerOrderEvent(
+            broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+            payload={"filled_quantity": value}, observed_at=NOW,
+        ))
+
+    assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+
+def test_older_open_zero_cannot_prove_a_later_terminal_observation_without_progress(db):
+    current = order(db, status="submission_pending")
+    peer = order(
+        db, status="canceled", last_broker_sync_at=NOW,
+        raw_broker_payload={"filled_quantity": 0},
+    )
+    db.add_all([
+        BrokerOrderEvent(
+            broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+            normalized_status="open", payload={"filled_quantity": 0},
+            observed_at=NOW - timedelta(minutes=1),
+        ),
+        BrokerOrderEvent(
+            broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+            normalized_status="canceled", payload={"status": "canceled"}, observed_at=NOW,
+        ),
+    ])
+
+    assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+
+def test_terminal_progress_missing_from_latest_observation_cannot_reuse_old_positive_total(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'latest-total.db'}")
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False) as db:
+        current = order(db, status="submission_pending")
+        peer = order(
+            db, status="canceled", submitted_at=NOW - timedelta(minutes=5),
+            last_broker_sync_at=NOW - timedelta(minutes=1),
+            raw_broker_payload={"filled_quantity": 4},
+        )
+        fill(db, peer, quantity=4, at=NOW - timedelta(minutes=3))
+        db.add_all([
+            BrokerOrderEvent(
+                broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+                normalized_status="open", payload={"filled_quantity": 4},
+                observed_at=NOW - timedelta(minutes=2),
+            ),
+            BrokerOrderEvent(
+                broker_order=peer, event_type="reconcile_result", event_source="reconciliation",
+                normalized_status="canceled", payload={"status": "canceled"},
+                observed_at=NOW - timedelta(minutes=1),
+            ),
+        ])
+        db.commit()
+
+        assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+
+        with Session(engine) as writer:
+            writer.get(BrokerOrder, peer.id).last_broker_sync_at = NOW
+            writer.add(BrokerOrderEvent(
+                broker_order_pk=peer.id, event_type="reconcile_result", event_source="reconciliation",
+                normalized_status="canceled", payload={"filled_quantity": 4}, observed_at=NOW,
+            ))
+            writer.commit()
+
+        assert load(db, current) == (LiquidityUsage(
+            day_filled_notional=Decimal("4000"), recent_filled_notional=Decimal("4000"),
+        ), None)
+    engine.dispose()
