@@ -1014,6 +1014,25 @@ retry behavior, or broker calls. Optional diagnostic encoding failures produce
 `{"diagnostics_error":"final_evidence_unavailable"}` while retaining the original
 submission outcome.
 
+For opted-in live KRX `core_sized` intraday watch buys,
+`KAI_EXEC_WATCH_BUY_LIQUIDITY_POLICY=order_relative_v1` replaces runtime fixed
+turnover floors with order-relative observed capacity. The default remains
+`legacy`; explicit accepted Core delegated-liquidity contracts remain enforced.
+See [execution liquidity policy](EXECUTION_LIQUIDITY_POLICY.md) for calculation,
+settings, provenance and retry semantics. Blocks include
+`final_evidence.liquidity_policy`; a submitted order retains the final decision
+in `request_metadata.liquidity_policy`. Both contain bounded policy/version,
+observed denominators/window, proposed notional, consumed/reserved notional,
+remaining capacity and evaluation time. Missing evidence is unavailable,
+and a monitoring `pending_final` result cannot authorize a broker submission.
+Minute evidence uses its separate configured maximum age (90 seconds initially);
+the executable quote limit remains unchanged (30 seconds by default).
+The existing durable final-command commit stores preparation evidence marked
+`validation_stage=prepared_before_final_rechecks`. After lock reacquisition the
+remaining checks still run; a normal submitted result stores `final_pre_submit`.
+If a process dies during the broker call, the prepared record survives and does
+not claim final validation or a successful broker outcome.
+
 ### `GET /executions`
 List stored execution fills for the active runtime mode.
 Current readback includes `source_identity` when the fill is tied to a broker order created from an accepted execution-plan item.

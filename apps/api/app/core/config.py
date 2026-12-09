@@ -80,6 +80,14 @@ class Settings(BaseModel):
     watch_buy_live_market_quality_veto_enabled: bool = True
     watch_buy_live_market_regime_downsize_allowed: bool = False
     watch_buy_live_min_trigger_turnover_krw: Decimal = Field(default=Decimal("100000000"), ge=0)
+    watch_buy_liquidity_policy: Literal["legacy", "order_relative_v1"] = "legacy"
+    watch_buy_liquidity_day_fraction: Decimal = Field(
+        default=Decimal("0.01"), gt=0, le=1, allow_inf_nan=False,
+    )
+    watch_buy_liquidity_recent_fraction: Decimal = Field(
+        default=Decimal("0.05"), gt=0, le=1, allow_inf_nan=False,
+    )
+    watch_buy_liquidity_max_age_seconds: int = Field(default=90, ge=60, le=180)
     profit_protection_min_peak_pct: Decimal = Field(default=Decimal("3.0"), gt=0, le=Decimal("100"))
     profit_protection_giveback_pct: Decimal = Field(default=Decimal("1.5"), gt=0, le=Decimal("100"))
     profit_protection_aged_session_min: int = Field(default=2, ge=1, le=20)
@@ -563,6 +571,10 @@ _ENV_FIELDS = {
     "WATCH_BUY_LIVE_MARKET_QUALITY_VETO_ENABLED": "watch_buy_live_market_quality_veto_enabled",
     "WATCH_BUY_LIVE_MARKET_REGIME_DOWNSIZE_ALLOWED": "watch_buy_live_market_regime_downsize_allowed",
     "WATCH_BUY_LIVE_MIN_TRIGGER_TURNOVER_KRW": "watch_buy_live_min_trigger_turnover_krw",
+    "WATCH_BUY_LIQUIDITY_POLICY": "watch_buy_liquidity_policy",
+    "WATCH_BUY_LIQUIDITY_DAY_FRACTION": "watch_buy_liquidity_day_fraction",
+    "WATCH_BUY_LIQUIDITY_RECENT_FRACTION": "watch_buy_liquidity_recent_fraction",
+    "WATCH_BUY_LIQUIDITY_MAX_AGE_SECONDS": "watch_buy_liquidity_max_age_seconds",
     "PROFIT_PROTECTION_MIN_PEAK_PCT": "profit_protection_min_peak_pct",
     "PROFIT_PROTECTION_GIVEBACK_PCT": "profit_protection_giveback_pct",
     "PROFIT_PROTECTION_AGED_SESSION_MIN": "profit_protection_aged_session_min",

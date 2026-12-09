@@ -113,6 +113,9 @@ class BrokerIntradayLiquiditySnapshot:
     day_low: Decimal
     payload: dict[str, Any] = field(default_factory=dict)
     freshness_source: str = "unspecified"
+    recent_turnover: Decimal | None = None
+    recent_window_seconds: int | None = None
+    recent_window_start_at: datetime | None = None
 
 
 @dataclass(frozen=True)
