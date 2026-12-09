@@ -33,6 +33,10 @@ audit/revision or reducing the submitted order a second time. Deterioration betw
 and either final boundary blocks submission. No provider request is added under
 the serialized broker locks.
 
+An absent or malformed reduced quantity blocks the order without raising a
+worker error. Repeated identical cap decisions retain monitoring history but
+reuse the last decision fingerprint to suppress duplicate durable audit rows.
+
 ## Profitability comparison
 
 Freeze comparisons before evaluating outcomes: existing veto, and caution

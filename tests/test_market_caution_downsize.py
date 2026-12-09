@@ -1,14 +1,17 @@
 from datetime import timedelta
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
 
 from app.core.config import load_settings
+from app.services import monitoring
 from test_monitoring_order_relative_liquidity import NOW, _monitor
 from test_trigger_time_market_integrity import _core_live_breadth_context
 
 
 def test_fresh_caution_caps_core_quantity_once_through_monitoring_api(monkeypatch, tmp_path):
+    audits = []
     results, orders, readback = _monitor(
         monkeypatch, tmp_path, quantity=7, cycles=[(0, "50000000"), (5, "50000000")],
         settings_overrides={
@@ -17,6 +20,7 @@ def test_fresh_caution_caps_core_quantity_once_through_monitoring_api(monkeypatc
             "watch_buy_live_breadth_caution_downsize_allowed": True,
         },
         market_context=_core_live_breadth_context(up_count=442, down_count=449, observed_at=NOW),
+        cap_audits=audits,
     )
 
     assert [order.quantity for order in orders] == [2, 2], results
@@ -28,6 +32,35 @@ def test_fresh_caution_caps_core_quantity_once_through_monitoring_api(monkeypatc
     assert len(adjustments) == 2
     assert all(event["original_quantity"] == 7 and event["adjusted_quantity"] == 2
                for event in adjustments)
+    assert len(audits) == 1
+
+
+@pytest.mark.parametrize("value", [None, "missing", "invalid", True, "NaN"])
+def test_invalid_guardrail_quantity_blocks_without_worker_error(monkeypatch, tmp_path, value):
+    evaluate = monitoring.evaluate_market_regime_guardrail
+
+    def malformed_quantity(**kwargs):
+        guardrail = evaluate(**kwargs)
+        audit = {**guardrail.audit, "adjusted_quantity": value}
+        if value == "missing":
+            audit.pop("adjusted_quantity")
+        return replace(guardrail, audit=audit)
+
+    monkeypatch.setattr(monitoring, "evaluate_market_regime_guardrail", malformed_quantity)
+    audits = []
+    results, orders, _readback = _monitor(
+        monkeypatch, tmp_path, quantity=7, cycles=[(0, "50000000"), (5, "50000000")],
+        settings_overrides={
+            "market_regime_guard_enabled": True,
+            "market_context_enabled": True,
+            "watch_buy_live_breadth_caution_downsize_allowed": True,
+        },
+        market_context=_core_live_breadth_context(up_count=442, down_count=449, observed_at=NOW),
+        cap_audits=audits,
+    )
+    assert orders == []
+    assert all(row["items"][0]["block_reason"] == "market_regime_min_lot_rejected" for row in results)
+    assert len(audits) == 1
 
 
 def test_caution_environment_opt_in_preserves_broad_flag_and_trading_defaults():

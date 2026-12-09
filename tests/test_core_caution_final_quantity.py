@@ -12,13 +12,16 @@ from test_broker_final_market_regime import (
 )
 
 
-@pytest.mark.parametrize(("filled", "open_quantity", "submitted", "sector_cap", "blocked"), [
-    (0, 0, 2, None, False), (1, 0, 1, None, False),
-    (1, 0, 2, None, True), (2, 0, 1, None, True),
-    (0, 1, 2, None, True), (1, 0, 1, 70000, True),
+@pytest.mark.parametrize(("filled", "open_quantity", "submitted", "sector_cap", "blocked", "problem"), [
+    (0, 0, 2, None, False, None), (1, 0, 1, None, False, None),
+    (1, 0, 2, None, True, None), (2, 0, 1, None, True, None),
+    (0, 1, 2, None, True, None), (1, 0, 1, 70000, True, None),
+    (0, 0, 1, None, True, "missing_db"),
+    (0, 0, 1, None, True, "submission_uncertain"),
+    (0, 0, 1, None, True, "entry_closed"),
 ])
 def test_final_caution_allowance_uses_current_core_target_and_commitments(
-    monkeypatch, filled, open_quantity, submitted, sector_cap, blocked,
+    monkeypatch, filled, open_quantity, submitted, sector_cap, blocked, problem,
 ):
     settings = Settings(runtime_mode="live", automation_enabled=True, market_context_enabled=True,
                         market_context_base_url="http://core.invalid",
@@ -74,14 +77,18 @@ def test_final_caution_allowance_uses_current_core_target_and_commitments(
             )
             db.add(current)
             db.commit()
+            if problem in {"submission_uncertain", "entry_closed"}:
+                current_state = core_quantity.core_quantity_state
+                monkeypatch.setattr(core_quantity, "core_quantity_state",
+                                    lambda **kw: {**current_state(**kw), problem: True})
             command = _command(quantity=submitted)
             failure = broker_orders._evaluate_final_market_regime_boundary(
                 settings=settings, command=command, plan_item=item, market_evidence=None,
                 snapshot=_snapshot(), snapshot_error=None, evaluated_at=CHECKED_AT,
-                db=db, current_order_id=current.id,
+                db=None if problem == "missing_db" else db, current_order_id=current.id,
             )
             assert (failure is not None) is blocked
-            if blocked:
+            if blocked and problem is None:
                 assert failure[2]["baseline_quantity"] == 7
                 assert failure[2]["committed_quantity"] == filled + open_quantity
     finally:

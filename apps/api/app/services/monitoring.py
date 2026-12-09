@@ -14429,7 +14429,8 @@ def _resolve_watch_buy_order(
                 )
             if guardrail.action == 'downsize':
                 committed = state['filled_quantity'] + state['open_quantity']
-                capped = max(0, min(remaining, int(guardrail.audit['adjusted_quantity']) - committed))
+                adjusted = _parse_positive_int(guardrail.audit.get('adjusted_quantity')) or 0
+                capped = max(0, min(remaining, adjusted - committed))
                 event = {
                     'event': 'watch_buy_core_market_regime_capped',
                     'quantity': capped,
@@ -14439,18 +14440,34 @@ def _resolve_watch_buy_order(
                     'market_regime_guardrail': guardrail.audit,
                     'recorded_at': live_veto_recorded_at.isoformat(),
                 }
+                fingerprint = json_payload_hash({
+                    'revision': state['revision'], 'committed': committed,
+                    'remaining': remaining, 'quantity': capped,
+                    'guardrail': {key: guardrail.audit.get(key) for key in (
+                        'market_regime_reason_code', 'market_regime_posture', 'multiplier',
+                        'cap_notional_krw', 'original_quantity', 'adjusted_quantity',
+                        'breadth', 'breadth_freshness', 'sector', 'warnings',
+                    )},
+                })
+                history = _loaded_risk_context(item).get('monitoring_events', [])
+                if not isinstance(history, list):
+                    history = []
+                previous = next((row for row in reversed(history) if isinstance(row, dict)
+                                 and row.get('event') == event['event']), {})
+                event['decision_fingerprint'] = fingerprint
                 _record_monitoring_event(item=item, event=event)
-                db.add(ExecutionPlanItemAudit(
-                    execution_plan_item_id=item.id,
-                    event_type='watch_buy_core_market_regime_capped',
-                    source=MONITORING_WORKER_NAME,
-                    summary={'status': 'capped', 'reason': guardrail.reason_code, 'symbol': item.symbol},
-                    payload=event, occurred_at=live_veto_recorded_at,
-                ))
+                if previous.get('decision_fingerprint') != fingerprint:
+                    db.add(ExecutionPlanItemAudit(
+                        execution_plan_item_id=item.id,
+                        event_type='watch_buy_core_market_regime_capped',
+                        source=MONITORING_WORKER_NAME,
+                        summary={'status': 'capped', 'reason': guardrail.reason_code, 'symbol': item.symbol},
+                        payload=event, occurred_at=live_veto_recorded_at,
+                    ))
                 return WatchBuyOrderApproval(
                     quantity=capped or None,
                     reason=None if capped else 'market_regime_min_lot_rejected',
-                    message=None if capped else 'market-regime allowance has no additional whole share',
+                    message=None if capped else 'market regime does not prove an additional whole-share allowance',
                     details={'market_regime_guardrail': guardrail.audit},
                 )
         # Core's cumulative target and original stop remain immutable.

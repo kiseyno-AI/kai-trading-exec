@@ -7,7 +7,8 @@ import pytest
 
 from app.broker.base import BrokerAccountSnapshot, BrokerConfig
 from app.core.config import Settings
-from app.models.runtime import ExecutionPlan, ExecutionPlanItem
+from app.models.runtime import ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit
+from sqlalchemy import select
 from app.services import core_quantity, monitoring
 from app.services.broker_orders import PlaceBrokerOrderResult
 from test_broker_auth import (
@@ -31,7 +32,7 @@ class FrozenDatetime(datetime):
 def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=None,
              policy="order_relative_v1", quantity_type="core_sized", price_overrides=None,
              cycles=None, final_reason="live_buy_recent_liquidity_unavailable",
-             settings_overrides=None, market_context=None, risk_overrides=None):
+             settings_overrides=None, market_context=None, risk_overrides=None, cap_audits=None):
     settings = Settings(**{
         "database_url": f"sqlite:///{tmp_path / 'monitor.db'}", "runtime_mode": "live",
         "automation_enabled": True, "watch_buy_liquidity_policy": policy,
@@ -129,6 +130,11 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
                 assert response.status_code == 200, response.json()
                 results.append(response.json())
             readback = client.get("/execution-plans").json()
+            if cap_audits is not None:
+                with app.state.db_session_factory() as db:
+                    cap_audits.extend(db.scalars(select(ExecutionPlanItemAudit.payload).where(
+                        ExecutionPlanItemAudit.event_type == "watch_buy_core_market_regime_capped",
+                    )).all())
             return results, final_calls, readback
     finally:
         engine.dispose()
