@@ -1743,6 +1743,9 @@ def test_optional_core_response_cannot_hold_regular_monitoring_deadline(
                 items=[], filled_today_symbols=[], passive_quote_symbols=["012030"],
             )
             monkeypatch.setattr(autonomous_runtime, "_is_regular_market_session", lambda **_: True)
+            # The deadline exercises response I/O, not blocking TLS/transport initialization.
+            client = autonomous_runtime.httpx.AsyncClient(trust_env=False)
+            monkeypatch.setattr(autonomous_runtime.httpx, "AsyncClient", lambda **_: client)
             loop = asyncio.get_running_loop()
             began = loop.time()
             elapsed = None
@@ -1753,10 +1756,13 @@ def test_optional_core_response_cannot_hold_regular_monitoring_deadline(
                 coordinator._stopping = True
                 return {"status_code": 200}
 
-            await coordinator._run_periodic_loop(
-                worker_key="monitoring", interval_seconds=0.12, cycle=regular_cycle,
-            )
-            await asyncio.wait_for(response_closed.wait(), 0.5)
+            try:
+                await coordinator._run_periodic_loop(
+                    worker_key="monitoring", interval_seconds=0.12, cycle=regular_cycle,
+                )
+                await asyncio.wait_for(response_closed.wait(), 0.5)
+            finally:
+                await client.aclose()
 
         assert request_received.is_set()
         if response_kind == "dribble":

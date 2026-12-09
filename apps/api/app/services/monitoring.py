@@ -172,6 +172,10 @@ from app.services.runtime_transitions import (
     plan_item_status_for_broker_order_status,
 )
 from app.services import trigger_time_exec_agent
+from app.services.execution_liquidity import (
+    evaluate_order_liquidity,
+    uses_order_relative_liquidity,
+)
 from app.services.exec_agent_approval import (
     BuyEconomicsAssessment,
     DELEGATED_LIQUIDITY_GATE_CODE,
@@ -235,6 +239,17 @@ DYNAMIC_WATCH_BUY_APPROVAL_REASONS = frozenset(
         "zero_trigger_turnover",
         "missing_day_high_low",
         "low_trigger_turnover",
+        "order_liquidity_day_capacity_exceeded",
+        "cumulative_liquidity_unavailable",
+        "liquidity_order_notional_unavailable",
+        "liquidity_numeric_evidence_invalid",
+        "live_buy_order_liquidity_capacity_exceeded",
+        "live_buy_cumulative_liquidity_unavailable",
+        "live_buy_recent_liquidity_unavailable",
+        "live_buy_recent_liquidity_invalid",
+        "live_buy_liquidity_usage_unavailable",
+        "live_buy_liquidity_order_notional_unavailable",
+        "live_buy_liquidity_numeric_evidence_invalid",
         "account_basis_unavailable",
         "insufficient_cash",
         "risk_budget_too_small",
@@ -14206,7 +14221,11 @@ def _resolve_watch_buy_order(
             message="legacy inferred shares lack verified exec-agent approval provenance",
         )
     liquidity_tier = _watch_buy_liquidity_tier(item)
-    if liquidity_tier == "very_weak" and _watch_buy_liquidity_override(item) is None:
+    if (
+        liquidity_tier == "very_weak"
+        and _watch_buy_liquidity_override(item) is None
+        and not uses_order_relative_liquidity(settings=settings, plan_item=item)
+    ):
         approval = WatchBuyOrderApproval(
             quantity=None,
             reason="watch_buy_very_weak_liquidity",
@@ -14633,6 +14652,8 @@ def _live_watch_buy_submission_veto(
     ):
         reasons.append(market_guardrail.reason_code)
 
+    order_relative_liquidity = uses_order_relative_liquidity(settings=settings, plan_item=item)
+    liquidity_decision = None
     if settings.watch_buy_live_market_quality_veto_enabled:
         trigger_quality = _live_watch_buy_trigger_quality(price=price)
         quote_trust_reason = _live_automated_quote_trust_reason(
@@ -14650,10 +14671,43 @@ def _live_watch_buy_submission_veto(
             reasons.append("missing_day_high_low")
         turnover = trigger_quality["turnover"]
         min_turnover = settings.watch_buy_live_min_trigger_turnover_krw
-        if turnover is not None and turnover > 0 and min_turnover > 0 and turnover < min_turnover:
+        if (
+            not order_relative_liquidity
+            and turnover is not None
+            and turnover > 0
+            and min_turnover > 0
+            and turnover < min_turnover
+        ):
             reasons.append("low_trigger_turnover")
     else:
         trigger_quality = _live_watch_buy_trigger_quality(price=price)
+
+    if order_relative_liquidity:
+        entry_reference = (
+            max(observed_price or Decimal("0"), price.ask or Decimal("0"))
+            if price is not None else observed_price
+        )
+        entry_limit = _watch_buy_limit_price(item=item, observed_price=entry_reference)
+        liquidity_decision = evaluate_order_liquidity(
+            order_notional=entry_limit * Decimal(quantity or 0),
+            cumulative_turnover=trigger_quality["turnover"],
+            recent_turnover=None,
+            usage=None,
+            day_fraction=settings.watch_buy_liquidity_day_fraction,
+            recent_fraction=settings.watch_buy_liquidity_recent_fraction,
+            require_recent=False,
+        )
+        _record_monitoring_event(
+            item=item,
+            event={
+                "event": "watch_buy_liquidity_precheck",
+                "liquidity_policy": settings.watch_buy_liquidity_policy,
+                "order_liquidity": liquidity_decision.payload(),
+                "recorded_at": recorded_at.isoformat(),
+            },
+        )
+        if liquidity_decision.status in {"blocked", "unavailable"}:
+            reasons.append(liquidity_decision.reason)
 
     if not reasons:
         return None
@@ -14689,6 +14743,9 @@ def _live_watch_buy_submission_veto(
         "override": _live_watch_buy_breadth_override(item=item),
         "recorded_at": recorded_at.isoformat(),
     }
+    if liquidity_decision is not None:
+        payload["liquidity_policy"] = settings.watch_buy_liquidity_policy
+        payload["order_liquidity"] = liquidity_decision.payload()
     return WatchBuyOrderApproval(
         quantity=None,
         reason=deduped_reasons[0],

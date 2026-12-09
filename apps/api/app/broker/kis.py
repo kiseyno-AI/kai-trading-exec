@@ -8,7 +8,7 @@ import time
 from calendar import monthrange
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from hashlib import sha256
 from typing import Any, Callable, Protocol
 from urllib.parse import urlencode
@@ -1510,6 +1510,9 @@ class KisBrokerAdapter(BrokerAdapter):
         assert volume is not None
         assert day_high is not None
         assert day_low is not None
+        recent_turnover, recent_seconds, recent_start, recent_reason = _recent_krx_turnover_window(
+            response.payload.get("output2"), observed_at=observed_at, reference_at=reference_utc,
+        )
         return BrokerIntradayLiquiditySnapshot(
             symbol=symbol,
             exchange="KRX",
@@ -1537,8 +1540,21 @@ class KisBrokerAdapter(BrokerAdapter):
                 "response_metadata": {
                     "status_code": response.status_code,
                 },
+                "recent_turnover_window": {
+                    "status": "ready" if recent_turnover is not None else "unavailable",
+                    "reason": recent_reason,
+                    "start_at": recent_start.isoformat() if recent_start is not None else None,
+                    "end_at": observed_at.isoformat(),
+                    "window_seconds": recent_seconds,
+                    "endpoint": KIS_INTRADAY_MINUTE_PRICE_PATH,
+                    "tr_id": KIS_INTRADAY_MINUTE_PRICE_TR_ID,
+                    "basis": "same_response_cumulative_turnover_difference",
+                },
             },
             freshness_source="kis_exchange_intraday_minute_time",
+            recent_turnover=recent_turnover,
+            recent_window_seconds=recent_seconds,
+            recent_window_start_at=recent_start,
         )
 
     def get_domestic_cash_capacity(
@@ -2841,6 +2857,66 @@ def _parse_krx_dated_observed_at(
     except ValueError:
         return None
     return local.astimezone(UTC)
+
+
+def _recent_krx_turnover_window(
+    rows: object,
+    *,
+    observed_at: datetime,
+    reference_at: datetime,
+) -> tuple[Decimal | None, int | None, datetime | None, str | None]:
+    """Use actual same-response anchors; never impute an opening or future total."""
+    local_end = observed_at.astimezone(KIS_TIMEZONE)
+    session_start = local_end.replace(hour=9, minute=0, second=0, microsecond=0)
+    session_end = local_end.replace(hour=15, minute=30, second=0, microsecond=0)
+    if local_end.date() != reference_at.astimezone(KIS_TIMEZONE).date() or not session_start <= local_end <= session_end:
+        return None, None, None, "outside_regular_session"
+    if observed_at > reference_at:
+        return None, None, None, "future_endpoint"
+    start_at = max(observed_at - timedelta(seconds=600), session_start.astimezone(UTC))
+    seconds = int((observed_at - start_at).total_seconds())
+    if seconds < 60:
+        return None, None, None, "insufficient_window"
+    if not isinstance(rows, list):
+        return None, None, None, "invalid_rows"
+    previous_at = None
+    previous_total = None
+    end_total = None
+    anchor_total = None
+    for row in rows:
+        if not isinstance(row, dict):
+            return None, None, None, "invalid_rows"
+        row_at = _parse_krx_dated_observed_at(
+            row.get("stck_bsop_date") or row.get("STCK_BSOP_DATE"),
+            row.get("stck_cntg_hour") or row.get("STCK_CNTG_HOUR"),
+        )
+        if row_at is None:
+            return None, None, None, "invalid_minute_timestamp"
+        if row_at < start_at:
+            continue
+        if row_at > observed_at or row_at.astimezone(KIS_TIMEZONE).date() != local_end.date():
+            return None, None, None, "invalid_minute_timestamp"
+        if (previous_at is None and row_at != observed_at) or (
+            previous_at is not None and previous_at - row_at != timedelta(seconds=60)
+        ):
+            return None, None, None, "minute_sequence_invalid"
+        price = _parse_decimal(row.get("stck_prpr") if "stck_prpr" in row else row.get("STCK_PRPR"))
+        total = _parse_decimal(row.get("acml_tr_pbmn") if "acml_tr_pbmn" in row else row.get("ACML_TR_PBMN"))
+        if price is None or price <= 0 or total is None or total < 0:
+            return None, None, None, "invalid_minute_values"
+        if previous_total is not None and total > previous_total:
+            return None, None, None, "cumulative_decrease"
+        if end_total is None:
+            end_total = total
+        if row_at == start_at:
+            anchor_total = total
+        previous_at, previous_total = row_at, total
+    if anchor_total is not None and end_total is not None:
+        try:
+            return end_total - anchor_total, seconds, start_at, None
+        except DecimalException:
+            return None, None, None, "invalid_window_difference"
+    return None, None, None, "missing_anchor"
 
 
 def _parse_overseas_bar_observed_at(

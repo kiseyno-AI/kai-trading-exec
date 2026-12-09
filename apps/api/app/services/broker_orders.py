@@ -79,6 +79,11 @@ from app.services.broker_auth import ensure_authenticated_broker_session
 from app.services.broker_order_state import CAPITAL_RESERVING_ORDER_STATUSES
 from app.services.domestic_order_router import RouteDecision, resolve_domestic_order_route
 from app.services.execution_failures import record_actionable_execution_failure
+from app.services.execution_liquidity import (
+    RECENT_WINDOW_SECONDS,
+    evaluate_order_liquidity,
+    uses_order_relative_liquidity,
+)
 from app.services.execution_lineage import (
     SELL_MONITOR_AUTHORITY_KEY,
     decision_lineage_for_plan_item,
@@ -3132,6 +3137,9 @@ def _place_broker_order_serialized(
             evidence=market_evidence,
             reference_at=final_market_reference_at,
             diagnostics=market_evidence_diagnostics,
+            db=db, adapter=adapter, current_order=order,
+            execution_scope=current_execution_scope,
+            account_snapshot=symbol_exposure_snapshot,
         )
         if market_evidence_failure is not None:
             block_reason, message = market_evidence_failure
@@ -3376,6 +3384,15 @@ def _place_broker_order_serialized(
                 final_command_metadata[SYMBOL_EXPOSURE_RESERVATION_METADATA_KEY] = (
                     final_symbol_exposure_reservation
                 )
+            if "liquidity_policy" in market_evidence_diagnostics:
+                # Include preparation evidence in the existing durable intent
+                # commit. A process loss during place_order must not erase why
+                # this order reached the final checks. This is not permission
+                # to skip the checks after commit and lock reacquisition.
+                final_command_metadata["liquidity_policy"] = {
+                    **_final_evidence_audit_payload(market_evidence_diagnostics).get("liquidity_policy", {}),
+                    "validation_stage": "prepared_before_final_rechecks",
+                }
             order.request_metadata = _redacted_payload(final_command_metadata) or {}
             order.limit_price = routed_command.limit_price
             db.add(order)
@@ -3744,6 +3761,9 @@ def _place_broker_order_serialized(
                 evidence=market_evidence,
                 reference_at=final_market_reference_at,
                 diagnostics=market_evidence_diagnostics,
+                db=db, adapter=adapter, current_order=order,
+                execution_scope=current_execution_scope,
+                account_snapshot=symbol_exposure_snapshot,
             )
             if market_evidence_failure is not None:
                 block_reason, message = market_evidence_failure
@@ -4450,6 +4470,9 @@ def _place_broker_order_serialized(
                 evidence=market_evidence,
                 reference_at=immediate_boundary_checked_at,
                 diagnostics=market_evidence_diagnostics,
+                db=db, adapter=adapter, current_order=order,
+                execution_scope=current_execution_scope,
+                account_snapshot=symbol_exposure_snapshot,
             )
         )
         if immediate_market_evidence_failure is not None:
@@ -4573,6 +4596,14 @@ def _place_broker_order_serialized(
                     "final_broker_snapshot": metrics,
                 },
             )
+        if "liquidity_policy" in market_evidence_diagnostics:
+            order.request_metadata = {
+                **(order.request_metadata or {}),
+                "liquidity_policy": {
+                    **_final_evidence_audit_payload(market_evidence_diagnostics).get("liquidity_policy", {}),
+                    "validation_stage": "final_pre_submit",
+                },
+            }
         broker_call_started = True
         placement = adapter.place_order(
             session_state.access_token or "",
@@ -5659,11 +5690,26 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
                 "expected_market", "observed_market", "breadth_present", "reason_code",
                 "action", "posture", "submitted_quantity", "baseline_quantity", "adjusted_quantity",
             },
+            "liquidity_policy": {
+                "policy_version", "status", "reason", "order_notional", "cumulative_turnover",
+                "recent_turnover", "window_start_at", "window_end_at", "window_seconds",
+                "window_status", "window_reason",
+                "evaluated_at", "day_fraction", "recent_fraction", "max_age_seconds", "usage_reason",
+                "day_filled_notional", "recent_filled_notional", "pending_notional",
+                "remaining_day_capacity", "remaining_recent_capacity", "max_additional_notional",
+            },
             "fetch": {"status", "exception_type", "code", "status_code"},
         }
         # Core's diagnostic strings are not API enums. Retain only known public
         # producer values; new/unknown strings are correlation-safe digests.
         public_text_values = {
+            "window_status": {"ready", "unavailable"},
+            "window_reason": {
+                "outside_regular_session", "future_endpoint", "insufficient_window",
+                "invalid_rows", "invalid_minute_timestamp", "minute_sequence_invalid",
+                "invalid_minute_values", "cumulative_decrease", "invalid_window_difference",
+                "missing_anchor",
+            },
             "source": {"kis_exchange_intraday_minute_time", "transport_received_at_untrusted"},
             "provider": {"kis"},
             "endpoint": {"/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice"},
@@ -5736,7 +5782,7 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
         payload = {
             key: project(key, fields)
             for key, fields in value.items()
-            if key in {"turnover", "market_regime"} and isinstance(fields, dict)
+            if key in {"turnover", "market_regime", "liquidity_policy"} and isinstance(fields, dict)
         }
         encoded = jsonable_encoder(payload, custom_encoder={Decimal: str})
         if len(json.dumps(encoded, allow_nan=False)) > 8192:
@@ -5788,6 +5834,13 @@ def _persist_runtime_safety_fence(
             "market_regime_final_boundary_changed",
             "market_regime_final_evidence_unavailable",
             "final_broker_snapshot_unavailable",
+            "live_buy_cumulative_liquidity_unavailable",
+            "live_buy_recent_liquidity_unavailable",
+            "live_buy_recent_liquidity_invalid",
+            "live_buy_liquidity_usage_unavailable",
+            "live_buy_order_liquidity_capacity_exceeded",
+            "live_buy_liquidity_order_notional_unavailable",
+            "live_buy_liquidity_numeric_evidence_invalid",
         }
     )
     message = message_override or (
@@ -7874,6 +7927,11 @@ def _automated_kis_buy_market_evidence_failure(
     evidence: AutomatedKisBuyMarketEvidence | None,
     reference_at: datetime,
     diagnostics: dict[str, object] | None = None,
+    db: Session | None = None,
+    adapter: BrokerAdapter | None = None,
+    current_order: BrokerOrder | None = None,
+    execution_scope: dict[str, object] | None = None,
+    account_snapshot: BrokerAccountSnapshot | None = None,
 ) -> tuple[str, str] | None:
     if diagnostics is not None:
         diagnostics.clear()
@@ -8105,7 +8163,17 @@ def _automated_kis_buy_market_evidence_failure(
                 }
             except Exception:
                 diagnostics["turnover"] = {"fetch": {"status": "diagnostics_error"}}
-        if plan_item is not None and is_short_term_watch_buy_intent(plan_item.intent):
+        if uses_order_relative_liquidity(settings=settings, plan_item=plan_item):
+            liquidity_failure = _order_relative_buy_liquidity_failure(
+                settings=settings, command=command, plan_item=plan_item,
+                liquidity_snapshot=evidence.liquidity_snapshot, evaluated_at=evaluated_at,
+                db=db, adapter=adapter, current_order=current_order,
+                execution_scope=execution_scope, account_snapshot=account_snapshot,
+                diagnostics=diagnostics,
+            )
+            if liquidity_failure is not None:
+                return liquidity_failure
+        elif plan_item is not None and is_short_term_watch_buy_intent(plan_item.intent):
             live_turnover = trusted_live_market_decimal(
                 delegated_market_context,
                 field="turnover",
@@ -8133,6 +8201,110 @@ def _automated_kis_buy_market_evidence_failure(
                 f"live_buy_{delegated_rejections[0]}",
                 "automated KIS buy failed a delegated Core gate at the final broker boundary",
             )
+    return None
+
+
+def _order_relative_buy_liquidity_failure(
+    *,
+    settings: Settings,
+    command: PlaceOrderRequest,
+    plan_item: ExecutionPlanItem,
+    liquidity_snapshot: BrokerIntradayLiquiditySnapshot | None,
+    evaluated_at: datetime,
+    db: Session | None,
+    adapter: BrokerAdapter | None,
+    current_order: BrokerOrder | None,
+    execution_scope: dict[str, object] | None,
+    account_snapshot: BrokerAccountSnapshot | None,
+    diagnostics: dict[str, object] | None,
+) -> tuple[str, str] | None:
+    """Recheck observed capacity under the caller's existing account lock."""
+    from app.services.liquidity_usage import load_liquidity_usage
+
+    context = _broker_delegated_gate_market_context(
+        settings=settings, evaluated_at=evaluated_at, plan_item=plan_item,
+        liquidity_snapshot=liquidity_snapshot,
+        max_age_seconds=settings.watch_buy_liquidity_max_age_seconds,
+    )
+    cumulative = trusted_live_market_decimal(context, field="turnover", evaluated_at=evaluated_at)
+    if diagnostics is not None and isinstance(diagnostics.get("turnover"), dict):
+        diagnostics["turnover"].update({
+            "valid": cumulative is not None,
+            "max_age_seconds": settings.watch_buy_liquidity_max_age_seconds,
+        })
+    snapshot = liquidity_snapshot
+    start = snapshot.recent_window_start_at if snapshot is not None else None
+    end = snapshot.observed_at if snapshot is not None else None
+    seconds = snapshot.recent_window_seconds if snapshot is not None else None
+    window_proof = snapshot.payload.get("recent_turnover_window") if snapshot is not None and isinstance(snapshot.payload, dict) else None
+    aware_window = (
+        isinstance(start, datetime) and start.tzinfo is not None and start.utcoffset() is not None
+        and isinstance(end, datetime) and end.tzinfo is not None and end.utcoffset() is not None
+    )
+    session_open = evaluated_at.astimezone(ZoneInfo(settings.market_timezone)).replace(hour=9, minute=0, second=0, microsecond=0)
+    valid_window = bool(
+        cumulative is not None and aware_window and type(seconds) is int
+        and 60 <= seconds <= RECENT_WINDOW_SECONDS
+        and (end - start).total_seconds() == seconds
+        and start >= session_open
+        and (seconds == RECENT_WINDOW_SECONDS or start == session_open)
+        and isinstance(window_proof, dict) and window_proof.get("status") == "ready"
+        and window_proof.get("basis") == "same_response_cumulative_turnover_difference"
+        and window_proof.get("start_at") == start.isoformat()
+        and window_proof.get("end_at") == end.isoformat()
+        and window_proof.get("window_seconds") == seconds
+        and window_proof.get("endpoint") == "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice"
+        and window_proof.get("tr_id") == "FHKST03010200"
+    )
+    recent = snapshot.recent_turnover if valid_window and snapshot is not None else None
+    usage = None
+    usage_reason = "liquidity_usage_unavailable"
+    if valid_window and db is not None and adapter is not None and current_order is not None:
+        # The authenticated snapshot was loaded before locks. Its original time
+        # must still be valid at each final boundary; this performs no I/O.
+        account_at = account_snapshot.observed_at if account_snapshot is not None else None
+        if (
+            isinstance(account_at, datetime) and account_at.tzinfo is not None
+            and account_at.utcoffset() is not None
+            and -timedelta(seconds=settings.monitoring_max_quote_future_skew_seconds)
+            <= evaluated_at - account_at
+            <= timedelta(seconds=settings.exec_agent_max_account_snapshot_age_seconds)
+        ):
+            usage, usage_reason = load_liquidity_usage(
+                db=db, settings=settings, adapter=adapter, current_order=current_order,
+                execution_scope=execution_scope, snapshot=account_snapshot,
+                evaluated_at=evaluated_at, window_start_at=start,
+            )
+    limit = command.limit_price
+    quantity = command.quantity
+    notional = limit * quantity if isinstance(limit, Decimal) and limit.is_finite() and limit > 0 and type(quantity) is int and quantity > 0 else Decimal("0")
+    decision = evaluate_order_liquidity(
+        order_notional=notional, cumulative_turnover=cumulative,
+        recent_turnover=recent, usage=usage,
+        day_fraction=settings.watch_buy_liquidity_day_fraction,
+        recent_fraction=settings.watch_buy_liquidity_recent_fraction,
+    )
+    if diagnostics is not None:
+        diagnostics["liquidity_policy"] = {
+            **decision.payload(), "order_notional": notional,
+            "remaining_day_capacity": decision.remaining_day_capacity,
+            "remaining_recent_capacity": decision.remaining_recent_capacity,
+            "max_additional_notional": decision.max_additional_notional,
+            "cumulative_turnover": cumulative, "recent_turnover": recent,
+            "window_start_at": start, "window_end_at": end,
+            "window_seconds": seconds, "evaluated_at": evaluated_at,
+            "window_status": window_proof.get("status") if isinstance(window_proof, dict) else None,
+            "window_reason": window_proof.get("reason") if isinstance(window_proof, dict) else None,
+            "day_fraction": settings.watch_buy_liquidity_day_fraction,
+            "recent_fraction": settings.watch_buy_liquidity_recent_fraction,
+            "max_age_seconds": settings.watch_buy_liquidity_max_age_seconds,
+            "usage_reason": usage_reason,
+            "day_filled_notional": usage.day_filled_notional if usage is not None else None,
+            "recent_filled_notional": usage.recent_filled_notional if usage is not None else None,
+            "pending_notional": usage.pending_notional if usage is not None else None,
+        }
+    if decision.status != "allowed":
+        return f"live_buy_{decision.reason}", "automated buy lacks sufficient verified order-relative liquidity"
     return None
 
 
@@ -8313,7 +8485,9 @@ def _broker_delegated_gate_market_context(
     plan_item: ExecutionPlanItem | None,
     liquidity_snapshot: BrokerIntradayLiquiditySnapshot | None = None,
     diagnostics: dict[str, object] | None = None,
+    max_age_seconds: int | None = None,
 ) -> dict[str, object]:
+    max_age_seconds = settings.monitoring_max_quote_age_seconds if max_age_seconds is None else max_age_seconds
     snapshot = liquidity_snapshot
     payload = snapshot.payload if isinstance(snapshot, BrokerIntradayLiquiditySnapshot) and isinstance(snapshot.payload, dict) else {}
     expected_exchange = "KRX"
@@ -8354,7 +8528,7 @@ def _broker_delegated_gate_market_context(
         + timedelta(seconds=settings.monitoring_max_quote_future_skew_seconds)
         and normalized_observed_at
         >= normalized_evaluated_at
-        - timedelta(seconds=settings.monitoring_max_quote_age_seconds)
+        - timedelta(seconds=max_age_seconds)
     )
     turnover = snapshot.turnover if valid_proof and snapshot is not None else None
     if diagnostics is not None:
@@ -8379,7 +8553,7 @@ def _broker_delegated_gate_market_context(
                 "endpoint": payload.get("endpoint") if valid_proof else None,
                 "tr_id": payload.get("tr_id") if valid_proof else None,
                 "observed_at": normalized_observed_at.isoformat() if valid_proof and normalized_observed_at is not None else None,
-                "max_age_seconds": settings.monitoring_max_quote_age_seconds,
+                "max_age_seconds": max_age_seconds,
                 "max_future_skew_seconds": settings.monitoring_max_quote_future_skew_seconds,
             }
         },
