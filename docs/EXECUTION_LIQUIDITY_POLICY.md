@@ -102,6 +102,9 @@ window. This parsing reuses the existing request and adds no per-tick REST call.
 also records `recent_turnover_window` status, reason, start/end, duration and
 endpoint/TR provenance. Legacy callers retain their original fields and return
 behavior when recent evidence is unavailable.
+The persisted `liquidity_policy.window_status` and `window_reason` distinguish
+missing anchors and minute-sequence gaps from genuine zero trading, allowing
+operators to measure these rejections without another provider request.
 
 ## Configuration
 

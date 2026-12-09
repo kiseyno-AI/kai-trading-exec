@@ -5693,6 +5693,7 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
             "liquidity_policy": {
                 "policy_version", "status", "reason", "order_notional", "cumulative_turnover",
                 "recent_turnover", "window_start_at", "window_end_at", "window_seconds",
+                "window_status", "window_reason",
                 "evaluated_at", "day_fraction", "recent_fraction", "max_age_seconds", "usage_reason",
                 "day_filled_notional", "recent_filled_notional", "pending_notional",
                 "remaining_day_capacity", "remaining_recent_capacity", "max_additional_notional",
@@ -5702,6 +5703,13 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
         # Core's diagnostic strings are not API enums. Retain only known public
         # producer values; new/unknown strings are correlation-safe digests.
         public_text_values = {
+            "window_status": {"ready", "unavailable"},
+            "window_reason": {
+                "outside_regular_session", "future_endpoint", "insufficient_window",
+                "invalid_rows", "invalid_minute_timestamp", "minute_sequence_invalid",
+                "invalid_minute_values", "cumulative_decrease", "invalid_window_difference",
+                "missing_anchor",
+            },
             "source": {"kis_exchange_intraday_minute_time", "transport_received_at_untrusted"},
             "provider": {"kis"},
             "endpoint": {"/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice"},
@@ -8285,6 +8293,8 @@ def _order_relative_buy_liquidity_failure(
             "cumulative_turnover": cumulative, "recent_turnover": recent,
             "window_start_at": start, "window_end_at": end,
             "window_seconds": seconds, "evaluated_at": evaluated_at,
+            "window_status": window_proof.get("status") if isinstance(window_proof, dict) else None,
+            "window_reason": window_proof.get("reason") if isinstance(window_proof, dict) else None,
             "day_fraction": settings.watch_buy_liquidity_day_fraction,
             "recent_fraction": settings.watch_buy_liquidity_recent_fraction,
             "max_age_seconds": settings.watch_buy_liquidity_max_age_seconds,

@@ -243,7 +243,6 @@ DYNAMIC_WATCH_BUY_APPROVAL_REASONS = frozenset(
         "cumulative_liquidity_unavailable",
         "liquidity_order_notional_unavailable",
         "liquidity_numeric_evidence_invalid",
-        "liquidity_numeric_evidence_invalid",
         "live_buy_order_liquidity_capacity_exceeded",
         "live_buy_cumulative_liquidity_unavailable",
         "live_buy_recent_liquidity_unavailable",

@@ -1023,8 +1023,9 @@ settings, provenance and retry semantics. Blocks include
 `final_evidence.liquidity_policy`; a submitted order retains the final decision
 in `request_metadata.liquidity_policy`. Both contain bounded policy/version,
 observed denominators/window, proposed notional, consumed/reserved notional,
-remaining capacity and evaluation time. Missing evidence is unavailable,
-and a monitoring `pending_final` result cannot authorize a broker submission.
+remaining capacity and evaluation time. Missing evidence is unavailable;
+`window_status`/`window_reason` explain missing anchors or invalid minute sequences.
+A monitoring `pending_final` result cannot authorize a broker submission.
 Minute evidence uses its separate configured maximum age (90 seconds initially);
 the executable quote limit remains unchanged (30 seconds by default).
 The existing durable final-command commit stores preparation evidence marked

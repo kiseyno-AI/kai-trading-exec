@@ -247,6 +247,11 @@ def test_unproven_or_insufficient_capacity_stays_blocked_with_durable_audit(tmp_
         assert audit["policy_version"] == "order_relative_liquidity_v1"
         assert audit["status"] in {"blocked", "unavailable"}
         assert audit["reason"] == reason.removeprefix("live_buy_")
+        if options.get("evidence") in {"gap", "recent_missing"}:
+            assert audit["window_status"] == "unavailable"
+            assert audit["window_reason"] == (
+                "minute_sequence_invalid" if options["evidence"] == "gap" else "missing_anchor"
+            )
         assert order.response_metadata["final_evidence"]["liquidity_policy"] == audit
         if options.get("pending_quantity"):
             assert Decimal(audit["pending_notional"]) == Decimal("565000")

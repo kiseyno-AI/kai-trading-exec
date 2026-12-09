@@ -138,16 +138,39 @@ def load_liquidity_usage(
     )
     if pending.indeterminate_order is not None:
         return None, "liquidity_usage_scope_indeterminate"
+    db.scalars(select(BrokerOrder).where(
+        BrokerOrder.id == current_order.id,
+    ).options(undefer(BrokerOrder.request_metadata), selectinload(BrokerOrder.fills)).execution_options(
+        populate_existing=True,
+    )).all()
+    if not _select_local_orders_for_execution_scope(
+        orders=[current_order], execution_scope=execution_scope,
+    ).matching_orders:
+        return None, "liquidity_usage_scope_indeterminate"
+    # Every local fill can reduce a reservation, even without a broker open row.
+    for local in (current_order, *pending.matching_orders):
+        fills = list(local.fills)
+        try:
+            if fills and _self_cross_local_order_remaining_quantity(local) is None:
+                return None, "liquidity_usage_fills_indeterminate"
+            for fill in fills:
+                filled_at = _utc(fill.filled_at)
+                price = Decimal(fill.price)
+                if (
+                    filled_at > evaluated_at
+                    or (local.submitted_at is not None and filled_at < _utc(local.submitted_at))
+                    or fill.symbol != local.symbol or fill.side != "buy"
+                    or type(fill.quantity) is not int or fill.quantity <= 0
+                    or (fill.base_quantity is not None and fill.base_quantity != fill.quantity)
+                    or not price.is_finite() or price <= 0
+                ):
+                    return None, "liquidity_usage_fills_indeterminate"
+        except (DecimalException, TypeError, ValueError):
+            return None, "liquidity_usage_fills_indeterminate"
     own_rows = [
         row for row in snapshot.open_orders
         if _order_identity_claims_overlap(local=current_order, snapshot=row)
     ]
-    if own_rows:
-        db.scalars(select(BrokerOrder).where(
-            BrokerOrder.id == current_order.id,
-        ).options(selectinload(BrokerOrder.fills)).execution_options(
-            populate_existing=True,
-        )).all()
     # A smaller broker remainder can hide fills not yet reconciled locally.
     # Their price/time cannot be inferred from the reservation price.
     for row in snapshot.open_orders:

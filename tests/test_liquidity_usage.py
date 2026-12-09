@@ -625,3 +625,51 @@ def test_terminal_progress_missing_from_latest_observation_cannot_reuse_old_posi
             day_filled_notional=Decimal("4000"), recent_filled_notional=Decimal("4000"),
         ), None)
     engine.dispose()
+
+
+@pytest.mark.parametrize("evidence", ["unmatched_future", "unmatched_past", "current_future", "foreign_future"])
+def test_local_fill_evidence_is_validated_before_reducing_any_reservation(db, evidence):
+    current = order(db, status="submission_pending")
+    if evidence == "current_future":
+        peer = current
+    else:
+        metadata = {"exchange": "KRX", "execution_scope": dict(SCOPE)}
+        if evidence == "foreign_future":
+            metadata["execution_scope"]["account_scope"] = "b" * 24
+        peer = order(db, status="partially_filled", request_metadata=metadata)
+    fill(db, peer, quantity=9, at=(
+        NOW - timedelta(minutes=1) if evidence == "unmatched_past"
+        else NOW + timedelta(minutes=1)
+    ))
+
+    result = load(db, current)
+
+    if evidence in {"unmatched_future", "current_future"}:
+        assert result == (None, "liquidity_usage_fills_indeterminate")
+    elif evidence == "unmatched_past":
+        assert result == (LiquidityUsage(
+            day_filled_notional=Decimal("9000"), recent_filled_notional=Decimal("9000"),
+            pending_notional=Decimal("1000"),
+        ), None)
+    else:
+        assert result == (LiquidityUsage(), None)
+
+
+def test_current_fill_refresh_without_snapshot_own_row_preserves_dirty_metadata(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'current-fill.db'}")
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False) as db:
+        current = order(db, status="submission_pending")
+        db.commit()
+        assert load(db, current) == (LiquidityUsage(), None)
+
+        with Session(engine) as writer:
+            fill(writer, writer.get(BrokerOrder, current.id), quantity=9,
+                 at=NOW + timedelta(minutes=1))
+            writer.commit()
+
+        current.request_metadata = {**current.request_metadata, "pre_submit_marker": "kept"}
+
+        assert load(db, current) == (None, "liquidity_usage_fills_indeterminate")
+        assert current.request_metadata["pre_submit_marker"] == "kept"
+    engine.dispose()
