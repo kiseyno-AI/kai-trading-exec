@@ -55,6 +55,7 @@ from app.services.corporate_action_quarantine_contract import (
     validate_reviewed_corporate_action_quarantine,
 )
 from app.services.fill_economics import effective_fill_quantity
+from app.services.krx_watch_market_context import with_krx_stock_relative_context
 from app.services.fill_idempotency import (
     dedupe_execution_fills,
     execution_fills_have_relevant_conflicting_identity,
@@ -14191,6 +14192,36 @@ def _live_market_regime_context_for_item(
     )
 
 
+def _krx_market_recovery_applies(*, settings: Settings, item: ExecutionPlanItem) -> bool:
+    return bool(
+        settings.watch_buy_krx_market_recovery_enabled
+        and settings.watch_buy_live_breadth_caution_downsize_allowed
+        and item.intent in INTRADAY_WATCH_BUY_INTENTS
+        and isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized'
+        and _live_watch_buy_veto_applies(settings=settings, item=item)
+    )
+
+
+def _krx_stock_context_for_item(
+    *, settings: Settings, item: ExecutionPlanItem, price: MonitoringPriceRequest | None,
+    market_context: dict[str, object], evaluated_at: datetime,
+) -> dict[str, object]:
+    policy = item.quantity_policy if isinstance(item.quantity_policy, dict) else {}
+    sizing = policy.get('sizing_inputs')
+    sizing = sizing if isinstance(sizing, dict) else {}
+    provenance = price.provenance if price is not None and isinstance(price.provenance, dict) else {}
+    field_sources = provenance.get('field_sources')
+    return with_krx_stock_relative_context(
+        settings=settings, context=market_context, symbol=item.symbol, exchange=_plan_item_exchange(item),
+        bid=price.bid if price is not None else None, ask=price.ask if price is not None else None,
+        observed_at=price.observed_at if price is not None else None,
+        freshness_source=price.freshness_source if price is not None else '',
+        field_sources=field_sources if isinstance(field_sources, dict) else {}, now=evaluated_at,
+        baseline=sizing.get('stock_relative_baseline') if policy.get('type') == 'core_sized' else None,
+        decision_snapshot_id=item.decision_snapshot_id, source_market_date=item.source_market_date,
+    )
+
+
 def _live_sector_account_context(
     *,
     settings: Settings,
@@ -14319,6 +14350,16 @@ def _resolve_watch_buy_order(
         item=item,
         evaluated_at=live_veto_recorded_at,
     )
+    market_context = None
+    if _live_watch_buy_veto_applies(settings=settings, item=item):
+        market_context = _live_market_regime_context_for_item(
+            settings=settings, item=item, evaluated_at=live_veto_recorded_at,
+        )
+        if _krx_market_recovery_applies(settings=settings, item=item):
+            market_context = _krx_stock_context_for_item(
+                settings=settings, item=item, price=price,
+                market_context=market_context, evaluated_at=live_veto_recorded_at,
+            )
     live_veto = _live_watch_buy_submission_veto(
         settings=settings,
         item=item,
@@ -14326,6 +14367,7 @@ def _resolve_watch_buy_order(
         price=price,
         quantity=quantity,
         recorded_at=live_veto_recorded_at,
+        market_context=market_context,
     )
     if live_veto is not None:
         _record_live_watch_buy_submission_veto(
@@ -14400,11 +14442,12 @@ def _resolve_watch_buy_order(
             and _live_watch_buy_veto_applies(settings=settings, item=item)
         ):
             state = core_quantity_state(db=db, item=item)
+            market_context = market_context or _live_market_regime_context_for_item(
+                settings=settings, item=item, evaluated_at=live_veto_recorded_at,
+            )
             guardrail = evaluate_market_regime_guardrail(
                 settings=settings,
-                context=_live_market_regime_context_for_item(
-                    settings=settings, item=item, evaluated_at=live_veto_recorded_at,
-                ),
+                context=market_context,
                 market_date=live_filter_market_date,
                 original_quantity=state['target_quantity'],
                 original_notional=entry_price * state['target_quantity'],
@@ -14414,6 +14457,7 @@ def _resolve_watch_buy_order(
                     source_market_date=item.source_market_date, evaluated_at=live_veto_recorded_at,
                 ),
                 now=live_veto_recorded_at,
+                krx_core_watch=True,
             )
             if guardrail.rejected or (
                 guardrail.action == 'downsize'
@@ -14446,7 +14490,7 @@ def _resolve_watch_buy_order(
                     'guardrail': {key: guardrail.audit.get(key) for key in (
                         'market_regime_reason_code', 'market_regime_posture', 'multiplier',
                         'cap_notional_krw', 'original_quantity', 'adjusted_quantity',
-                        'breadth', 'breadth_freshness', 'sector', 'warnings',
+                        'breadth', 'breadth_freshness', 'sector', 'warnings', 'krx_market_recovery',
                     )},
                 })
                 history = _loaded_risk_context(item).get('monitoring_events', [])
@@ -14647,10 +14691,11 @@ def _live_watch_buy_submission_veto(
     price: MonitoringPriceRequest | None,
     quantity: int | None,
     recorded_at: datetime,
+    market_context: dict[str, object] | None = None,
 ) -> WatchBuyOrderApproval | None:
     if not _live_watch_buy_veto_applies(settings=settings, item=item):
         return None
-    market_context = _live_market_regime_context_for_item(
+    market_context = market_context or _live_market_regime_context_for_item(
         settings=settings,
         item=item,
         evaluated_at=recorded_at,

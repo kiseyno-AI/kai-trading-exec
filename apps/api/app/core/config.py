@@ -80,6 +80,7 @@ class Settings(BaseModel):
     watch_buy_live_market_quality_veto_enabled: bool = True
     watch_buy_live_market_regime_downsize_allowed: bool = False
     watch_buy_live_breadth_caution_downsize_allowed: bool = False
+    watch_buy_krx_market_recovery_enabled: bool = False
     watch_buy_live_min_trigger_turnover_krw: Decimal = Field(default=Decimal("100000000"), ge=0)
     watch_buy_liquidity_policy: Literal["legacy", "order_relative_v1"] = "legacy"
     watch_buy_liquidity_day_fraction: Decimal = Field(
@@ -572,6 +573,7 @@ _ENV_FIELDS = {
     "WATCH_BUY_LIVE_MARKET_QUALITY_VETO_ENABLED": "watch_buy_live_market_quality_veto_enabled",
     "WATCH_BUY_LIVE_MARKET_REGIME_DOWNSIZE_ALLOWED": "watch_buy_live_market_regime_downsize_allowed",
     "WATCH_BUY_LIVE_BREADTH_CAUTION_DOWNSIZE_ALLOWED": "watch_buy_live_breadth_caution_downsize_allowed",
+    "WATCH_BUY_KRX_MARKET_RECOVERY_ENABLED": "watch_buy_krx_market_recovery_enabled",
     "WATCH_BUY_LIVE_MIN_TRIGGER_TURNOVER_KRW": "watch_buy_live_min_trigger_turnover_krw",
     "WATCH_BUY_LIQUIDITY_POLICY": "watch_buy_liquidity_policy",
     "WATCH_BUY_LIQUIDITY_DAY_FRACTION": "watch_buy_liquidity_day_fraction",

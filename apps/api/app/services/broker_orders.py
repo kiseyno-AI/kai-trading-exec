@@ -143,6 +143,7 @@ from app.services.fifo_inventory import (
     load_fifo_isolation_cursor,
 )
 from app.services.json_compaction import PLAN_ITEM_SUBMISSION_RISK_KEYS, json_payload_hash
+from app.services.krx_watch_market_context import with_krx_stock_relative_context
 from app.services.live_market_context import (
     enrich_account_context_with_live_sector_identity,
     live_market_breadth_is_current,
@@ -10911,6 +10912,33 @@ def _warm_final_market_regime_sector_context(
     )
 
 
+def _krx_recovery_book_field_sources(
+    context: BrokerLiveMarketContext | None, *, symbol: str, exchange: str,
+) -> dict[str, object]:
+    if (context is None or context.symbol != symbol or context.exchange.upper() != exchange
+        or context.freshness_source != 'kis_exchange_orderbook_time'):
+        return {}
+    payload = context.payload if isinstance(context.payload, dict) else {}
+    endpoint, tr_id = '/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn', 'FHKST01010200'
+    if payload.get('provider') != 'kis' or payload.get('endpoint') != endpoint or payload.get('tr_id') != tr_id:
+        return {}
+    sources, output = payload.get('field_sources'), payload.get('output')
+    if not isinstance(sources, dict) or not isinstance(output, dict):
+        return {}
+    proof = {}
+    for side, fields in (
+        ('bid', ('bid', 'bid_price', 'best_bid', 'bidp1', 'bidp')),
+        ('ask', ('ask', 'ask_price', 'best_ask', 'askp1', 'askp')),
+    ):
+        source = sources.get(side)
+        if (not isinstance(source, dict) or source.get('field') not in fields
+            or source.get('endpoint') != endpoint or source.get('tr_id') != tr_id
+            or _positive_decimal(output.get(source['field'])) != getattr(context, side)):
+            return {}
+        proof[side] = {'freshness_source': context.freshness_source, 'observed_at': context.observed_at.isoformat()}
+    return proof
+
+
 def _evaluate_final_market_regime_boundary(
     *,
     settings: Settings,
@@ -11102,6 +11130,21 @@ def _evaluate_final_market_regime_boundary(
     current_market_date = _normalize_utc_datetime(evaluated_at).astimezone(
         ZoneInfo(settings.market_timezone)
     ).date()
+    if scoped_core_watch:
+        sizing_inputs = plan_item.quantity_policy.get('sizing_inputs')
+        sizing_inputs = sizing_inputs if isinstance(sizing_inputs, dict) else {}
+        context = with_krx_stock_relative_context(
+            settings=settings, context=context, symbol=command.symbol, exchange=exchange,
+            bid=live_context.bid if live_context is not None else None,
+            ask=live_context.ask if live_context is not None else None,
+            observed_at=live_context.observed_at if live_context is not None else None,
+            freshness_source=live_context.freshness_source if live_context is not None else '',
+            field_sources=_krx_recovery_book_field_sources(live_context, symbol=command.symbol, exchange=exchange),
+            now=evaluated_at,
+            baseline=sizing_inputs.get('stock_relative_baseline'),
+            decision_snapshot_id=plan_item.decision_snapshot_id,
+            source_market_date=plan_item.source_market_date,
+        )
     decision = evaluate_market_regime_guardrail(
         settings=settings,
         context=context,
@@ -11115,6 +11158,7 @@ def _evaluate_final_market_regime_boundary(
         reference_price=reference_price,
         account_context=account_context,
         now=evaluated_at,
+        krx_core_watch=scoped_core_watch,
     )
     adjusted_quantity = _positive_integer(decision.audit.get("adjusted_quantity"))
     available_quantity = (
