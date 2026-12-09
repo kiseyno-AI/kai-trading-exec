@@ -201,7 +201,8 @@ def test_blocking_quantity_cancellation_runs_independently_from_protective_monit
         worker = Thread(target=dispatch)
         worker.start()
         try:
-            assert started.wait(timeout=2)
+            # Cold dispatch/DB setup on CI is separate from the 3-second blocked-cancel check.
+            assert started.wait(timeout=10), errors
             with app.state.db_session_factory() as db:
                 result = monitoring._evaluate_monitoring_cycle(
                     settings=app.state.settings, db=db, adapter=adapter,
