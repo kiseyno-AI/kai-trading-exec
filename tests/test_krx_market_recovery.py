@@ -80,6 +80,8 @@ def day_relative_context(settings, context, *, at, midpoint):
         settings=settings, context=context, symbol='005930', exchange='KRX',
         bid=Decimal(midpoint) - Decimal('0.05'), ask=Decimal(midpoint) + Decimal('0.05'),
         observed_at=at, freshness_source='kis_exchange_orderbook_time', now=at,
+        field_sources={side: {'freshness_source': 'kis_exchange_orderbook_time', 'observed_at': at.isoformat()}
+                       for side in ('bid', 'ask')},
         baseline=stock_baseline(), decision_snapshot_id='test-snapshot', source_market_date='2026-09-09',
     )
 
@@ -111,6 +113,7 @@ def test_fully_evidenced_recovery_restores_only_existing_core_target(tmp_path):
     'baseline_missing', 'baseline_other_symbol', 'baseline_other_market', 'baseline_other_session',
     'baseline_wrong_source_date', 'baseline_unknown_source', 'baseline_zero_close',
     'baseline_captured_before_close', 'baseline_captured_after_open',
+    'missing_field_sources',
 ])
 def test_incomplete_or_deteriorating_evidence_retains_caution_fraction(tmp_path, case):
     settings = Settings(
@@ -165,7 +168,10 @@ def test_incomplete_or_deteriorating_evidence_retains_caution_fraction(tmp_path,
         else NOW - timedelta(seconds=61) if case == 'quote_index_skew' else NOW,
         freshness_source='transport_received_at_untrusted' if case == 'untrusted_quote'
         else 'kis_exchange_orderbook_time', now=NOW,
-        field_sources={} if case == 'untrusted_bid' else None,
+        field_sources={} if case == 'untrusted_bid' else None if case == 'missing_field_sources' else {
+            side: {'freshness_source': 'kis_exchange_orderbook_time', 'observed_at': NOW.isoformat()}
+            for side in ('bid', 'ask')
+        },
         baseline=baseline, decision_snapshot_id='test-snapshot', source_market_date='2026-09-09',
     )
     evaluated_at = NOW + timedelta(seconds=61) if case == 'stale_at_final_check' else NOW
@@ -339,16 +345,19 @@ def test_core_outage_causes_no_http_for_many_untouched_watches_or_delays_protect
     assert len(orders) == 1 and orders[0].side == 'sell', results
 
 
-def test_restored_caution_target_reaches_stub_broker(monkeypatch, tmp_path):
+@pytest.mark.parametrize('book', ['caution', 'normalized_rest_book'])
+def test_restored_caution_target_reaches_stub_broker(monkeypatch, tmp_path, book):
     from test_market_caution_broker_execution import _evaluate_caution_watch
 
-    result, adapter, item = _evaluate_caution_watch(monkeypatch, tmp_path, recovery=True)
+    result, adapter, item = _evaluate_caution_watch(monkeypatch, tmp_path, recovery=True, final_evidence=book)
     assert [order.quantity for order in adapter.order_calls] == [7], result
     assert item['quantity_policy']['target_quantity'] == 7
 
 
 @pytest.mark.parametrize('final_evidence', [
     'market_recovery_lost', 'second_market_recovery_lost', 'stock_day_strength_lost', 'risk_off',
+    'book_provenance_missing', 'book_bid_mismatch', 'book_wrong_endpoint',
+    'book_unknown_bid_field', 'second_book_provenance_lost',
 ])
 def test_final_broker_recomputes_restoration_and_blocks_lost_evidence(monkeypatch, tmp_path, final_evidence):
     from test_market_caution_broker_execution import _evaluate_caution_watch

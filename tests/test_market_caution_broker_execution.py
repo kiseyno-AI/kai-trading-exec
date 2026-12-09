@@ -22,16 +22,43 @@ from test_trigger_time_market_integrity import _core_live_breadth_context
 
 def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                             caution_max_notional=1000000, recovery=False):
+    books = []
+
     class Adapter(StubBrokerAdapter):
         def get_live_market_context(self, access_token, *, symbol, **_kwargs):
             assert access_token
-            return BrokerLiveMarketContext(
+            if final_evidence == 'normalized_rest_book':
+                from app.broker.kis import KisBrokerAdapter
+                from test_broker_auth import RecordingHttpClient
+
+                return KisBrokerAdapter(settings=settings, http_client=RecordingHttpClient({}, get_response={
+                    'rt_cd': '0', 'output': {'bidp1': '99.9', 'askp1': '100', 'aspr_acpt_hour': '100000'},
+                })).get_live_market_context(access_token, symbol=symbol)
+            bid = Decimal('98.9' if final_evidence == 'stock_day_strength_lost' else '99.9')
+            ask = Decimal('99' if final_evidence == 'stock_day_strength_lost' else '100')
+            endpoint = '/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn'
+            payload = {
+                'provider': 'kis', 'endpoint': endpoint, 'tr_id': 'FHKST01010200',
+                'field_sources': {side: {'field': field, 'endpoint': endpoint, 'tr_id': 'FHKST01010200'}
+                                  for side, field in (('bid', 'bidp1'), ('ask', 'askp1'))},
+                'output': {'bidp1': str(bid), 'askp1': str(ask)},
+            }
+            if final_evidence == 'book_provenance_missing':
+                payload = {}
+            elif final_evidence == 'book_bid_mismatch':
+                payload['output']['bidp1'] = '99.8'
+            elif final_evidence == 'book_wrong_endpoint':
+                payload['endpoint'] = 'unknown'
+            elif final_evidence == 'book_unknown_bid_field':
+                payload['field_sources']['bid']['field'] = 'stck_prpr'
+            context = BrokerLiveMarketContext(
                 symbol=symbol, exchange="KRX", observed_at=NOW,
-                bid=Decimal('98.9' if final_evidence == 'stock_day_strength_lost' else '99.9'),
-                ask=Decimal('99' if final_evidence == 'stock_day_strength_lost' else '100'),
+                bid=bid, ask=ask, payload=payload,
                 normal_ordering_available=True,
                 freshness_source="kis_exchange_orderbook_time",
             )
+            books.append(context)
+            return context
 
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'caution-broker.db'}",
@@ -64,6 +91,10 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     )
     monkeypatch.setattr(core_quantity, "utc_now", lambda: NOW)
     monkeypatch.setattr(monitoring, "datetime", FrozenDatetime)
+    if final_evidence == 'normalized_rest_book':
+        from app.broker import kis
+
+        monkeypatch.setattr(kis, 'datetime', FrozenDatetime)
     monkeypatch.setattr(broker_orders, "monotonic", lambda: 0.0)
     monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", lambda **_kwargs: NOW)
     # Start after Core intake authorization; legacy-contract restoration has separate coverage.
@@ -116,6 +147,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         value = deepcopy(cached_market)
         if final_evidence == 'second_market_recovery_lost' and cached_reads >= 2:
             value['market_regime_context']['markets']['KOSPI'].pop('intraday_context', None)
+        if final_evidence == 'second_book_provenance_lost' and cached_reads >= 2:
+            books[-1].payload.pop('field_sources', None)
         return value
 
     monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context", cached_market_read)

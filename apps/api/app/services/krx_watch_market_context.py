@@ -111,7 +111,7 @@ def with_krx_stock_relative_context(
     quote_at = _at(observed_at)
     index_at = _at(breadth.get('observed_at')) if isinstance(breadth, dict) else None
     bid_value, ask_value = _number(bid), _number(ask)
-    fields_verified = field_sources is None or all(
+    fields_verified = isinstance(field_sources, dict) and all(
         isinstance(field_sources.get(side), dict)
         and field_sources[side].get('freshness_source') == 'kis_exchange_orderbook_time'
         and _at(field_sources[side].get('observed_at')) == quote_at

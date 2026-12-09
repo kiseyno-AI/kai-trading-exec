@@ -58,6 +58,14 @@ FX/investor-flow omissions remain usable when index and breadth are verified.
 Stock evidence uses actual bid/ask midpoints with `kis_exchange_orderbook_time`.
 Both monitoring fields must have matching field timestamps/provenance. The
 current quote pairs with its own market's exact index observation within 60 seconds.
+At both final broker checks, the optional restoration also requires both typed
+book prices to match actual bid/ask fields in the KIS domestic orderbook payload,
+with the known endpoint and TR ID on the payload and each field source. Missing
+proof retains the existing caution fraction; a common timestamp alone does not
+establish the stock midpoint's provenance.
+The final BUY evidence loader obtains that payload through the existing KIS
+REST `get_live_market_context` path; validating its stored proof adds no fetch.
+Monitoring quotes continue to use their explicit field timestamps/provenance.
 Quotes must be no older than 60 seconds, index evidence no older than 360 seconds,
 with no future timestamps for this optional restoration. Last trades and sector
 returns never stand in for stock or executable-quote evidence.

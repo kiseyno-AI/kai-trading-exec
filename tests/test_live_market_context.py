@@ -929,6 +929,27 @@ def test_snapshot_excludes_only_market_without_verified_breadth_completeness(
     assert set(context["market_regime_context"]["markets"]) == {"KOSDAQ"}
 
 
+@pytest.mark.parametrize('invalid_completeness', [None, [], ['verified'], 7, 'verified', False, {}])
+def test_flag_off_loader_omits_malformed_completeness_and_keeps_legacy_breadth(
+    monkeypatch, invalid_completeness,
+) -> None:
+    invalid_kospi = _ready_market('KOSPI', '2026-07-20T14:04:50+09:00')
+    invalid_kospi['breadth_completeness'] = invalid_completeness
+    payload = {
+        'status': 'ready', 'missing_fields': [], 'legs': {'index': {'status': 'ready'}},
+        'as_of': '2026-07-20T14:04:50+09:00',
+        'markets': {'kospi': invalid_kospi, 'kosdaq': _ready_market('KOSDAQ', '2026-07-20T14:04:50+09:00')},
+    }
+    monkeypatch.setattr(live_market_context, '_fetch_market_snapshot', lambda **_kwargs: payload)
+    settings = Settings(
+        market_context_enabled=True, market_context_base_url=f'http://core.invalid/{invalid_completeness!r}',
+        watch_buy_krx_market_recovery_enabled=False,
+    )
+    context = load_live_market_regime_context(settings=settings, now=datetime(2026, 7, 20, 5, 5, tzinfo=UTC))
+    assert set(context['market_regime_context']['markets']) == {'KOSDAQ'}
+    assert context['market_regime_context']['markets']['KOSDAQ']['up_count'] == 500
+
+
 def test_snapshot_counts_disjoint_limit_buckets_in_market_breadth() -> None:
     context = market_regime_context_from_market_snapshot(
         {

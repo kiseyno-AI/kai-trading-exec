@@ -1093,16 +1093,18 @@ def _market_breadth_from_snapshot_market(
         breadth["up_ratio"] = f"{up_count / total:.6f}"
         if down_count > 0:
             breadth["advance_decline_ratio"] = f"{up_count / down_count:.6f}"
-    # Use the exact conservative count fraction for the optional trend contract.
-    validation_breadth = {**breadth, 'up_ratio': str(Decimal(up_count) / Decimal(total))}
-    if 'expected_universe' not in validation_breadth:
-        validation_breadth['expected_universe'] = raw_market.get('breadth_completeness', {}).get('expected_universe')
-    intraday = validated_krx_intraday_context(
-        raw_market.get('intraday_context'), breadth=validation_breadth,
-        index_value=raw_market.get('value'), checked_at=checked_at,
-    )
-    if intraday is not None:
-        breadth['intraday_context'] = intraday
+    raw_intraday = raw_market.get('intraday_context')
+    completeness = raw_market.get('breadth_completeness')
+    if isinstance(raw_intraday, dict) and isinstance(completeness, dict):
+        # Use the exact conservative count fraction for the optional trend contract.
+        validation_breadth = {**breadth, 'up_ratio': str(Decimal(up_count) / Decimal(total))}
+        validation_breadth.setdefault('expected_universe', completeness.get('expected_universe'))
+        intraday = validated_krx_intraday_context(
+            raw_intraday, breadth=validation_breadth,
+            index_value=raw_market.get('value'), checked_at=checked_at,
+        )
+        if intraday is not None:
+            breadth['intraday_context'] = intraday
     return breadth
 
 
