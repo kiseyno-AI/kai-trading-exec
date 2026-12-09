@@ -45,9 +45,9 @@ def validated_krx_intraday_context(
     observed = _at(breadth.get('observed_at'))
     universe = breadth.get('expected_universe')
     if (raw.get('source') != _SOURCE or raw.get('market') != market
-        or market not in {'KOSPI', 'KOSDAQ'}
+        or market not in ('KOSPI', 'KOSDAQ')
         or raw.get('index_code') != {'KOSPI': '0001', 'KOSDAQ': '1001'}.get(market)
-        or raw.get('status') not in {'ready', 'warming'}
+        or raw.get('status') not in ('ready', 'warming')
         or observed is None or checked_at.utcoffset() is None
         or _at(raw.get('observed_at')) != observed
         or not 0 <= (checked_at - observed).total_seconds() <= 360
@@ -117,8 +117,8 @@ def with_krx_stock_relative_context(
         and _at(field_sources[side].get('observed_at')) == quote_at
         for side in ('bid', 'ask')
     )
-    if (context.get('market_context_status') not in {'ready', 'partial'} or context.get('market_context_stale_reason')
-        or not isinstance(trend, dict) or trend.get('status') not in {'ready', 'warming'}
+    if (context.get('market_context_status') not in ('ready', 'partial') or context.get('market_context_stale_reason')
+        or not isinstance(trend, dict) or trend.get('status') not in ('ready', 'warming')
         or str(exchange).upper() not in {'KRX', 'KOSPI', 'KOSDAQ'}
         or (str(exchange).upper() in {'KOSPI', 'KOSDAQ'} and str(exchange).upper() != breadth.get('market'))
         or freshness_source != 'kis_exchange_orderbook_time' or not fields_verified
@@ -204,7 +204,7 @@ def krx_watch_recovery_evidence(
     stock_return = _number(evidence.get('stock_return_percent'))
     relative = _number(evidence.get('relative_return_percent'))
     if (evidence.get('status') == 'ready' and evidence.get('source') == 'kis_exchange_orderbook_midpoint'
-        and context.get('market_context_status') in {'ready', 'partial'} and not context.get('market_context_stale_reason')
+        and context.get('market_context_status') in ('ready', 'partial') and not context.get('market_context_stale_reason')
         and breadth.get('source') == 'kai-trading-core:/market/snapshot'
         and evidence.get('market') == breadth.get('market')
         and index_at is not None and index_at == _at(breadth.get('observed_at'))

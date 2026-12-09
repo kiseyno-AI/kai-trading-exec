@@ -5,6 +5,7 @@ import pytest
 
 from app.core.config import Settings
 from app.services.live_market_context import (
+    load_live_market_regime_context,
     market_regime_context_from_market_snapshot,
     merge_live_market_regime_context,
 )
@@ -73,6 +74,45 @@ def recovery_market_context(*, observed_at=NOW, unobserved=0, optional_fx_missin
         observed_at=observed_at, unobserved=unobserved, optional_fx_missing=optional_fx_missing,
     ), fetched_at=observed_at)
     return merge_live_market_regime_context({'market': 'KOSPI'}, converted)
+
+
+@pytest.mark.parametrize('status', [None, [], {}, ['ready'], {'value': 'ready'}, 7, True, 'unknown'])
+@pytest.mark.parametrize('enabled', [False, True])
+def test_malformed_optional_status_preserves_base_breadth_through_public_loader(monkeypatch, status, enabled):
+    from app.services import live_market_context
+
+    snapshot = recovery_market_snapshot()
+    snapshot['markets']['kospi']['intraday_context']['status'] = status
+    monkeypatch.setattr(live_market_context, '_fetch_market_snapshot', lambda **_kwargs: snapshot)
+    settings = Settings(
+        market_context_enabled=True, market_context_base_url=f'http://core.invalid/{enabled}/{status!r}',
+        watch_buy_krx_market_recovery_enabled=enabled,
+    )
+    context = load_live_market_regime_context(settings=settings, now=NOW)
+    breadth = context['market_regime_context']['markets']['KOSPI']
+    assert breadth['up_count'] == 442
+    assert 'intraday_context' not in breadth
+
+
+@pytest.mark.parametrize('status', [[], {}])
+@pytest.mark.parametrize('field', ['market_context_status', 'intraday_status', 'recheck_status'])
+def test_unhashable_optional_enums_retain_caution_without_worker_error(status, field):
+    settings = Settings(runtime_mode='live', automation_enabled=True,
+                        watch_buy_live_breadth_caution_downsize_allowed=True,
+                        watch_buy_krx_market_recovery_enabled=True)
+    context = recovery_market_context()
+    if field == 'market_context_status':
+        context['market_context_status'] = status
+    elif field == 'intraday_status':
+        context['market_breadth']['intraday_context']['status'] = status
+    context = day_relative_context(settings, context, at=NOW, midpoint='100')
+    if field == 'recheck_status':
+        context['market_context_status'] = status
+    decision = evaluate_market_regime_guardrail(
+        settings=settings, context=context, market_date=NOW.date(), original_quantity=7,
+        original_notional=Decimal('700'), reference_price=Decimal('100'), krx_core_watch=True, now=NOW,
+    )
+    assert decision.multiplier == Decimal('0.33')
 
 
 def day_relative_context(settings, context, *, at, midpoint):
