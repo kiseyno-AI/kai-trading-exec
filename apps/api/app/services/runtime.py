@@ -3058,7 +3058,9 @@ def runtime_monitored_symbols(
             )
         ):
             continue
-        if item.side == "buy" and not _watch_buy_item_is_quote_monitorable(item):
+        if item.side == "buy" and not _watch_buy_item_is_quote_monitorable(
+            item, effective_at=effective_at,
+        ):
             continue
         exchange = _active_runtime_plan_item_exchange(
             settings=settings,

@@ -1,0 +1,178 @@
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from fastapi.testclient import TestClient
+import pytest
+
+from app.api.schemas.execution import MonitoringEvaluationRequest, MonitoringPriceRequest
+from app.models.runtime import BrokerOrder, ExecutionPlan, ExecutionPlanItem
+from app.services import core_quantity, monitoring, runtime
+from app.services.autonomous_runtime import AutonomousRuntimeCoordinator
+from app.services.position_identity import build_position_identity, execution_scope_payload
+from test_runtime_monitored_membership import (
+    _app, _held_position, _monitored_item, _monitored_sell_item, _settings,
+)
+
+
+NOW = datetime(2026, 12, 10, 1, tzinfo=UTC)
+
+
+@pytest.fixture
+def watches(tmp_path, monkeypatch):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(runtime, 'datetime', FixedDatetime)
+    monkeypatch.setattr(core_quantity, 'utc_now', lambda: NOW)
+    settings = _settings(database_url=f"sqlite:///{tmp_path / 'watches.db'}")
+    app, engine, sessions = _app(settings)
+    definitions = {
+        '111111': (NOW - timedelta(days=1), 10),
+        '222222': (NOW, 10),
+        '333333': (NOW + timedelta(hours=1), 10),
+        '444444': (NOW + timedelta(hours=2), 10),
+        '555555': (NOW + timedelta(hours=1), 0),
+        '666666': ('invalid', 10),
+        '777777': ('2026-12-09T06:30:00', 10),
+        '888888': (None, 10),
+        '999999': (NOW - timedelta(days=1), 10),
+    }
+    with sessions() as db:
+        plan = ExecutionPlan(
+            external_plan_id='quantity-expiry', source='test', mode='live',
+            status='accepted', market_date=NOW.date(),
+        )
+        for index, (symbol, (expiry, target)) in enumerate(definitions.items()):
+            item = _monitored_item(settings, symbol=symbol)
+            item.id = f'buy-{symbol}'
+            item.plan_item_index = index
+            item.trigger_price = Decimal('100')
+            item.quantity_policy = {
+                **item.quantity_policy, 'type': 'core_sized', 'target_quantity': target,
+                'revision': 1,
+                'calculated_at': (NOW + timedelta(minutes=30) if symbol == '444444'
+                                  else NOW - timedelta(hours=1)).isoformat(),
+                'valid_until': expiry.isoformat() if isinstance(expiry, datetime) else expiry,
+            }
+            if symbol == '999999':
+                item.status = 'agent_rejected'
+                item.risk_context = {
+                    **item.risk_context, 'last_trigger_time_exec_agent_interaction': {},
+                }
+            plan.items.append(item)
+        legacy = _monitored_item(settings, symbol='000001')
+        legacy.id = 'legacy-buy'
+        legacy.plan_item_index = len(definitions)
+        legacy.quantity_policy = {**legacy.quantity_policy, 'valid_until': '2026-12-09T06:30:00Z'}
+        plan.items.append(legacy)
+        protective = _monitored_sell_item(settings, symbol='111111')
+        protective.id = 'protective-sell'
+        protective.plan_item_index = len(definitions) + 1
+        protective.trigger_price = Decimal('90')
+        plan.items.append(protective)
+        db.add_all([plan, _held_position(settings, symbol='111111')])
+        db.commit()
+    coordinator = AutonomousRuntimeCoordinator(
+        settings=settings, session_factory=sessions,
+        broker_adapter_factory=lambda settings: None,
+    )
+    yield settings, app, sessions, coordinator
+    engine.dispose()
+
+
+@pytest.mark.parametrize('path', [
+    'membership', 'selection', 'durable', 'sqlite_symbols', 'sqlite_snapshot', 'orm_snapshot',
+])
+def test_expired_core_buy_authority_leaves_quote_monitoring(watches, path):
+    settings, app, sessions, coordinator = watches
+    symbols = ['000001', *[f'{n}' * 6 for n in range(1, 10)]]
+    expected = {'000001', '111111', '333333', '444444', '555555', '666666', '777777', '888888'}
+    expired_ids = {'buy-111111', 'buy-222222', 'buy-999999'}
+    with sessions() as db:
+        if path == 'membership':
+            response = TestClient(app).get('/runtime/monitored-symbol-membership')
+            assert response.status_code == 200
+            assert response.json()['membership_complete'] is True
+            assert set(response.json()['symbols']) == expected
+            return
+        if path == 'selection':
+            actual = monitoring.list_autonomous_monitoring_symbols(
+                settings=settings, db=db, effective_at=NOW, desired_symbol_priority=[],
+            )
+            assert set(actual) == expected
+            return
+        if path == 'sqlite_symbols':
+            assert set(coordinator._load_local_desired_monitoring_symbols_from_sqlite()) == expected
+            return
+        if path == 'durable':
+            items = monitoring._load_monitored_items(
+                settings=settings, db=db, symbols=symbols, effective_at=NOW,
+            )
+        elif path == 'sqlite_snapshot':
+            snapshot = coordinator._load_monitoring_runtime_snapshot_for_symbols_from_sqlite(
+                loaded_at=NOW, symbols=symbols,
+            )
+            assert snapshot is not None
+            items = snapshot.items
+        else:
+            snapshot = coordinator._load_monitoring_runtime_snapshot_for_symbols_with_session(
+                db=db, loaded_at=NOW, symbols=symbols,
+            )
+            items = snapshot.items
+        actual_ids = {item.id for item in items}
+        assert not expired_ids & actual_ids
+        assert 'protective-sell' in actual_ids
+        assert {'buy-333333', 'buy-444444', 'buy-555555', 'buy-666666',
+                'buy-777777', 'buy-888888', 'legacy-buy'} <= actual_ids
+
+
+@pytest.mark.parametrize('loader', ['sqlite', 'orm'])
+def test_monitoring_expiry_uses_snapshot_clock(watches, loader):
+    _, _, sessions, coordinator = watches
+    historical_now = NOW - timedelta(seconds=1)
+    with sessions() as db:
+        if loader == 'sqlite':
+            snapshot = coordinator._load_monitoring_runtime_snapshot_for_symbols_from_sqlite(
+                loaded_at=historical_now, symbols=['222222'],
+            )
+        else:
+            snapshot = coordinator._load_monitoring_runtime_snapshot_for_symbols_with_session(
+                db=db, loaded_at=historical_now, symbols=['222222'],
+            )
+    assert snapshot is not None
+    assert [item.id for item in snapshot.items] == ['buy-222222']
+
+
+def test_expired_watch_is_not_evaluated_but_its_open_order_is_reconciled(watches, monkeypatch):
+    settings, _, sessions, _ = watches
+    reconciled = []
+    monkeypatch.setattr(monitoring, '_refresh_position_truth_if_stale', lambda **kwargs: None)
+    monkeypatch.setattr(
+        monitoring, '_reconcile_before_monitoring',
+        lambda **kwargs: reconciled.append(kwargs['symbols']),
+    )
+    identity = build_position_identity(settings=settings, provider='kis', exchange='KRX')
+    with sessions() as db:
+        order = BrokerOrder(
+            execution_plan_item_id='buy-222222', broker_name='kis', mode='live',
+            idempotency_key='expired-open-order', broker_order_id='broker-order',
+            symbol='222222', side='buy', status='partially_filled', quantity=10,
+            venue='KRX', asset_class='kr_equity',
+            request_metadata={'exchange': 'KRX', 'execution_scope': execution_scope_payload(
+                identity=identity, venue='KRX', asset_class='kr_equity',
+            )},
+        )
+        db.add(order)
+        db.commit()
+        result = monitoring.evaluate_monitoring(
+            settings=settings, db=db, adapter=object(), now=NOW,
+            command=MonitoringEvaluationRequest(prices=[
+                MonitoringPriceRequest(symbol='222222', price=Decimal('100')),
+            ]),
+        )
+        assert result.payload['evaluated_item_count'] == 0
+        assert reconciled == [{'222222'}]
+        assert db.get(ExecutionPlanItem, 'buy-222222').status == 'watch_monitoring_active'
+        assert order.status == 'partially_filled'

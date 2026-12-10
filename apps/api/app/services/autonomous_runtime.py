@@ -2339,11 +2339,14 @@ class AutonomousRuntimeCoordinator:
                     status=row[3],
                     risk_context=_cached_json_object(row[5]),
                     quantity_policy=_cached_json_object(row[6]),
+                    effective_at=loaded_at,
                 )
                 or _retired_trigger_time_buy_agent_payload_is_rearmable(
                     status=row[3],
                     intent=row[2],
                     risk_context=_cached_json_object(row[5]),
+                    quantity_policy=_cached_json_object(row[6]),
+                    effective_at=loaded_at,
                 )
             )
         ]
@@ -2484,6 +2487,7 @@ class AutonomousRuntimeCoordinator:
                         status=row[7],
                         intent="intraday_watch_buy",
                         risk_context=_cached_json_object(row[4]),
+                        quantity_policy=_cached_json_object(row[5]),
                     )
                 )
                 or not _cached_item_matches_active_kis_route(
@@ -2636,11 +2640,14 @@ class AutonomousRuntimeCoordinator:
                     status=item.status,
                     risk_context=item.risk_context,
                     quantity_policy=item.quantity_policy,
+                    effective_at=loaded_at,
                 )
                 or _retired_trigger_time_buy_agent_payload_is_rearmable(
                     status=item.status,
                     intent=item.intent,
                     risk_context=item.risk_context,
+                    quantity_policy=item.quantity_policy,
+                    effective_at=loaded_at,
                 )
             )
         ]
