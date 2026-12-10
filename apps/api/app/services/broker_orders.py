@@ -11144,6 +11144,8 @@ def _evaluate_final_market_regime_boundary(
             baseline=sizing_inputs.get('stock_relative_baseline'),
             decision_snapshot_id=plan_item.decision_snapshot_id,
             source_market_date=plan_item.source_market_date,
+            strength_history=sizing_inputs.get('krx_stock_strength'),
+            decision_agent_name=plan_item_decision_agent_name(plan_item),
         )
     decision = evaluate_market_regime_guardrail(
         settings=settings,

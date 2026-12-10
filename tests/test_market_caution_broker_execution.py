@@ -1,5 +1,5 @@
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
@@ -16,12 +16,24 @@ from test_broker_auth import (
     build_test_app,
     build_token_grant,
 )
-from test_monitoring_order_relative_liquidity import NOW, FrozenDatetime
+from test_monitoring_order_relative_liquidity import NOW
 from test_trigger_time_market_integrity import _core_live_breadth_context
 
 
 def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
-                            caution_max_notional=1000000, recovery=False):
+                            caution_max_notional=1000000, recovery=False,
+                            strength_history=None, strength_enabled=False,
+                            at=None, quantity=7, decision_agent_name='signal-decider',
+                            market_context=None, final_market_hook=None):
+    # Default fixtures keep their original session; strength callers supply a
+    # separately certified history/session without changing existing tests.
+    now = at or NOW
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
     books = []
 
     class Adapter(StubBrokerAdapter):
@@ -36,6 +48,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                 })).get_live_market_context(access_token, symbol=symbol)
             bid = Decimal('98.9' if final_evidence == 'stock_day_strength_lost' else '99.9')
             ask = Decimal('99' if final_evidence == 'stock_day_strength_lost' else '100')
+            if final_evidence == 'stock_strength_lost':
+                bid, ask = Decimal('95.9'), Decimal('96')
             endpoint = '/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn'
             payload = {
                 'provider': 'kis', 'endpoint': endpoint, 'tr_id': 'FHKST01010200',
@@ -52,7 +66,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
             elif final_evidence == 'book_unknown_bid_field':
                 payload['field_sources']['bid']['field'] = 'stck_prpr'
             context = BrokerLiveMarketContext(
-                symbol=symbol, exchange="KRX", observed_at=NOW,
+                symbol=symbol, exchange="KRX", observed_at=now,
                 bid=bid, ask=ask, payload=payload,
                 normal_ordering_available=True,
                 freshness_source="kis_exchange_orderbook_time",
@@ -68,6 +82,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         watch_buy_liquidity_policy="legacy",
         watch_buy_live_breadth_caution_downsize_allowed=True,
         watch_buy_krx_market_recovery_enabled=recovery,
+        watch_buy_krx_stock_strength_enabled=strength_enabled,
         watch_buy_live_market_regime_downsize_allowed=False,
         market_regime_guard_enabled=True, market_context_enabled=True,
         market_regime_caution_max_notional_krw=caution_max_notional,
@@ -83,37 +98,39 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         token_grant=build_token_grant(),
         order_placement=build_order_placement(broker_order_id="caution-broker-order"),
         account_snapshot=BrokerAccountSnapshot(
-            observed_at=NOW, source="test:account", available_cash=Decimal("10000000"),
+            observed_at=now, source="test:account", available_cash=Decimal("10000000"),
             buying_power=Decimal("10000000"), total_asset_value=Decimal("10000000"),
             previous_total_asset_value=Decimal("10000000"), holdings=[], open_orders=[],
             holdings_complete=True, open_orders_complete=True,
         ),
     )
-    monkeypatch.setattr(core_quantity, "utc_now", lambda: NOW)
-    monkeypatch.setattr(monitoring, "datetime", FrozenDatetime)
+    monkeypatch.setattr(core_quantity, "utc_now", lambda: now)
+    monkeypatch.setattr(monitoring, "datetime", Clock)
     if final_evidence == 'normalized_rest_book':
         from app.broker import kis
 
-        monkeypatch.setattr(kis, 'datetime', FrozenDatetime)
+        monkeypatch.setattr(kis, 'datetime', Clock)
     monkeypatch.setattr(broker_orders, "monotonic", lambda: 0.0)
-    monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", lambda **_kwargs: NOW)
+    monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", lambda **_kwargs: now)
     # Start after Core intake authorization; legacy-contract restoration has separate coverage.
     monkeypatch.setattr(core_handoff_v4, "fence_unproven_legacy_core_buy_authority", lambda **_kwargs: False)
-    market = _core_live_breadth_context(up_count=442, down_count=449, observed_at=NOW)
+    market = _core_live_breadth_context(up_count=442, down_count=449, observed_at=now)
     if recovery:
         from test_krx_market_recovery import recovery_market_context
 
         market = recovery_market_context()
-    market["market_context_fetched_at"] = NOW.isoformat()
+    if market_context is not None:
+        market = deepcopy(market_context)
+    market["market_context_fetched_at"] = now.isoformat()
     sector = {
         "source": "kai-trading-core:/market/live-sector-projection",
-        "symbol": "005930", "market": "KOSPI", "market_date": NOW.date().isoformat(),
-        "source_market_date": (NOW - timedelta(days=1)).date().isoformat(),
-        "observed_at": NOW.isoformat(),
+        "symbol": "005930", "market": "KOSPI", "market_date": now.date().isoformat(),
+        "source_market_date": (now - timedelta(days=1)).date().isoformat(),
+        "observed_at": now.isoformat(),
         "sector_name": "전기전자", "relative_return_pct": "1.2",
     }
     sector_context = {
-        "sector_context_status": "ready", "sector_context_fetched_at": NOW.isoformat(),
+        "sector_context_status": "ready", "sector_context_fetched_at": now.isoformat(),
         "sector_context": sector,
         "sector_identity": {"sector_name": "전기전자", "market": "KOSPI",
                             "source_market_date": sector["source_market_date"]},
@@ -126,19 +143,19 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     cached_sector = deepcopy(sector_context)
     # Monitoring sees fresh caution; only the broker's final cached evidence changes.
     if final_evidence == "risk_off":
-        cached_market = _core_live_breadth_context(up_count=200, down_count=650, observed_at=NOW)
-        cached_market["market_context_fetched_at"] = NOW.isoformat()
+        cached_market = _core_live_breadth_context(up_count=200, down_count=650, observed_at=now)
+        cached_market["market_context_fetched_at"] = now.isoformat()
     elif final_evidence == "market_missing":
         cached_market = {"market_context_status": "unavailable"}
     elif final_evidence == "market_stale":
         cached_market["market_regime_context"]["markets"]["KOSPI"]["observed_at"] = (
-            NOW - timedelta(seconds=361)).isoformat()
+            now - timedelta(seconds=361)).isoformat()
     elif final_evidence == 'market_recovery_lost':
         cached_market['market_regime_context']['markets']['KOSPI'].pop('intraday_context')
     elif final_evidence == "sector_missing":
         cached_sector = {"sector_context_status": "unavailable"}
     elif final_evidence == "sector_stale":
-        cached_sector["sector_context"]["observed_at"] = (NOW - timedelta(seconds=361)).isoformat()
+        cached_sector["sector_context"]["observed_at"] = (now - timedelta(seconds=361)).isoformat()
     cached_reads = 0
 
     def cached_market_read(**_kwargs):
@@ -149,6 +166,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
             value['market_regime_context']['markets']['KOSPI'].pop('intraday_context', None)
         if final_evidence == 'second_book_provenance_lost' and cached_reads >= 2:
             books[-1].payload.pop('field_sources', None)
+        if final_market_hook is not None:
+            final_market_hook(app=app, read_number=cached_reads, books=books, context=value)
         return value
 
     monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context", cached_market_read)
@@ -165,9 +184,9 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                     "stop_price": "95", "target_price": "120", "chase_limit_price": "100",
                 },
                 quantity_policy={
-                    "type": "core_sized", "target_quantity": 7, "revision": 1,
-                    "calculated_at": (NOW - timedelta(minutes=1)).isoformat(),
-                    "valid_until": (NOW + timedelta(hours=1)).isoformat(),
+                    "type": "core_sized", "target_quantity": quantity, "revision": 1,
+                    "calculated_at": (now - timedelta(minutes=1)).isoformat(),
+                    "valid_until": (now + timedelta(hours=1)).isoformat(),
                     "sizing_inputs": {"price_contract_digest": "a" * 64, "sizing_price": "100"},
                 },
             )
@@ -177,10 +196,12 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                 quantity_policy['sizing_inputs']['stock_relative_baseline'] = stock_baseline(
                     close='98.6' if final_evidence == 'stock_day_strength_lost' else '95',
                 )
+            if strength_history is not None:
+                quantity_policy["sizing_inputs"]["krx_stock_strength"] = deepcopy(strength_history)
             with app.state.db_session_factory() as db:
                 plan = ExecutionPlan(
                     external_plan_id="caution-broker-plan", source="kai-trading-core",
-                    mode="live", market_date=NOW.date(), accepted_at=NOW - timedelta(minutes=1),
+                    mode="live", market_date=now.date(), accepted_at=now - timedelta(minutes=1),
                     raw_payload={"items": [{
                         "core_item_key": "caution-entry", "intent": "intraday_watch_buy",
                         "risk_context": {"chase_limit_price": "100"},
@@ -194,22 +215,23 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                 db.add(ExecutionPlanItem(
                     plan=plan, symbol="005930", side="buy", intent="intraday_watch_buy",
                     status="watch_monitoring_active", provider="kis", venue="KRX", asset_class="stock",
-                    decision_agent_name="signal-decider", source_plan_item_id="caution-entry",
-                    decision_snapshot_id='test-snapshot' if recovery else None,
-                    source_market_date=(NOW - timedelta(days=1)).date(),
+                    decision_agent_name=decision_agent_name, source_plan_item_id="caution-entry",
+                    decision_snapshot_id=(strength_history["decision_snapshot_id"] if strength_history
+                                          else 'test-snapshot' if recovery else None),
+                    source_market_date=(now - timedelta(days=1)).date(),
                     trigger_price=Decimal("100"), limit_price=Decimal("100"),
                     quantity_policy=quantity_policy, risk_context=risk,
                 ))
                 db.commit()
             response = client.post("/monitoring/evaluate", json={
-                "observed_at": NOW.isoformat(),
+                "observed_at": now.isoformat(),
                 "prices": [{
                     "symbol": "005930", "price": "100", "bid": "99.9", "ask": "100",
-                    "observed_at": NOW.isoformat(), "freshness_source": "kis_exchange_orderbook_time",
+                    "observed_at": now.isoformat(), "freshness_source": "kis_exchange_orderbook_time",
                     "turnover": "5000000000", "volume": "10000", "day_high": "103", "day_low": "95",
                     "session_type": "regular", "normal_ordering_available": True,
                     "provenance": {"field_sources": {side: {
-                        "freshness_source": "kis_exchange_orderbook_time", "observed_at": NOW.isoformat(),
+                        "freshness_source": "kis_exchange_orderbook_time", "observed_at": now.isoformat(),
                     } for side in ("bid", "ask")}},
                 }],
             })

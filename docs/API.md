@@ -749,6 +749,40 @@ cash/exposure, duplicate orders, pause/kill, hourly risk-off, and exact account
 checks still apply. Exec does not invoke sizing/trigger agents or tighten/rebase
 Core prices for this entry family. Existing max-holding/time-exit controls remain.
 
+### Optional KRX stock-strength metadata
+
+The existing `core_sized.sizing_inputs` object may contain optional
+`krx_stock_strength` evidence. This adds no endpoint or BUY authority. Core can
+publish it with the initial policy or an accepted quantity revision through the
+existing endpoints; immutable prices, decision identity and cumulative target
+semantics remain unchanged. Missing evidence does not prevent original dispatch.
+Only the default-off [stock-strength allowance](MARKET_BREADTH_CAUTION_POLICY.md#optional-krx-stock-strength-allowance)
+consumes it, and missing or invalid evidence retains the base caution fraction.
+
+| Field within `sizing_inputs.krx_stock_strength` | Contract |
+| --- | --- |
+| `schema_version` | Exact `krx_stock_strength_history_v1`. |
+| `source`, `price_basis` | Exact `kis_original_daily_history`, `original`. |
+| `symbol`, `market` | Canonical six-digit KRX symbol and its exact `KOSPI` or `KOSDAQ` market. |
+| `market_date`, `source_market_date` | Target session and immediately preceding KRX session as `YYYY-MM-DD`; must match the accepted decision. |
+| `decision_snapshot_id` | Exact accepted snapshot identifier as a string. |
+| `decision_agent_name` | Exact accepted lane: `signal-decider` or `short-term-decider`. |
+| `collected_at` | Aware ISO timestamp at/after source-session close and before target-session open. |
+| `history.dates` | Exactly 21 completed prior KRX sessions, strictly ascending, ending on `source_market_date`. |
+| `history.stock_closes`, `history.index_closes` | Exactly 21 finite positive decimal strings each, aligned to `history.dates`; original stock closes and same-market index closes. |
+| `history_sha256` | Lowercase SHA-256 of UTF-8 `history` JSON with sorted keys and compact separators (`,`, `:`). The history object has exactly `dates`, `stock_closes`, `index_closes`. |
+
+Core certifies the completed-session calendar and price basis. Exec checks
+identity, capture window, aligned history shape, finite values, original-price
+consistency and hash before deriving optional allowance. Corporate-action
+ambiguity is unusable evidence. The hash identifies inputs and does not replace
+the accepted policy's authority. Current market/quote checks and every existing
+risk gate still apply. Audits store normalized results and the history hash,
+not another copy of the full historical arrays. Historical-series requests happen
+only in Core's optional bounded pre-open collection, never at Exec trigger/final
+checks. Exec's short-term stock observations reuse existing arrivals in bounded
+memory and require warmup after restart.
+
 ### `POST /v4/execution-plans/quantities`
 
 Refresh only remaining BUY authority; this endpoint never places or cancels an

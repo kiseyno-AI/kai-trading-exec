@@ -81,6 +81,10 @@ class Settings(BaseModel):
     watch_buy_live_market_regime_downsize_allowed: bool = False
     watch_buy_live_breadth_caution_downsize_allowed: bool = False
     watch_buy_krx_market_recovery_enabled: bool = False
+    watch_buy_krx_stock_strength_enabled: bool = False
+    watch_buy_krx_stock_strength_market_weight: Decimal = Field(default=Decimal('0.50'), ge=0, le=1, allow_inf_nan=False)
+    watch_buy_krx_stock_strength_minimum_z: Decimal = Field(default=Decimal('0.50'), gt=0, le=1, allow_inf_nan=False)
+    watch_buy_krx_stock_strength_volatility_floor: Decimal = Field(default=Decimal('0.01'), gt=0, le=1, allow_inf_nan=False)
     watch_buy_live_min_trigger_turnover_krw: Decimal = Field(default=Decimal("100000000"), ge=0)
     watch_buy_liquidity_policy: Literal["legacy", "order_relative_v1"] = "legacy"
     watch_buy_liquidity_day_fraction: Decimal = Field(
@@ -574,6 +578,10 @@ _ENV_FIELDS = {
     "WATCH_BUY_LIVE_MARKET_REGIME_DOWNSIZE_ALLOWED": "watch_buy_live_market_regime_downsize_allowed",
     "WATCH_BUY_LIVE_BREADTH_CAUTION_DOWNSIZE_ALLOWED": "watch_buy_live_breadth_caution_downsize_allowed",
     "WATCH_BUY_KRX_MARKET_RECOVERY_ENABLED": "watch_buy_krx_market_recovery_enabled",
+    "WATCH_BUY_KRX_STOCK_STRENGTH_ENABLED": "watch_buy_krx_stock_strength_enabled",
+    "WATCH_BUY_KRX_STOCK_STRENGTH_MARKET_WEIGHT": "watch_buy_krx_stock_strength_market_weight",
+    "WATCH_BUY_KRX_STOCK_STRENGTH_MINIMUM_Z": "watch_buy_krx_stock_strength_minimum_z",
+    "WATCH_BUY_KRX_STOCK_STRENGTH_VOLATILITY_FLOOR": "watch_buy_krx_stock_strength_volatility_floor",
     "WATCH_BUY_LIVE_MIN_TRIGGER_TURNOVER_KRW": "watch_buy_live_min_trigger_turnover_krw",
     "WATCH_BUY_LIQUIDITY_POLICY": "watch_buy_liquidity_policy",
     "WATCH_BUY_LIQUIDITY_DAY_FRACTION": "watch_buy_liquidity_day_fraction",

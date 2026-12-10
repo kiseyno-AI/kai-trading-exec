@@ -39,6 +39,11 @@ reuse the last decision fingerprint to suppress duplicate durable audit rows.
 
 ## Optional KRX market recovery
 
+This section applies only while `KAI_EXEC_WATCH_BUY_KRX_STOCK_STRENGTH_ENABLED`
+is `false`. Enabling the [stock-strength allowance](#optional-krx-stock-strength-allowance)
+supersedes this full-restoration branch in its scope, including when both flags
+are enabled. Unavailable stock-strength evidence never falls back to this rule.
+
 `KAI_EXEC_WATCH_BUY_KRX_MARKET_RECOVERY_ENABLED` defaults to `false` and requires
 the scoped caution flag above. Only existing live KIS `core_sized` intraday watch
 BUY allowances use it. Other orders keep their current behavior. The feature
@@ -120,6 +125,109 @@ identity, index/breadth trend anchor, observation count/window, exact stock/inde
 day returns and conservative breadth change.
 The existing monitoring and durable cap audits retain it with the Core revision
 and quantities.
+
+## Optional KRX stock-strength allowance
+
+`KAI_EXEC_WATCH_BUY_KRX_STOCK_STRENGTH_ENABLED` defaults to `false` and requires
+the scoped breadth-caution setting. It affects only existing live KIS
+`core_sized` KRX intraday BUY watches in `market_breadth_caution` or
+`market_breadth_below_normal`. It supersedes the optional full market-recovery
+branch above when enabled. Normal, risk-off and unavailable-market paths retain
+their existing behavior. It cannot grant BUY authority, change entry scores or
+prices, or raise Core's target. All authority, sector, account, liquidity,
+notional, pause/kill and final broker checks remain active.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `KAI_EXEC_WATCH_BUY_KRX_STOCK_STRENGTH_ENABLED` | `false` | Enable this scoped allowance rule. |
+| `KAI_EXEC_WATCH_BUY_KRX_STOCK_STRENGTH_MARKET_WEIGHT` | `0.50` | Market share of the allowance blend; stock receives the remainder. |
+| `KAI_EXEC_WATCH_BUY_KRX_STOCK_STRENGTH_MINIMUM_Z` | `0.50` | Minimum required value of every normalized stock measure. |
+| `KAI_EXEC_WATCH_BUY_KRX_STOCK_STRENGTH_VOLATILITY_FLOOR` | `0.01` | Minimum daily stock and active-return standard deviation, in decimal-return units. |
+
+### Evidence and independent horizons
+
+Core optionally attaches `quantity_policy.sizing_inputs.krx_stock_strength`,
+schema `krx_stock_strength_history_v1`, with 21 aligned completed KRX-session
+stock/index closes. These are original-price KIS histories bound to the exact
+symbol, KOSPI/KOSDAQ market, target/source sessions, accepted decision snapshot
+and decision role. Capture must be aware, at or after the previous session's
+close and before the target open. Invalid identities, hashes, nonfinite values,
+ambiguous corporate actions or mismatched price bases cannot promote allowance.
+The [API metadata contract](API.md#optional-krx-stock-strength-metadata) defines
+the packet; the hash binds the history and is not independent trading authority.
+
+The 21 aligned closes produce 20 simple daily returns. Compute sample standard
+deviations for stock returns and active returns (stock minus same-market index),
+each floored at `0.01` by default. Current price is a verified bid/ask midpoint;
+current index evidence must match the market/session, freshness and provenance
+checks above. Breadth percentages and stock price returns have different meanings
+and are never averaged raw.
+
+- `signal-decider`: absolute and stock-minus-index returns run from the `T-5`
+  close to the current midpoint/index. Divide them by the corresponding daily
+  standard deviation times `sqrt(5)`. The stock trend is current midpoint divided
+  by the preceding 20-session stock-close average, minus one, normalized by stock
+  standard deviation times `sqrt(20)`. A negative current day does not by itself
+  defeat qualified historical strength.
+- `short-term-decider`: absolute and stock-minus-index day returns use the
+  immediately previous session's closes. Require at least 30 elapsed regular
+  session minutes and normalize by the corresponding daily standard deviation
+  times `sqrt(elapsed_minutes / 390)`. The stock trend compares the current
+  midpoint with a verified stock observation 600–900 seconds earlier, normalized
+  by stock standard deviation times `sqrt(10 / 390)`. At least three same-session
+  observations must support the window, with no gap above 300 seconds and the
+  latest observation within 300 seconds. Index improvement cannot substitute
+  for this stock trend.
+
+### Allowance and whole-share limits
+
+Let `c` be the existing caution allowance (default `0.33`). Market allowance
+`M=c`, becoming `1` only for the existing verified market-only recovery:
+at least three index observations spanning 600–1,200 seconds, nonnegative index
+day return, index improvement and interval-dominant breadth improvement of at
+least `0.01`. This component does not require enabling the older recovery flag.
+
+Stock qualifies only when all three normalized measures meet `minimum_z`.
+Then `S=min(1, z_absolute, z_relative, z_trend)`. With market weight `w`, compute
+`A=max(c, min(1, w*M + (1-w)*S))`. The default weights are 50:50. These values
+describe strength and exposure allowance; they are not calibrated probabilities.
+Missing, stale, invalid, warming or unqualified stock evidence keeps `A=c`,
+even if the older full-restoration flag is also enabled. A strong market cannot
+compensate for an unqualified stock.
+
+For weak market `M=0.33` and maximum qualified stock `S=1`, `A=0.665`.
+The cumulative allowance is `floor(current_Core_target * A)`, further limited
+by existing sector/notional caps. A target of two permits at most one share;
+a target of one permits zero. Subtract lifetime BUY fills and open BUY
+reservations before approving an additional order. Sold shares never replenish
+this quota. Never round up to a minimum share or apply the multiplier again to
+an already reduced order quantity. Both final broker checks recompute from the
+latest policy, commitments, fresh market context and actual verified book;
+deteriorating evidence blocks an oversized request.
+
+### Collection, restart and audit behavior
+
+Core's optional pre-open collection is bounded and reuses shared index history.
+It does not rerun a daily pipeline or an agent. Missing evidence does not block
+the original policy's dispatch. Existing bounded quantity refresh can publish
+an evidence revision while preserving immutable prices and target authority.
+No history fetch or LLM call runs at the entry trigger or final broker fences.
+
+Exec records existing verified quote/trade arrivals in a bounded in-memory cache
+(up to 256 symbol/day keys, 64 samples per key, a 20-minute window and roughly
+30-second sampling). Untouched BUY watches add no HTTP request or per-tick disk
+write. After restart, short-term evidence must warm again and keeps the base
+caution fraction until qualified; the signal horizon needs no intraday stock
+warmup. The stock cache supplies observations, never authority.
+
+`market_regime_guardrail.krx_stock_strength` records normalized measures,
+volatilities, component/combined allowances, outcome/reason, source identities,
+timestamps and the history hash. Monitoring history and durable cap audits
+retain this compact evidence with the Core revision and quantities; they do not
+copy all 21 historical series values into every audit. The policy packet remains
+the historical input. See [the research note](KRX_STOCK_STRENGTH_SIZING_RESEARCH.md)
+for primary sources and comparison hypotheses. This rule remains a heuristic
+with no demonstrated net-profit improvement.
 
 ## Profitability comparison
 

@@ -35,7 +35,7 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
              policy="order_relative_v1", quantity_type="core_sized", price_overrides=None,
              cycles=None, final_reason="live_buy_recent_liquidity_unavailable",
              settings_overrides=None, market_context=None, risk_overrides=None, cap_audits=None,
-             stock_baseline=None, price_cycles=None,
+             stock_baseline=None, stock_history=None, price_cycles=None,
              decision_agent_name='signal-decider', sector_loads=None,
              market_snapshot=None, core_fetches=None, watch_symbols=None, protective_sell=False):
     settings = Settings(**{
@@ -105,6 +105,8 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
             } if quantity_type == "core_sized" else {"kind": "shares", "quantity": quantity}
             if stock_baseline is not None:
                 quantity_policy['sizing_inputs']['stock_relative_baseline'] = stock_baseline
+            if stock_history is not None:
+                quantity_policy['sizing_inputs']['krx_stock_strength'] = stock_history
             risk = {
                 "market": "KOSPI", "exchange": "KRX", "trigger_direction": "at_or_below",
                 "stop_price": "95", "target_price": "120", "chase_limit_price": "100",
@@ -131,9 +133,12 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
                         plan=plan, symbol=symbol, side="buy", intent="intraday_watch_buy",
                         status="watch_monitoring_active", provider="kis", venue="KRX", asset_class="stock",
                         decision_agent_name=decision_agent_name, source_plan_item_id="relative-entry",
-                        decision_snapshot_id=str(stock_baseline['snapshot_id']) if stock_baseline else None,
-                        source_market_date=datetime.fromisoformat(stock_baseline['previous_market_date']).date()
-                        if stock_baseline else None,
+                        decision_snapshot_id=(str(stock_history['decision_snapshot_id']) if stock_history else
+                                              str(stock_baseline['snapshot_id']) if stock_baseline else None),
+                        source_market_date=(datetime.fromisoformat(stock_history['source_market_date']).date()
+                                            if stock_history else
+                                            datetime.fromisoformat(stock_baseline['previous_market_date']).date()
+                                            if stock_baseline else None),
                         trigger_price=Decimal("100"), limit_price=Decimal("100"),
                         quantity_policy=deepcopy(quantity_policy), risk_context=deepcopy(risk),
                     ))

@@ -7,7 +7,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.core.config import Settings
-from app.services.krx_watch_market_context import krx_watch_recovery_evidence
+from app.services.krx_watch_market_context import krx_stock_strength_allowance_evidence, krx_watch_recovery_evidence
 
 
 _MARKET_BREADTH_MAX_FUTURE_SKEW_SECONDS = 30
@@ -112,6 +112,7 @@ def evaluate_market_regime_guardrail(
     multiplier = Decimal("1")
     cap_notional = None
     recovery_evidence = None
+    strength_evidence = None
     if posture == "risk_off":
         action = "downsize"
         multiplier = min(multiplier, Decimal(str(settings.market_regime_risk_off_sizing_multiplier)))
@@ -120,7 +121,18 @@ def evaluate_market_regime_guardrail(
         action = "downsize"
         multiplier = min(multiplier, Decimal(str(settings.market_regime_caution_sizing_multiplier)))
         cap_notional = _positive_decimal(settings.market_regime_caution_max_notional_krw)
-        if (krx_core_watch and settings.watch_buy_krx_market_recovery_enabled
+        if (krx_core_watch and settings.watch_buy_krx_stock_strength_enabled
+            and settings.watch_buy_live_breadth_caution_downsize_allowed
+            and settings.runtime_mode == 'live' and settings.automation_enabled
+            and posture == 'caution'
+            and reason_code in {'market_breadth_caution', 'market_breadth_below_normal'}):
+            strength_evidence = krx_stock_strength_allowance_evidence(
+                context=payload, breadth=breadth, evaluated_at=evaluated_at,
+                base=multiplier, market_weight=settings.watch_buy_krx_stock_strength_market_weight,
+            )
+            if strength_evidence['status'] == 'qualified':
+                multiplier = Decimal(strength_evidence['combined_allowance'])
+        elif (krx_core_watch and settings.watch_buy_krx_market_recovery_enabled
             and settings.watch_buy_live_breadth_caution_downsize_allowed
             and settings.runtime_mode == 'live' and settings.automation_enabled
             and posture == 'caution'
@@ -185,6 +197,8 @@ def evaluate_market_regime_guardrail(
     )
     if recovery_evidence is not None:
         audit['krx_market_recovery'] = recovery_evidence
+    if strength_evidence is not None:
+        audit['krx_stock_strength'] = {**strength_evidence, 'applied_multiplier': str(multiplier)}
     return MarketRegimeGuardrailResult(
         action=action,
         posture=posture,
