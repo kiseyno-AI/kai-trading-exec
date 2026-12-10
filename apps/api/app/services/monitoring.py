@@ -2083,8 +2083,8 @@ def list_autonomous_monitoring_symbols(
         item
         for item in active_watch_items
         if (
-            _watch_buy_item_is_quote_monitorable(item)
-            or _retired_trigger_time_buy_agent_rearmable(item)
+            _watch_buy_item_is_quote_monitorable(item, effective_at=effective_at)
+            or _retired_trigger_time_buy_agent_rearmable(item, effective_at=effective_at)
         )
     ]
     active_watch_items = _canonicalize_loaded_active_watch_buys(
@@ -3166,7 +3166,9 @@ def _evaluate_monitoring_cycle(
     drawdown_recovery_sources_by_scope: dict[str, BrokerOrder | None] = {}
 
     for item in items:
-        retired_buy_agent_rearmable = _retired_trigger_time_buy_agent_rearmable(item)
+        retired_buy_agent_rearmable = _retired_trigger_time_buy_agent_rearmable(
+            item, effective_at=triggered_at,
+        )
         if (
             item.status in NON_MONITORABLE_PLAN_ITEM_STATUSES
             and not retired_buy_agent_rearmable
@@ -7526,8 +7528,8 @@ def _canonicalize_loaded_active_watch_buys(
             item.side == "buy"
             and item.intent in WATCH_BUY_INTENTS
             and not (
-                _watch_buy_item_is_quote_monitorable(item)
-                or _retired_trigger_time_buy_agent_rearmable(item)
+                _watch_buy_item_is_quote_monitorable(item, effective_at=effective_at)
+                or _retired_trigger_time_buy_agent_rearmable(item, effective_at=effective_at)
             )
         )
     ]
@@ -7573,8 +7575,8 @@ def _canonicalize_loaded_active_watch_buys(
             item.side != "buy"
             or item.intent not in WATCH_BUY_INTENTS
             or not (
-                _watch_buy_item_is_quote_monitorable(item)
-                or _retired_trigger_time_buy_agent_rearmable(item)
+                _watch_buy_item_is_quote_monitorable(item, effective_at=effective_at)
+                or _retired_trigger_time_buy_agent_rearmable(item, effective_at=effective_at)
             )
         ):
             continue
@@ -15302,11 +15304,15 @@ def _parse_buy_quantity(quantity_policy: dict[str, object] | None) -> int | None
     return _parse_positive_int(quantity_policy.get("quantity"))
 
 
-def _retired_trigger_time_buy_agent_rearmable(item: ExecutionPlanItem) -> bool:
+def _retired_trigger_time_buy_agent_rearmable(
+    item: ExecutionPlanItem, *, effective_at: datetime | None = None,
+) -> bool:
     return _retired_trigger_time_buy_agent_payload_is_rearmable(
         status=item.status,
         intent=item.intent,
         risk_context=_loaded_risk_context(item),
+        quantity_policy=item.quantity_policy,
+        effective_at=effective_at,
     )
 
 
@@ -15315,11 +15321,16 @@ def _retired_trigger_time_buy_agent_payload_is_rearmable(
     status: object,
     intent: object,
     risk_context: object,
+    quantity_policy: object = None,
+    effective_at: datetime | None = None,
 ) -> bool:
     if (
         str(status or "").strip() != AGENT_REJECTED_STATUS
         or str(intent or "").strip() not in WATCH_BUY_INTENTS
         or not isinstance(risk_context, dict)
+        or _core_sized_buy_authority_expired(
+            quantity_policy=quantity_policy, effective_at=effective_at,
+        )
     ):
         return False
     if isinstance(risk_context.get("last_trigger_time_exec_agent_interaction"), dict):
@@ -16927,12 +16938,30 @@ def _is_watch_buy_item(item: ExecutionPlanItem) -> bool:
     )
 
 
+def _core_sized_buy_authority_expired(
+    *, quantity_policy: object, effective_at: datetime | None = None,
+) -> bool:
+    if not isinstance(quantity_policy, dict) or quantity_policy.get("type") != "core_sized":
+        return False
+    valid_until = _strict_queue_evidence_datetime(quantity_policy.get("valid_until"))
+    if valid_until is None:
+        return False
+    from app.services.core_quantity import utc_now
+
+    return _normalize_utc(effective_at or utc_now()) >= valid_until
+
+
 def _watch_buy_payload_is_quote_monitorable(
     *,
     status: object,
     risk_context: object,
     quantity_policy: object,
+    effective_at: datetime | None = None,
 ) -> bool:
+    if _core_sized_buy_authority_expired(
+        quantity_policy=quantity_policy, effective_at=effective_at,
+    ):
+        return False
     normalized_status = str(status or "").strip()
     delegated_sizing = is_exec_agent_sizing_policy(
         quantity_policy if isinstance(quantity_policy, dict) else None
@@ -16950,11 +16979,14 @@ def _watch_buy_payload_is_quote_monitorable(
     return price_watch_only
 
 
-def _watch_buy_item_is_quote_monitorable(item: ExecutionPlanItem) -> bool:
+def _watch_buy_item_is_quote_monitorable(
+    item: ExecutionPlanItem, *, effective_at: datetime | None = None,
+) -> bool:
     return _watch_buy_payload_is_quote_monitorable(
         status=item.status,
         risk_context=_loaded_risk_context(item, allow_file_backed_load=True),
         quantity_policy=item.quantity_policy,
+        effective_at=effective_at,
     )
 
 
