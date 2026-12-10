@@ -56,6 +56,7 @@ from app.services.corporate_action_quarantine_contract import (
 )
 from app.services.fill_economics import effective_fill_quantity
 from app.services.krx_watch_market_context import with_krx_stock_relative_context
+from app.services.krx_stock_observations import record_stock_observation_prices
 from app.services.fill_idempotency import (
     dedupe_execution_fills,
     execution_fills_have_relevant_conflicting_identity,
@@ -2939,6 +2940,9 @@ def _evaluate_monitoring_cycle(
 ) -> EvaluateMonitoringResult:
     resolved_krx_trading_day = krx_trading_day or (lambda _market_date: None)
     cycle_started = time.monotonic()
+    record_stock_observation_prices(
+        settings=settings, prices=prices.values(), received_at=datetime.now(UTC),
+    )
     checkpoint_execution_scope = _monitoring_checkpoint_execution_scope(
         settings=settings,
     )
@@ -14196,7 +14200,7 @@ def _live_market_regime_context_for_item(
 
 def _krx_market_recovery_applies(*, settings: Settings, item: ExecutionPlanItem) -> bool:
     return bool(
-        settings.watch_buy_krx_market_recovery_enabled
+        (settings.watch_buy_krx_market_recovery_enabled or settings.watch_buy_krx_stock_strength_enabled)
         and settings.watch_buy_live_breadth_caution_downsize_allowed
         and item.intent in INTRADAY_WATCH_BUY_INTENTS
         and isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized'
@@ -14221,6 +14225,8 @@ def _krx_stock_context_for_item(
         field_sources=field_sources if isinstance(field_sources, dict) else {}, now=evaluated_at,
         baseline=sizing.get('stock_relative_baseline') if policy.get('type') == 'core_sized' else None,
         decision_snapshot_id=item.decision_snapshot_id, source_market_date=item.source_market_date,
+        strength_history=sizing.get('krx_stock_strength') if policy.get('type') == 'core_sized' else None,
+        decision_agent_name=plan_item_decision_agent_name(item),
     )
 
 
@@ -14493,6 +14499,7 @@ def _resolve_watch_buy_order(
                         'market_regime_reason_code', 'market_regime_posture', 'multiplier',
                         'cap_notional_krw', 'original_quantity', 'adjusted_quantity',
                         'breadth', 'breadth_freshness', 'sector', 'warnings', 'krx_market_recovery',
+                        'krx_stock_strength',
                     )},
                 })
                 history = _loaded_risk_context(item).get('monitoring_events', [])

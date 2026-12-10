@@ -56,6 +56,7 @@ from app.services.monitoring import (
     _load_core_monitoring_symbol_handoff,
 )
 from app.services.monitoring_price_source import is_us_regular_session
+from app.services.krx_stock_observations import record_stock_observation_prices
 from app.services.rule_execution import rule_close_exit_at_from_context
 from app.services.runtime_transitions import (
     ACTIVE_SELL_MONITORING_STATUSES,
@@ -2712,6 +2713,7 @@ class AutonomousRuntimeCoordinator:
         prices: list[MonitoringPriceRequest],
         started_at: datetime,
     ) -> dict[str, object]:
+        record_stock_observation_prices(settings=self.settings, prices=prices, received_at=datetime.now(UTC))
         prices_by_symbol = {price.symbol: price for price in prices}
         evaluated_item_count = 0
         triggered_item_count = 0

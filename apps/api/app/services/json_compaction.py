@@ -201,6 +201,19 @@ def _compact(
             if len(result) >= max_dict_items:
                 skipped += 1
                 continue
+            if normalized_key == 'krx_stock_strength' and isinstance(child, Mapping):
+                # Input certificates and outcome audits share this metadata key.
+                # Preserve the certificate's exact 21-value arrays for persisted
+                # Core authority, but keep outcome diagnostics free of raw history.
+                certificate = child.get('schema_version') == 'krx_stock_strength_history_v1'
+                result[normalized_key] = _compact(
+                    child, depth=0, max_depth=3, max_dict_items=min(32, max_dict_items),
+                    max_list_items=21 if certificate else 0,
+                    max_string_length=min(128, max_string_length),
+                    drop_keys=drop_keys | {'krx_stock_strength'} | (set() if certificate else {'history'}),
+                    priority_keys=priority_keys,
+                )
+                continue
             result[normalized_key] = _compact(
                 child,
                 depth=depth + 1,
