@@ -1,8 +1,9 @@
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import json
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -13,6 +14,7 @@ from app.services.krx_stock_strength_sizing import (
 
 
 NOW = datetime(2026, 12, 10, 1, 0, tzinfo=UTC)
+SEOUL = ZoneInfo('Asia/Seoul')
 DATES = [
     '2026-11-11', '2026-11-12', '2026-11-13', '2026-11-16', '2026-11-17',
     '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24',
@@ -33,12 +35,16 @@ def packet(*, role='signal-decider'):
         'symbol': '005930', 'market': 'KOSPI', 'market_date': '2026-12-10',
         'source_market_date': '2026-12-09', 'decision_snapshot_id': 'snapshot-1',
         'decision_agent_name': role, 'collected_at': '2026-12-10T08:00:00+09:00',
+        'session_open_at': '2026-12-10T09:00:00+09:00',
+        'session_close_at': '2026-12-10T15:30:00+09:00',
+        'source_session_close_at': '2026-12-09T15:30:00+09:00',
         'history': series,
         'history_sha256': sha256(json.dumps(series, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
     }
 
 
 def market_context(*, at=NOW, value='218'):
+    session_date = at.astimezone(SEOUL).date().isoformat()
     observations = [
         {'observed_at': (at - timedelta(minutes=10 - offset)).isoformat(),
          'value': str(Decimal(value) + Decimal(offset - 10) / 10),
@@ -50,14 +56,14 @@ def market_context(*, at=NOW, value='218'):
         'market_context_status': 'ready',
         'market_breadth': {
             'source': 'kai-trading-core:/market/snapshot', 'market': 'KOSPI',
-            'market_date': '2026-12-10', 'observed_at': at.isoformat(),
+            'market_date': session_date, 'observed_at': at.isoformat(),
             'index_change_percent': str((Decimal(value) / 220 - 1) * 100),
             'up_ratio': '0.4', 'expected_symbol_count': 1000, 'unobserved_symbol_count': 0,
             'expected_universe': {'membership_sha256': 'a' * 64},
             'intraday_context': {
                 'schema_version': 'krx_market_intraday_v1', 'source': 'kis_index_intraday_bar',
                 'market': 'KOSPI', 'index_code': '0001', 'status': 'ready',
-                'session_date': '2026-12-10', 'observed_at': at.isoformat(),
+                'session_date': session_date, 'observed_at': at.isoformat(),
                 'membership_sha256': 'a' * 64, 'observations': observations,
             },
         },
@@ -105,10 +111,189 @@ def test_short_term_strength_uses_real_stock_trend_alongside_day_returns():
     assert evidence['trend_anchor']['observed_at'] == '2026-12-10T00:50:00+00:00'
 
 
+def test_final_verified_book_counts_as_the_third_real_stock_observation():
+    cached = stock_observations()[:2]
+    before = deepcopy(cached)
+    evidence = evaluate_stock_strength(**inputs(role='short-term-decider'), stock_observations=cached)
+    assert evidence['status'] == 'qualified'
+    assert evidence['trend_anchor']['observation_count'] == 3
+    assert cached == before
+
+
+def test_current_quote_does_not_double_count_a_cached_observation_at_the_same_time():
+    cached = stock_observations()[::2]
+    assert evaluate_stock_strength(
+        **inputs(role='short-term-decider'), stock_observations=cached,
+    )['status'] == 'unavailable'
+
+
 def rehash(history):
     history['history_sha256'] = sha256(json.dumps(
         history['history'], sort_keys=True, separators=(',', ':'),
     ).encode()).hexdigest()
+
+
+def session_inputs(*, day, source_day, at, opens='10:00', closes='15:30',
+                   captured_at=None, source_closes='15:30', role='short-term-decider'):
+    arguments = inputs(role=role, at=datetime.fromisoformat(f'{day}T{at}:00+09:00'))
+    certificate = arguments['history']
+    certificate.update(
+        market_date=day, source_market_date=source_day,
+        session_open_at=f'{day}T{opens}:00+09:00', session_close_at=f'{day}T{closes}:00+09:00',
+        source_session_close_at=f'{source_day}T{source_closes}:00+09:00',
+        collected_at=captured_at or f'{day}T09:30:00+09:00',
+    )
+    dates = []
+    cursor = date.fromisoformat(source_day)
+    while len(dates) < 21:
+        if cursor.weekday() < 5 and cursor.isoformat() != '2025-12-25':
+            dates.append(cursor.isoformat())
+        cursor -= timedelta(days=1)
+    certificate['history']['dates'] = list(reversed(dates))
+    rehash(certificate)
+    arguments['source_market_date'] = source_day
+    return arguments
+
+
+def test_january_delayed_open_accepts_real_preopen_capture_and_uses_330_minutes():
+    arguments = session_inputs(day='2026-01-02', source_day='2025-12-30', at='10:30')
+    result = evaluate_stock_strength(**arguments, stock_observations=stock_observations(at=arguments['observed_at'])[:2])
+    assert result['status'] == 'qualified'
+    assert float(result['horizon_sessions']) == pytest.approx(30 / 330)
+    assert result['source_audit']['session_open_at'] == '2026-01-02T10:00:00+09:00'
+    assert result['source_audit']['session_close_at'] == '2026-01-02T15:30:00+09:00'
+    assert result['source_audit']['source_session_close_at'] == '2025-12-30T15:30:00+09:00'
+
+
+def test_optional_index_session_bounds_preserve_legacy_default_hours():
+    from app.services.krx_watch_market_context import validated_krx_intraday_context
+
+    at = NOW + timedelta(hours=6)
+    breadth = market_context(at=at)['market_breadth']
+    trend = breadth['intraday_context']
+    assert validated_krx_intraday_context(trend, breadth=breadth, index_value='218', checked_at=at) is None
+    assert validated_krx_intraday_context(
+        trend, breadth=breadth, index_value='218', checked_at=at,
+        session_open_at='2026-12-10T10:00:00+09:00', session_close_at='2026-12-10T16:30:00+09:00',
+    ) is not None
+
+
+def test_delayed_open_waits_thirty_actual_session_minutes():
+    arguments = session_inputs(day='2026-01-02', source_day='2025-12-30', at='10:29')
+    result = evaluate_stock_strength(**arguments, stock_observations=stock_observations(at=arguments['observed_at']))
+    assert result['reason'] == 'stock_intraday_session_warming'
+
+
+def test_csat_delayed_close_uses_its_actual_session_for_pure_strength_and_recheck():
+    from app.services.krx_watch_market_context import krx_stock_strength_allowance_evidence
+
+    arguments = session_inputs(day='2026-11-19', source_day='2026-11-18', at='16:00', closes='16:30')
+    result = evaluate_stock_strength(**arguments, stock_observations=stock_observations(at=arguments['observed_at'])[:2])
+    assert result['status'] == 'qualified'
+    assert float(result['horizon_sessions']) == pytest.approx(360 / 390)
+    context = {**arguments['context'], 'krx_stock_strength_context': result}
+    rechecked = krx_stock_strength_allowance_evidence(
+        context=context, breadth=context['market_breadth'], evaluated_at=arguments['evaluated_at'],
+        base=Decimal('0.33'), market_weight=Decimal('0.5'),
+    )
+    assert rechecked['status'] == 'qualified'
+    assert Decimal(rechecked['combined_allowance']) == Decimal('0.665')
+
+
+def test_capture_before_actual_previous_delayed_close_is_unavailable():
+    arguments = session_inputs(
+        day='2026-11-20', source_day='2026-11-19', at='10:00', opens='09:00',
+        captured_at='2026-11-19T16:00:00+09:00', source_closes='16:30',
+    )
+    assert evaluate_stock_strength(**arguments, stock_observations=stock_observations(at=arguments['observed_at']))['status'] == 'unavailable'
+
+
+def test_capture_at_the_actual_previous_delayed_close_is_valid():
+    arguments = session_inputs(
+        day='2026-11-20', source_day='2026-11-19', at='10:00', opens='09:00',
+        captured_at='2026-11-19T16:30:00+09:00', source_closes='16:30',
+    )
+    assert evaluate_stock_strength(**arguments, stock_observations=stock_observations(at=arguments['observed_at']))['status'] == 'qualified'
+
+
+@pytest.mark.parametrize('field', ['session_open_at', 'session_close_at', 'source_session_close_at'])
+@pytest.mark.parametrize('value', [None, [], '2026-12-10T09:00:00'])
+def test_missing_or_naive_certified_session_bounds_retain_caution(field, value):
+    arguments = inputs()
+    arguments['history'][field] = value
+    assert evaluate_stock_strength(**arguments)['status'] == 'unavailable'
+
+
+@pytest.mark.parametrize('field,value', [
+    ('session_open_at', '2026-12-10T09:30:00+09:00'),
+    ('session_open_at', '2026-12-09T09:00:00+09:00'),
+    ('session_close_at', '2026-12-10T16:30:00+09:00'),
+    ('session_close_at', '2026-12-11T15:30:00+09:00'),
+    ('source_session_close_at', '2026-12-09T14:30:00+09:00'),
+    ('source_session_close_at', '2026-12-08T15:30:00+09:00'),
+])
+def test_arbitrary_session_enlargement_or_wrong_dates_are_unavailable(field, value):
+    arguments = inputs()
+    arguments['history'][field] = value
+    assert evaluate_stock_strength(**arguments)['status'] == 'unavailable'
+
+
+def test_preopen_index_samples_do_not_promote_a_delayed_session():
+    arguments = session_inputs(day='2026-01-02', source_day='2025-12-30', at='10:05', role='signal-decider')
+    assert evaluate_stock_strength(**arguments)['status'] == 'unavailable'
+
+
+def test_regular_session_certificate_does_not_promote_raw_afternoon_facts():
+    arguments = inputs(at=NOW + timedelta(hours=6))
+    assert evaluate_stock_strength(**arguments)['status'] == 'unavailable'
+
+
+@pytest.mark.parametrize('field', ['session_open_at', 'session_close_at', 'source_session_close_at'])
+def test_allowance_recheck_requires_the_three_certified_session_timestamps(field):
+    from app.services.krx_watch_market_context import krx_stock_strength_allowance_evidence
+
+    arguments = inputs()
+    strength = evaluate_stock_strength(**arguments)
+    strength['source_audit'].pop(field)
+    context = {**arguments['context'], 'krx_stock_strength_context': strength}
+    rechecked = krx_stock_strength_allowance_evidence(
+        context=context, breadth=context['market_breadth'], evaluated_at=NOW,
+        base=Decimal('0.33'), market_weight=Decimal('0.5'),
+    )
+    assert rechecked['status'] == 'unavailable'
+    assert Decimal(rechecked['combined_allowance']) == Decimal('0.33')
+
+
+def test_allowance_recheck_does_not_promote_a_fresh_quote_after_the_certified_close():
+    from app.services.krx_watch_market_context import krx_stock_strength_allowance_evidence
+
+    at = NOW + timedelta(hours=5, minutes=30)
+    arguments = inputs(at=at)
+    strength = evaluate_stock_strength(**arguments)
+    assert strength['status'] == 'qualified'
+    context = {**arguments['context'], 'krx_stock_strength_context': strength}
+    result = krx_stock_strength_allowance_evidence(
+        context=context, breadth=context['market_breadth'], evaluated_at=at + timedelta(seconds=1),
+        base=Decimal('0.33'), market_weight=Decimal('0.5'),
+    )
+    assert result['status'] == 'unavailable'
+    assert Decimal(result['combined_allowance']) == Decimal('0.33')
+
+
+def test_empty_optional_stock_context_retains_base_caution_through_public_guard():
+    from app.core.config import Settings
+    from app.services.market_regime_guardrails import evaluate_market_regime_guardrail
+
+    context = {**market_context(), 'krx_stock_strength_context': {}}
+    result = evaluate_market_regime_guardrail(
+        settings=Settings(runtime_mode='live', automation_enabled=True,
+                          watch_buy_live_breadth_caution_downsize_allowed=True,
+                          watch_buy_krx_stock_strength_enabled=True),
+        context=context, market_date=NOW.date(), original_quantity=2,
+        reference_price=Decimal(105), now=NOW, krx_core_watch=True,
+    )
+    assert result.multiplier == Decimal('0.33')
+    assert result.audit['krx_stock_strength']['status'] == 'unavailable'
 
 
 def test_signal_pullback_can_qualify_on_its_multiday_horizon():
@@ -166,15 +351,15 @@ def test_verified_trade_or_book_history_is_descriptive_stock_trend(source):
     assert result['trend_anchor']['source'] == source
 
 
-def test_short_term_uses_an_older_eligible_anchor_when_ten_minute_tail_is_too_short():
+def test_short_term_uses_the_nearest_eligible_anchor_with_the_current_book():
     observations = stock_observations(at=NOW - timedelta(minutes=5))
     result = evaluate_stock_strength(**inputs(role='short-term-decider'), stock_observations=observations)
     assert result['status'] == 'qualified'
-    assert result['trend_anchor']['window_seconds'] == 900
+    assert result['trend_anchor']['window_seconds'] == 600
 
 
 @pytest.mark.parametrize('case', [
-    'missing', 'two_points', 'no_ten_minute_anchor', 'anchor_too_old', 'gap',
+    'missing', 'one_point', 'no_ten_minute_anchor', 'anchor_too_old', 'gap',
     'duplicate_time', 'out_of_order', 'future', 'other_session', 'unverified_source',
     'invalid_price', 'stale_tail',
 ])
@@ -182,8 +367,8 @@ def test_incomplete_short_term_history_retains_caution(case):
     observations = stock_observations()
     if case == 'missing':
         observations = None
-    elif case == 'two_points':
-        observations = observations[:2]
+    elif case == 'one_point':
+        observations = observations[:1]
     elif case == 'no_ten_minute_anchor':
         observations[0]['observed_at'] = (NOW - timedelta(minutes=9)).isoformat()
     elif case == 'anchor_too_old':

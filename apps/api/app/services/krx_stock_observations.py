@@ -57,7 +57,7 @@ class StockObservationCache:
             or not 0 <= (received - at).total_seconds() <= 60
             or at.astimezone(_SEOUL).date().isoformat() != key[0]
             or received.astimezone(_SEOUL).date().isoformat() != key[0]
-            or not time(9) <= at.astimezone(_SEOUL).time().replace(tzinfo=None) <= time(15, 30)):
+            or not time(9) <= at.astimezone(_SEOUL).time().replace(tzinfo=None) <= time(16, 30)):
             return
         with self._lock:
             samples = self._samples.get(key, [])

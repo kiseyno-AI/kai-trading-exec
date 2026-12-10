@@ -124,7 +124,7 @@ def test_invalid_or_untrusted_observations_do_not_enter_the_cache(field, value):
 
 
 @pytest.mark.parametrize('at', [
-    NOW - timedelta(hours=2), NOW + timedelta(hours=6), NOW + timedelta(days=2),
+    NOW - timedelta(hours=2), NOW + timedelta(hours=7), NOW + timedelta(days=2),
 ])
 def test_outside_regular_session_or_wrong_day_observations_are_ignored(at):
     cache = StockObservationCache()
@@ -152,6 +152,13 @@ def test_regular_session_endpoints_and_sixty_second_transport_delay_are_valid(at
     cache = StockObservationCache()
     observe(cache, at=at, received_at=at + timedelta(seconds=60))
     assert len(cache.read(symbol='005930', market_date=DAY, as_of=at + timedelta(seconds=60))) == 1
+
+
+def test_raw_cache_keeps_delayed_close_facts_for_the_certified_session_evaluator():
+    cache = StockObservationCache()
+    at = NOW + timedelta(hours=6)
+    observe(cache, at=at)
+    assert len(cache.read(symbol='005930', market_date=DAY, as_of=at)) == 1
 
 
 def test_concurrent_observe_and_read_preserve_order_and_newest_fact():

@@ -54,6 +54,22 @@ def _unavailable(reason: str) -> dict[str, object]:
     return {'status': 'unavailable', 'reason': reason, 'stock_allowance': None}
 
 
+def validated_krx_session_bounds(
+    *, session_open_at: object, session_close_at: object, session_date: date,
+) -> tuple[datetime, datetime] | None:
+    """Validate Core-certified bounds without guessing an absent calendar session."""
+    opens, closes = _at(session_open_at), _at(session_close_at)
+    if opens is None or closes is None:
+        return None
+    opens, closes = opens.astimezone(_SEOUL), closes.astimezone(_SEOUL)
+    if (session_date.weekday() >= 5 or opens.date() != session_date or closes.date() != session_date
+        or (opens.time(), closes.time()) not in (
+            (time(9), time(15, 30)), (time(10), time(15, 30)), (time(10), time(16, 30)),
+        )):
+        return None
+    return opens, closes
+
+
 def _historical_series(
     packet: object, *, symbol: object, market: object, snapshot_id: object,
     role: object, source_date: date | None, session_date: date,
@@ -73,10 +89,15 @@ def _historical_series(
         or packet.get('market_date') != session_date.isoformat()
         or packet.get('corporate_action_ambiguous', False) is not False):
         return None
-    capture = _at(packet.get('collected_at'))
-    if (capture is None
-        or capture < datetime.combine(source_date, time(15, 30), tzinfo=_SEOUL)
-        or capture >= datetime.combine(session_date, time(9), tzinfo=_SEOUL)):
+    bounds = validated_krx_session_bounds(
+        session_open_at=packet.get('session_open_at'), session_close_at=packet.get('session_close_at'),
+        session_date=session_date,
+    )
+    capture, source_close = _at(packet.get('collected_at')), _at(packet.get('source_session_close_at'))
+    if (bounds is None or capture is None or source_close is None
+        or source_close.astimezone(_SEOUL).date() != source_date or source_date.weekday() >= 5
+        or source_close.astimezone(_SEOUL).time() not in (time(15, 30), time(16, 30))
+        or not source_close <= capture < bounds[0]):
         return None
     series = packet.get('history')
     if not isinstance(series, dict) or set(series) != {'dates', 'stock_closes', 'index_closes'}:
@@ -108,11 +129,14 @@ def _historical_series(
         'collected_at': capture.isoformat(), 'decision_snapshot_id': str(snapshot_id),
         'decision_agent_name': role, 'symbol': symbol, 'market': market,
         'market_date': session_date.isoformat(),
+        'session_open_at': bounds[0].isoformat(), 'session_close_at': bounds[1].isoformat(),
+        'source_session_close_at': source_close.astimezone(_SEOUL).isoformat(),
     }
 
 
 def _current_market(
     context: object, *, market: object, quote_at: datetime, evaluated_at: datetime,
+    session_open_at: datetime, session_close_at: datetime,
 ) -> tuple[Decimal, datetime] | None:
     if (not isinstance(context, dict)
         or context.get('market_context_status') not in ('ready', 'partial')
@@ -143,6 +167,7 @@ def _current_market(
 
     if validated_krx_intraday_context(
         trend, breadth=breadth, index_value=value, checked_at=evaluated_at,
+        session_open_at=session_open_at, session_close_at=session_close_at,
     ) is None:
         return None
     return value, index_at
@@ -153,8 +178,11 @@ def _sample_std(values: list[Decimal]) -> Decimal:
     return (sum((value - mean) ** 2 for value in values) / (len(values) - 1)).sqrt()
 
 
-def _stock_trend_anchor(observations: object, *, quote_at: datetime) -> dict[str, object] | None:
-    if not isinstance(observations, list) or not 3 <= len(observations) <= 64:
+def _stock_trend_anchor(
+    observations: object, *, quote_at: datetime, midpoint: Decimal,
+    session_open_at: datetime, session_close_at: datetime,
+) -> dict[str, object] | None:
+    if not isinstance(observations, list) or len(observations) > 64:
         return None
     parsed = []
     previous = None
@@ -165,12 +193,17 @@ def _stock_trend_anchor(observations: object, *, quote_at: datetime) -> dict[str
         if (at is None or price is None or price <= 0
             or sample.get('source') not in ('kis_exchange_orderbook_midpoint', 'kis_exchange_trade_price')
             or at.astimezone(_SEOUL).date() != quote_at.astimezone(_SEOUL).date()
-            or not time(9) <= at.astimezone(_SEOUL).time().replace(tzinfo=None) <= time(15, 30)
+            or not session_open_at <= at <= session_close_at
             or not 0 <= (quote_at - at).total_seconds() <= 1200
             or previous is not None and at <= previous):
             return None
         parsed.append((at, price, sample['source']))
         previous = at
+    current = (quote_at, midpoint, 'kis_exchange_orderbook_midpoint')
+    if parsed and parsed[-1][0] == quote_at:
+        parsed[-1] = current
+    else:
+        parsed.append(current)
     anchors = [i for i, (at, _, _) in enumerate(parsed) if 600 <= (quote_at - at).total_seconds() <= 900]
     for position in reversed(anchors):
         tail = parsed[position:]
@@ -229,7 +262,6 @@ def _evaluate(
         or not 0 <= (evaluated_at - quote_at).total_seconds() <= 60
         or quote_at.astimezone(_SEOUL).date() != evaluated_at.astimezone(_SEOUL).date()
         or quote_at.astimezone(_SEOUL).weekday() >= 5
-        or not time(9) <= quote_at.astimezone(_SEOUL).time().replace(tzinfo=None) <= time(15, 30)
         or bid is None or ask is None or not 0 < bid <= ask):
         return _unavailable('untrusted_stock_quote')
     session_date = quote_at.astimezone(_SEOUL).date()
@@ -239,10 +271,17 @@ def _evaluate(
     )
     if historical is None:
         return _unavailable('invalid_stock_strength_history')
-    current_market = _current_market(context, market=market, quote_at=quote_at, evaluated_at=evaluated_at)
+    stock, index, source = historical
+    session_open, session_close = _at(source['session_open_at']), _at(source['session_close_at'])
+    if not session_open <= quote_at <= evaluated_at <= session_close:
+        return _unavailable('stock_quote_outside_certified_session')
+    session_minutes = Decimal(str((session_close - session_open).total_seconds())) / 60
+    current_market = _current_market(
+        context, market=market, quote_at=quote_at, evaluated_at=evaluated_at,
+        session_open_at=session_open, session_close_at=session_close,
+    )
     if current_market is None:
         return _unavailable('untrusted_stock_strength_market')
-    stock, index, source = historical
     midpoint, (index_value, index_at) = (bid + ask) / 2, current_market
     stock_day, index_day = midpoint / stock[-1] - 1, index_value / index[-1] - 1
     reported_index_change = _number(context['market_breadth'].get('index_change_percent'))
@@ -261,14 +300,17 @@ def _evaluate(
         horizon, trend_horizon = Decimal(5), Decimal(20)
         trend_return = midpoint / (sum(stock[-20:]) / 20) - 1
     else:
-        elapsed = Decimal(str((quote_at - datetime.combine(session_date, time(9), tzinfo=_SEOUL)).total_seconds())) / 60
+        elapsed = Decimal(str((quote_at - session_open).total_seconds())) / 60
         if elapsed < 30:
             return _unavailable('stock_intraday_session_warming')
-        anchor = _stock_trend_anchor(stock_observations, quote_at=quote_at)
+        anchor = _stock_trend_anchor(
+            stock_observations, quote_at=quote_at, midpoint=midpoint,
+            session_open_at=session_open, session_close_at=session_close,
+        )
         if anchor is None:
             return _unavailable('stock_intraday_trend_unavailable')
         stock_return, index_return = stock_day, index_day
-        horizon, trend_horizon = elapsed / 390, Decimal(10) / 390
+        horizon, trend_horizon = elapsed / session_minutes, Decimal(10) / session_minutes
         trend_return = midpoint / Decimal(anchor['midpoint']) - 1
     normalized = {
         'absolute': stock_return / (sigma_stock * horizon.sqrt()),
@@ -288,6 +330,7 @@ def _evaluate(
         'stock_day_return': str(stock_day), 'index_day_return': str(index_day),
         'trend_return': str(trend_return), 'horizon_sessions': str(horizon),
         'trend_horizon_sessions': str(trend_horizon),
+        'session_minutes': str(session_minutes),
         'trend_anchor': anchor,
         'source_audit': {**source, 'quote_source': 'kis_exchange_orderbook_midpoint',
                          'midpoint': str(midpoint), 'quote_observed_at': quote_at.isoformat(),

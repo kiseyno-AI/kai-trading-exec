@@ -768,6 +768,7 @@ consumes it, and missing or invalid evidence retains the base caution fraction.
 | `decision_snapshot_id` | Exact accepted snapshot identifier as a string. |
 | `decision_agent_name` | Exact accepted lane: `signal-decider` or `short-term-decider`. |
 | `collected_at` | Aware ISO timestamp at/after source-session close and before target-session open. |
+| `session_open_at`, `session_close_at`, `source_session_close_at` | Aware ISO timestamps certified by Core's KRX calendar; late-open sessions use their actual opening, closing and elapsed session minutes. |
 | `history.dates` | Exactly 21 completed prior KRX sessions, strictly ascending, ending on `source_market_date`. |
 | `history.stock_closes`, `history.index_closes` | Exactly 21 finite positive decimal strings each, aligned to `history.dates`; original stock closes and same-market index closes. |
 | `history_sha256` | Lowercase SHA-256 of UTF-8 `history` JSON with sorted keys and compact separators (`,`, `:`). The history object has exactly `dates`, `stock_closes`, `index_closes`. |

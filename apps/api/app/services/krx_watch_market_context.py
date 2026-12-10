@@ -6,7 +6,9 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 from app.core.config import Settings
-from app.services.krx_stock_strength_sizing import blend_caution_allowance, evaluate_stock_strength
+from app.services.krx_stock_strength_sizing import (
+    blend_caution_allowance, evaluate_stock_strength, validated_krx_session_bounds,
+)
 
 
 _SEOUL = ZoneInfo('Asia/Seoul')
@@ -38,6 +40,7 @@ def _number(value: object) -> Decimal | None:
 def validated_krx_intraday_context(
     raw: object, *, breadth: dict[str, object], index_value: object,
     checked_at: datetime,
+    session_open_at: object = None, session_close_at: object = None,
 ) -> dict[str, object] | None:
     """Validate the full same-source observation window independently of Core's summary."""
     if not isinstance(raw, dict) or raw.get('schema_version') != _SCHEMA:
@@ -57,6 +60,15 @@ def validated_krx_intraday_context(
         or not isinstance(universe, dict)
         or raw.get('membership_sha256') != universe.get('membership_sha256')):
         return None
+    session_date = observed.astimezone(_SEOUL).date()
+    if session_open_at is None and session_close_at is None:
+        session_open_at = datetime.combine(session_date, time(9), tzinfo=_SEOUL)
+        session_close_at = datetime.combine(session_date, time(15, 30), tzinfo=_SEOUL)
+    bounds = validated_krx_session_bounds(
+        session_open_at=session_open_at, session_close_at=session_close_at, session_date=session_date,
+    )
+    if bounds is None:
+        return None
     samples = raw.get('observations')
     if not isinstance(samples, list) or not 1 <= len(samples) <= _MAX_OBSERVATIONS:
         return None
@@ -70,7 +82,7 @@ def validated_krx_intraday_context(
         ))
         if (at is None or at.astimezone(_SEOUL).date() != observed.astimezone(_SEOUL).date()
             or at.astimezone(_SEOUL).weekday() >= 5
-            or not time(9) <= at.astimezone(_SEOUL).time().replace(tzinfo=None) <= time(15, 30)
+            or not bounds[0] <= at <= bounds[1]
             or not 0 <= (observed - at).total_seconds() <= _WINDOW_SECONDS
             or (previous is not None and at <= previous)
             or value is None or value <= 0 or change is None or change <= -100
@@ -222,6 +234,8 @@ def krx_stock_strength_allowance_evidence(
     result = dict(stock) if isinstance(stock, dict) else {
         'status': 'unavailable', 'reason': 'stock_strength_context_missing',
     }
+    result.setdefault('status', 'unavailable')
+    result.setdefault('reason', 'stock_strength_context_missing')
     result.update(base_caution_allowance=str(base), market_weight=str(market_weight),
                   market_allowance=str(base), combined_allowance=str(base))
     if not isinstance(stock, dict) or stock.get('status') != 'qualified' or not isinstance(breadth, dict):
@@ -244,11 +258,28 @@ def krx_stock_strength_allowance_evidence(
         or abs((quote_at - index_at).total_seconds()) > 60
         or allowance is None or not 0 <= allowance <= 1):
         return {**result, 'status': 'unavailable', 'reason': 'stock_strength_recheck_unavailable'}
+    session_date = evaluated_at.astimezone(_SEOUL).date()
+    bounds = validated_krx_session_bounds(
+        session_open_at=source.get('session_open_at'), session_close_at=source.get('session_close_at'),
+        session_date=session_date,
+    )
+    source_close, captured = _at(source.get('source_session_close_at')), _at(source.get('collected_at'))
+    try:
+        source_date = date.fromisoformat(str(source.get('history_last_date')))
+    except ValueError:
+        source_date = None
+    if (bounds is None or source_close is None or captured is None or source_date is None
+        or source_close.astimezone(_SEOUL).date() != source_date or not source_date < session_date
+        or source_date.weekday() >= 5 or source_close.astimezone(_SEOUL).time() not in (time(15, 30), time(16, 30))
+        or not source_close <= captured < bounds[0]
+        or not bounds[0] <= quote_at <= evaluated_at <= bounds[1]):
+        return {**result, 'status': 'unavailable', 'reason': 'stock_strength_session_recheck_unavailable'}
     trend = breadth.get('intraday_context')
     samples = trend.get('observations') if isinstance(trend, dict) else None
     last_value = samples[-1].get('value') if isinstance(samples, list) and samples and isinstance(samples[-1], dict) else None
     validated = validated_krx_intraday_context(
         trend, breadth=breadth, index_value=last_value, checked_at=evaluated_at,
+        session_open_at=bounds[0], session_close_at=bounds[1],
     )
     if validated is None or _number(source.get('index_value')) != _number(last_value):
         return {**result, 'status': 'unavailable', 'reason': 'stock_strength_market_recheck_unavailable'}

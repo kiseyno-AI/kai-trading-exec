@@ -150,9 +150,14 @@ Core optionally attaches `quantity_policy.sizing_inputs.krx_stock_strength`,
 schema `krx_stock_strength_history_v1`, with 21 aligned completed KRX-session
 stock/index closes. These are original-price KIS histories bound to the exact
 symbol, KOSPI/KOSDAQ market, target/source sessions, accepted decision snapshot
-and decision role. Capture must be aware, at or after the previous session's
-close and before the target open. Invalid identities, hashes, nonfinite values,
+and decision role. Core also certifies target open/close and previous-session
+close timestamps. Capture must be aware, at or after that previous close and
+before the actual target open. Late-open sessions never infer a 09:00 start.
+Invalid identities, hashes, nonfinite values,
 ambiguous corporate actions or mismatched price bases cannot promote allowance.
+Existing global market/session freshness gates remain authoritative. This rule
+does not extend their normal 15:30 cutoff on a special late-close session;
+local extended-session calculation tests do not establish that full runtime path.
 The [API metadata contract](API.md#optional-krx-stock-strength-metadata) defines
 the packet; the hash binds the history and is not independent trading authority.
 
@@ -172,11 +177,12 @@ and are never averaged raw.
 - `short-term-decider`: absolute and stock-minus-index day returns use the
   immediately previous session's closes. Require at least 30 elapsed regular
   session minutes and normalize by the corresponding daily standard deviation
-  times `sqrt(elapsed_minutes / 390)`. The stock trend compares the current
+  times `sqrt(elapsed_minutes / session_minutes)`. Session minutes come from
+  Core's certified open/close (normally 390). The stock trend compares the current
   midpoint with a verified stock observation 600–900 seconds earlier, normalized
-  by stock standard deviation times `sqrt(10 / 390)`. At least three same-session
-  observations must support the window, with no gap above 300 seconds and the
-  latest observation within 300 seconds. Index improvement cannot substitute
+  by stock standard deviation times `sqrt(10 / session_minutes)`. At least three
+  same-session observations, including the current verified book once, must
+  support the window, with no gap above 300 seconds. Index improvement cannot substitute
   for this stock trend.
 
 ### Allowance and whole-share limits
