@@ -54,6 +54,7 @@ def _payload(
     evaluated_at: datetime,
     reason_codes: list[str] | None = None,
     market_date: date = date(2026, 9, 11),
+    breadth_fingerprints: dict[str, str] | None = None,
 ) -> dict[str, object]:
     market_evidence = [
         {
@@ -63,6 +64,7 @@ def _payload(
             "action": "allow" if action == "allow" else "block_new_buy",
             "observed_at": source_observed_at,
             "reason_code": "normal" if action == "allow" else "risk_off",
+            **({"breadth_fingerprint": breadth_fingerprints[market]} if breadth_fingerprints else {}),
         }
         for market in ("KOSPI", "KOSDAQ")
     ]
@@ -95,6 +97,22 @@ def _payload(
 
 def _command(**kwargs: object) -> CoreBuyAuthorityObservationV1:
     return CoreBuyAuthorityObservationV1.model_validate(_payload(**kwargs))
+
+
+def _market_command(*, observed: dict[str, datetime], evaluated_at: datetime,
+                    blocked_market: str | None = None,
+                    breadth_fingerprints: dict[str, str] | None = None) -> CoreBuyAuthorityObservationV1:
+    payload = _payload(
+        action="block_new_buy" if blocked_market else "allow",
+        source_observed_at=min(observed.values()), evaluated_at=evaluated_at,
+        breadth_fingerprints=breadth_fingerprints,
+    )
+    for evidence in payload["market_evidence"]:
+        evidence["observed_at"] = observed[evidence["market"]]
+        evidence["action"] = "block_new_buy" if evidence["market"] == blocked_market else "allow"
+    fingerprint = core_buy_authority_material_fingerprint(payload)
+    payload.update(material_fingerprint=fingerprint, observation_id=f"buy-authority-v1:{fingerprint}")
+    return CoreBuyAuthorityObservationV1.model_validate(payload)
 
 
 def _db(settings: Settings):
@@ -387,7 +405,7 @@ def test_projection_keeps_authority_metadata_current_on_terminal_history() -> No
         terminal_item = db.get(ExecutionPlanItem, terminal_item_id)
         assert terminal_item is not None
         recovery = terminal_item.risk_context["core_buy_authority"]["recovery"]
-        assert recovery["status"] == "observing"
+        assert recovery["status"] == "resumed"
         assert recovery["healthy_observation_count"] == 1
     engine.dispose()
 
@@ -429,7 +447,7 @@ def test_duplicate_observation_does_not_advance_recovery_streak() -> None:
         assert first.healthy_observation_count == 1
         assert duplicate.status == "duplicate"
         assert duplicate.healthy_observation_count == 1
-        assert duplicate.fence_active is True
+        assert duplicate.fence_active is False
         assert db.scalar(select(CoreBuyAuthorityObservation).where(
             CoreBuyAuthorityObservation.observation_id == healthy.observation_id
         )) is not None
@@ -476,7 +494,7 @@ def test_same_fresh_source_with_new_observation_id_preserves_recovery_streak() -
         assert first.healthy_observation_count == 1
         assert same_source.status == "applied"
         assert same_source.healthy_observation_count == 1
-        assert same_source.fence_active is True
+        assert same_source.fence_active is False
     engine.dispose()
 
 
@@ -757,6 +775,235 @@ def test_superseded_observation_cannot_project_over_newer_scope_state() -> None:
     "initial_status",
     ["watch_monitoring_active", "watch_sizing_pending"],
 )
+def test_one_advancing_core_allow_recovers_before_legacy_hourly_cooldown(
+    initial_status: str,
+) -> None:
+    settings = _settings().model_copy(update={
+        "hourly_plan_judgment_recovery_cooldown_seconds": 900,
+        "hourly_plan_judgment_recovery_min_observation_interval_seconds": 300,
+    })
+    engine, session_factory = _db(settings)
+    blocked_at = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    plan, item = _plan_item(status=initial_status)
+    with session_factory() as db:
+        db.add(plan)
+        db.commit()
+        apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_command(action="block_new_buy", source_observed_at=blocked_at,
+                             evaluated_at=blocked_at), now=blocked_at,
+        )
+        healthy_at = blocked_at + timedelta(seconds=30)
+        recovered = apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_command(action="allow", source_observed_at=healthy_at,
+                             evaluated_at=healthy_at), now=healthy_at,
+        )
+        assert recovered.fence_active is False
+        assert recovered.projection_pending is False
+        assert recovered.healthy_observation_count == 1
+        db.refresh(item)
+        assert item.status == initial_status
+        assert core_buy_authority_block_reason(
+            settings=settings, db=db, plan_item=item, now=healthy_at,
+        ) is None
+    engine.dispose()
+
+
+def test_recovery_uses_each_market_clock_instead_of_oldest_source_or_receipt() -> None:
+    settings = _settings()
+    engine, session_factory = _db(settings)
+    base = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    with session_factory() as db:
+        block = _market_command(
+            observed={"KOSPI": base, "KOSDAQ": base + timedelta(seconds=150)},
+            evaluated_at=base + timedelta(seconds=160), blocked_market="KOSDAQ",
+        )
+        apply_core_buy_authority_observation(
+            settings=settings, db=db, command=block, now=base + timedelta(seconds=170),
+        )
+        recovered = apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_market_command(
+                observed={"KOSPI": base, "KOSDAQ": base + timedelta(seconds=180)},
+                evaluated_at=base + timedelta(seconds=185),
+            ), now=base + timedelta(seconds=190),
+        )
+        assert recovered.status == "applied"
+        assert recovered.fence_active is False
+        assert recovered.accepted_source_observed_at == base
+    engine.dispose()
+
+
+def test_newly_available_market_recovers_with_unchanged_fresh_healthy_peer() -> None:
+    settings = _settings()
+    engine, session_factory = _db(settings)
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    payload = _payload(action="block_new_buy", source_observed_at=None, evaluated_at=now)
+    payload["market_evidence"][0].update(
+        status="available", authoritative=True, action="allow", observed_at=now, reason_code="normal",
+    )
+    fingerprint = core_buy_authority_material_fingerprint(payload)
+    payload.update(material_fingerprint=fingerprint, observation_id=f"buy-authority-v1:{fingerprint}")
+    with session_factory() as db:
+        apply_core_buy_authority_observation(
+            settings=settings, db=db, command=CoreBuyAuthorityObservationV1.model_validate(payload), now=now,
+        )
+        recovered = apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_market_command(
+                observed={"KOSPI": now, "KOSDAQ": now + timedelta(seconds=10)},
+                evaluated_at=now + timedelta(seconds=10),
+            ), now=now + timedelta(seconds=10),
+        )
+        assert recovered.status == "applied"
+        assert recovered.fence_active is False
+    engine.dispose()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("later_evaluation", [False, True])
+def test_same_time_core_recovery_requires_changed_material_and_later_evaluation(changed, later_evaluation):
+    settings = _settings()
+    engine, session_factory = _db(settings)
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    observed = {"KOSPI": now, "KOSDAQ": now}
+    with session_factory() as db:
+        apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_market_command(observed=observed, evaluated_at=now + timedelta(seconds=10),
+                                    blocked_market="KOSDAQ", breadth_fingerprints={"KOSPI": "a" * 64, "KOSDAQ": "b" * 64}),
+            now=now + timedelta(seconds=10),
+        )
+        result = apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_market_command(
+                observed=observed, evaluated_at=now + timedelta(seconds=11 if later_evaluation else 9),
+                breadth_fingerprints={"KOSPI": "a" * 64, "KOSDAQ": ("c" if changed else "b") * 64},
+            ), now=now + timedelta(seconds=11),
+        )
+        assert result.fence_active is not (changed and later_evaluation)
+        assert result.status == ("applied" if changed and later_evaluation else "rejected_stale")
+    engine.dispose()
+
+
+@pytest.mark.parametrize("missing_fingerprint", [False, True])
+@pytest.mark.parametrize("legacy_context", [False, True])
+def test_same_time_corrected_cached_breadth_supersedes_accepted_core_numbers(monkeypatch, missing_fingerprint, legacy_context):
+    from app.services import live_market_context
+
+    settings = _settings()
+    engine, session_factory = _db(settings)
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    hashes = {"KOSPI": "a" * 64, "KOSDAQ": "b" * 64}
+    monkeypatch.setattr(live_market_context, "load_cached_live_market_regime_context", lambda **kw: {
+        "market_context_status": "ready", "market_regime_context": {"markets": {
+            market: {"observed_at": now.isoformat(), "breadth_fingerprint": value}
+            for market, value in hashes.items()
+        }},
+    })
+    plan, item = _plan_item()
+    with session_factory() as db:
+        db.add(plan)
+        db.commit()
+        apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_command(action="allow", source_observed_at=now, evaluated_at=now,
+                             breadth_fingerprints=None if missing_fingerprint else hashes), now=now,
+        )
+        if legacy_context:
+            state = db.scalar(select(CoreBuyAuthorityState))
+            state.context = {}
+            db.commit()
+        hashes["KOSDAQ"] = "c" * 64
+        assert core_buy_authority_block_reason(
+            settings=settings, db=db, plan_item=item, now=now,
+        ) == "core_buy_authority_superseded"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("market", ["KOSPI", "KOSDAQ"])
+@pytest.mark.parametrize("cache_offset", [-20, 0, 1])
+def test_cached_breadth_material_never_outranks_a_newer_core_market_observation(monkeypatch, market, cache_offset):
+    from app.api.schemas.buy_authority import market_breadth_material_fingerprint
+    from app.services import live_market_context
+
+    settings = _settings()
+    engine, session_factory = _db(settings)
+    accepted_at = datetime(2026, 9, 11, 0, 1, 20, tzinfo=UTC)
+    counts = {"up_count": 350, "down_count": 550, "flat_count": 100, "market_symbol_count": 1000}
+    accepted_hashes = {name: market_breadth_material_fingerprint(
+        market=name, observed_at=accepted_at, breadth=counts,
+    ) for name in ("KOSPI", "KOSDAQ")}
+    cache_at = accepted_at + timedelta(seconds=cache_offset)
+    cached_counts = {**counts, "up_count": 349, "down_count": 551} if cache_offset == 0 else counts
+    cached = {
+        name: {"observed_at": accepted_at.isoformat(), "breadth_fingerprint": value}
+        for name, value in accepted_hashes.items()
+    }
+    cached[market] = {
+        "observed_at": cache_at.isoformat(),
+        "breadth_fingerprint": market_breadth_material_fingerprint(market=market, observed_at=cache_at, breadth=cached_counts),
+    }
+    monkeypatch.setattr(live_market_context, "load_cached_live_market_regime_context", lambda **kw: {
+        "market_context_status": "ready", "market_regime_context": {"markets": cached},
+    })
+    plan, item = _plan_item()
+    with session_factory() as db:
+        db.add(plan)
+        db.commit()
+        apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_command(action="allow", source_observed_at=accepted_at, evaluated_at=accepted_at,
+                             breadth_fingerprints=accepted_hashes), now=accepted_at,
+        )
+        assert core_buy_authority_block_reason(
+            settings=settings, db=db, plan_item=item, now=accepted_at + timedelta(seconds=1),
+        ) == (None if cache_offset < 0 else "core_buy_authority_superseded")
+    engine.dispose()
+
+
+def test_same_time_material_recovery_preserves_replay_and_future_clock_fences():
+    settings = _settings()
+    engine, session_factory = _db(settings)
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    observed = {"KOSPI": now, "KOSDAQ": now}
+    original = _market_command(observed=observed, evaluated_at=now,
+                               breadth_fingerprints={"KOSPI": "a" * 64, "KOSDAQ": "a" * 64})
+    with session_factory() as db:
+        apply_core_buy_authority_observation(settings=settings, db=db, command=original, now=now)
+        apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_market_command(observed=observed, evaluated_at=now + timedelta(seconds=2),
+                                    blocked_market="KOSDAQ", breadth_fingerprints={"KOSPI": "a" * 64, "KOSDAQ": "b" * 64}),
+            now=now + timedelta(seconds=2),
+        )
+        replay = apply_core_buy_authority_observation(
+            settings=settings, db=db, command=original, now=now + timedelta(seconds=3),
+        )
+        assert replay.status == "duplicate" and replay.fence_active is True
+        future = _market_command(observed=observed, evaluated_at=now + timedelta(days=365),
+                                breadth_fingerprints={"KOSPI": "a" * 64, "KOSDAQ": "c" * 64})
+        rejected = apply_core_buy_authority_observation(
+            settings=settings, db=db, command=future, now=now + timedelta(seconds=3),
+        )
+        assert rejected.status == "rejected_stale" and rejected.fence_active is True
+        state = db.scalar(select(CoreBuyAuthorityState))
+        assert state.context["trusted_evaluated_at"] == (now + timedelta(seconds=2)).isoformat()
+        recovered = apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_market_command(observed=observed, evaluated_at=now + timedelta(seconds=4),
+                                    breadth_fingerprints={"KOSPI": "a" * 64, "KOSDAQ": "c" * 64}),
+            now=now + timedelta(seconds=4),
+        )
+        assert recovered.fence_active is False
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "initial_status",
+    ["watch_monitoring_active", "watch_sizing_pending"],
+)
 def test_distinct_fresh_observations_recover_and_restore_matching_items(
     initial_status: str,
 ) -> None:
@@ -800,9 +1047,9 @@ def test_distinct_fresh_observations_recover_and_restore_matching_items(
             now=second_at,
         )
 
-        assert first.fence_active is True
+        assert first.fence_active is False
         assert second.fence_active is False
-        assert second.healthy_observation_count == 2
+        assert second.healthy_observation_count == 1
         db.refresh(item)
         assert item.status == initial_status
         assert item.risk_context["core_buy_authority"]["recovery"]["status"] == "resumed"
@@ -1052,6 +1299,52 @@ def test_core_v4_krx_buy_requires_current_exact_scope_authority() -> None:
             db=db,
             plan_item=us_item,
             now=now + timedelta(days=1),
+        ) is None
+    engine.dispose()
+
+
+@pytest.mark.parametrize("newer_market", ["KOSPI", "KOSDAQ"])
+@pytest.mark.parametrize("legacy_context", [False, True])
+def test_either_newer_cached_market_supersedes_authority_until_core_observes_it(
+    monkeypatch, newer_market: str, legacy_context: bool,
+) -> None:
+    from app.services import live_market_context
+
+    settings = _settings()
+    engine, session_factory = _db(settings)
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    accepted = {"KOSPI": now + timedelta(seconds=20), "KOSDAQ": now}
+    current = {**accepted, newer_market: accepted[newer_market] + timedelta(seconds=10)}
+    monkeypatch.setattr(live_market_context, "load_cached_live_market_regime_context", lambda **kw: {
+        "market_context_status": "ready",
+        "market_regime_context": {"markets": {
+            market: {"observed_at": value.isoformat()} for market, value in current.items()
+        }},
+    })
+    plan, item = _plan_item()
+    with session_factory() as db:
+        db.add(plan)
+        db.commit()
+        apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_market_command(observed=accepted, evaluated_at=now + timedelta(seconds=20)),
+            now=now + timedelta(seconds=20),
+        )
+        assert "core_buy_authority" not in item.risk_context
+        if legacy_context:
+            state = db.scalar(select(CoreBuyAuthorityState))
+            state.context = {}
+            db.commit()
+        assert core_buy_authority_block_reason(
+            settings=settings, db=db, plan_item=item, now=now + timedelta(seconds=30),
+        ) == "core_buy_authority_superseded"
+        apply_core_buy_authority_observation(
+            settings=settings, db=db,
+            command=_market_command(observed=current, evaluated_at=now + timedelta(seconds=30)),
+            now=now + timedelta(seconds=30),
+        )
+        assert core_buy_authority_block_reason(
+            settings=settings, db=db, plan_item=item, now=now + timedelta(seconds=30),
         ) is None
     engine.dispose()
 

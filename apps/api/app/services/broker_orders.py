@@ -120,6 +120,7 @@ from app.services.execution_semantics import (
 from app.services.execution_api import serialize_broker_order
 from app.services.core_buy_authority import (
     core_buy_authority_block_reason,
+    is_core_managed_live_krx_buy,
     project_plan_item_for_core_buy_authority,
 )
 from app.services.rule_execution import rule_entry_block_reason
@@ -1103,6 +1104,8 @@ def _place_broker_order_serialized(
             exchange=command.exchange,
             symbol=command.symbol,
             venue=command.venue,
+            plan_item=(db.get(ExecutionPlanItem, command.execution_plan_item_id) if command.execution_plan_item_id else None),
+            db=db,
             now=observed_at,
         )
     if submission_block_reason is not None:
@@ -2964,6 +2967,8 @@ def _place_broker_order_serialized(
                 symbol=routed_command.symbol,
                 venue=routed_command.venue,
                 risk_context=(plan_item.risk_context if plan_item is not None else None),
+                plan_item=plan_item,
+                db=db,
                 now=boundary_checked_at,
             )
             if routed_command.side == "buy"
@@ -3612,6 +3617,8 @@ def _place_broker_order_serialized(
                     symbol=routed_command.symbol,
                     venue=routed_command.venue,
                     risk_context=(plan_item.risk_context if plan_item is not None else None),
+                    plan_item=plan_item,
+                    db=db,
                     now=boundary_checked_at,
                 )
                 if routed_command.side == "buy"
@@ -4291,6 +4298,8 @@ def _place_broker_order_serialized(
                 risk_context=(
                     plan_item.risk_context if plan_item is not None else None
                 ),
+                plan_item=plan_item,
+                db=db,
                 now=immediate_boundary_checked_at,
             )
             if is_new_buy
@@ -4367,6 +4376,8 @@ def _place_broker_order_serialized(
                 risk_context=(
                     plan_item.risk_context if plan_item is not None else None
                 ),
+                plan_item=plan_item,
+                db=db,
                 now=immediate_boundary_checked_at,
             )
             if is_new_buy
@@ -11096,14 +11107,16 @@ def _evaluate_final_market_regime_boundary(
     submitted_quantity = command.quantity
     if submitted_quantity is None or submitted_quantity <= 0:
         return None
+    core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
     scoped_core_watch = (
-        settings.watch_buy_live_breadth_caution_downsize_allowed
+        (settings.watch_buy_live_breadth_caution_downsize_allowed
+         or core_managed)
         and isinstance(plan_item.quantity_policy, dict)
         and plan_item.quantity_policy.get('type') == 'core_sized'
         and plan_item.intent in INTRADAY_WATCH_BUY_INTENTS
     )
     committed_quantity = 0
-    if scoped_core_watch:
+    if scoped_core_watch or (core_managed and plan_item.quantity_policy.get("type") == "core_sized"):
         if db is None:
             return (
                 'market_regime_final_evidence_unavailable',
@@ -11169,7 +11182,8 @@ def _evaluate_final_market_regime_boundary(
     )
     if (
         not decision.rejected
-        and not (scoped_core_watch and decision.posture == 'risk_off')
+        and not (scoped_core_watch and decision.posture == 'risk_off'
+                 and not core_managed)
         and adjusted_quantity is not None
         and available_quantity >= submitted_quantity
     ):

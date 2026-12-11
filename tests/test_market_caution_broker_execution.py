@@ -5,14 +5,17 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
+from sqlalchemy import select
 
+from app.api.schemas.buy_authority import market_breadth_material_fingerprint
 from app.broker.base import BrokerAccountSnapshot, BrokerConfig, BrokerLiveMarketContext
 from app.core.config import Settings
-from app.models.runtime import ExecutionPlan, ExecutionPlanItem
-from app.services import broker_orders, core_handoff_v4, core_quantity, monitoring
+from app.models.runtime import BrokerOrder, ExecutionPlan, ExecutionPlanItem
+from app.services import broker_orders, core_handoff_v4, core_quantity, execution_jobs, monitoring
 from test_broker_auth import (
     StubBrokerAdapter,
     _bound_kis_item_payloads,
+    _test_kis_execution_scope,
     build_order_placement,
     build_test_app,
     build_token_grant,
@@ -25,7 +28,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                             caution_max_notional=1000000, recovery=False,
                             strength_history=None, strength_enabled=False,
                             at=None, quantity=7, decision_agent_name='signal-decider',
-                            market_context=None, final_market_hook=None):
+                            market_context=None, final_market_hook=None, core_managed=False,
+                            final_clock_hook=None, next_open=False, filled=0, open_quantity=0):
     # Default fixtures keep their original session; strength callers supply a
     # separately certified history/session without changing existing tests.
     now = at or NOW
@@ -105,15 +109,30 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
             holdings_complete=True, open_orders_complete=True,
         ),
     )
+    adapter.dispatch_requests = []
+    adapter.dispatch_results = []
+    dispatch_order = execution_jobs.place_broker_order
+
+    def record_dispatch_order(**kwargs):
+        adapter.dispatch_requests.append(kwargs["command"])
+        result = dispatch_order(**kwargs)
+        adapter.dispatch_results.append(result.payload)
+        return result
+
+    monkeypatch.setattr(execution_jobs, "place_broker_order", record_dispatch_order)
     monkeypatch.setattr(core_quantity, "utc_now", lambda: now)
     monkeypatch.setattr(monitoring, "datetime", Clock)
+    monkeypatch.setattr(execution_jobs, "datetime", Clock)
+    monkeypatch.setattr(execution_jobs, "monotonic", lambda: 0.0)
     monkeypatch.setattr(monitoring, "time", SimpleNamespace(monotonic=lambda: 0.0))
     if final_evidence == 'normalized_rest_book':
         from app.broker import kis
 
         monkeypatch.setattr(kis, 'datetime', Clock)
     monkeypatch.setattr(broker_orders, "monotonic", lambda: 0.0)
-    monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", lambda **_kwargs: now)
+    monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", lambda **_kwargs: (
+        final_clock_hook(now) if final_clock_hook is not None else now
+    ))
     # Start after Core intake authorization; legacy-contract restoration has separate coverage.
     monkeypatch.setattr(core_handoff_v4, "fence_unproven_legacy_core_buy_authority", lambda **_kwargs: False)
     market = _core_live_breadth_context(up_count=442, down_count=449, observed_at=now)
@@ -123,6 +142,10 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         market = recovery_market_context()
     if market_context is not None:
         market = deepcopy(market_context)
+    for name, breadth in market["market_regime_context"]["markets"].items():
+        breadth["breadth_fingerprint"] = market_breadth_material_fingerprint(
+            market=name, observed_at=datetime.fromisoformat(breadth["observed_at"]), breadth=breadth,
+        )
     market["market_context_fetched_at"] = now.isoformat()
     sector = {
         "source": "kai-trading-core:/market/live-sector-projection",
@@ -141,6 +164,10 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     for module in (monitoring, broker_orders):
         monkeypatch.setattr(module, "load_live_market_regime_context", lambda **_kwargs: deepcopy(market))
         monkeypatch.setattr(module, "load_live_sector_regime_context", lambda **_kwargs: deepcopy(sector_context))
+    from app.services import live_market_context
+
+    monkeypatch.setattr(live_market_context, "load_live_market_regime_context", lambda **_kwargs: deepcopy(market))
+    monkeypatch.setattr(live_market_context, "load_live_sector_regime_context", lambda **_kwargs: deepcopy(sector_context))
     cached_market = deepcopy(market)
     cached_sector = deepcopy(sector_context)
     # Monitoring sees fresh caution; only the broker's final cached evidence changes.
@@ -175,6 +202,11 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context", cached_market_read)
     monkeypatch.setattr(broker_orders, "load_cached_live_sector_regime_context",
                         lambda **_kwargs: deepcopy(cached_sector))
+    if core_managed:
+        monkeypatch.setattr(live_market_context, "_CACHE", {
+            "loaded_at": now, "context": cached_market, "error": None,
+            "identity": live_market_context._market_context_cache_identity(settings),
+        })
     app, engine = build_test_app(settings=settings, broker_adapter=adapter)
     try:
         with TestClient(app) as client:
@@ -200,32 +232,91 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                 )
             if strength_history is not None:
                 quantity_policy["sizing_inputs"]["krx_stock_strength"] = deepcopy(strength_history)
-            with app.state.db_session_factory() as db:
-                plan = ExecutionPlan(
-                    external_plan_id="caution-broker-plan", source="kai-trading-core",
-                    mode="live", market_date=now.date(), accepted_at=now - timedelta(minutes=1),
-                    raw_payload={"items": [{
-                        "core_item_key": "caution-entry", "intent": "intraday_watch_buy",
-                        "risk_context": {"chase_limit_price": "100"},
-                        "quantity_policy": quantity_policy,
-                    }, *[
-                        {"intent": intent, "trigger_price": price,
-                         "quantity_policy": {"linked_entry_item_key": "caution-entry"}}
-                        for intent, price in (("target_sell", "120"), ("stop_sell", "95"))
-                    ]]},
-                )
-                db.add(ExecutionPlanItem(
-                    plan=plan, symbol="005930", side="buy", intent="intraday_watch_buy",
-                    status="watch_monitoring_active", provider="kis", venue="KRX", asset_class="stock",
-                    decision_agent_name=decision_agent_name, source_plan_item_id="caution-entry",
-                    decision_snapshot_id=(strength_history["decision_snapshot_id"] if strength_history
-                                          else 'test-snapshot' if recovery else None),
-                    source_market_date=(now - timedelta(days=1)).date(),
-                    trigger_price=Decimal("100"), limit_price=Decimal("100"),
-                    quantity_policy=quantity_policy, risk_context=risk,
-                ))
-                db.commit()
-            response = client.post("/monitoring/evaluate", json={
+            if not core_managed:
+                with app.state.db_session_factory() as db:
+                    plan = ExecutionPlan(
+                        external_plan_id="caution-broker-plan", source="kai-trading-core",
+                        mode="live", market_date=now.date(), accepted_at=now - timedelta(minutes=1),
+                        raw_payload={"items": [{
+                            "core_item_key": "caution-entry", "intent": "intraday_watch_buy",
+                            "risk_context": {"chase_limit_price": "100"},
+                            "quantity_policy": quantity_policy,
+                        }, *[
+                            {"intent": intent, "trigger_price": price,
+                             "quantity_policy": {"linked_entry_item_key": "caution-entry"}}
+                            for intent, price in (("target_sell", "120"), ("stop_sell", "95"))
+                        ]]},
+                    )
+                    db.add(ExecutionPlanItem(
+                        plan=plan, symbol="005930", side="buy", intent="intraday_watch_buy",
+                        status="watch_monitoring_active", provider="kis", venue="KRX", asset_class="stock",
+                        decision_agent_name=decision_agent_name, source_plan_item_id="caution-entry",
+                        decision_snapshot_id=(strength_history["decision_snapshot_id"] if strength_history
+                                              else 'test-snapshot' if recovery else None),
+                        source_market_date=(now - timedelta(days=1)).date(),
+                        trigger_price=Decimal("100"), limit_price=Decimal("100"),
+                        quantity_policy=quantity_policy, risk_context=risk,
+                    ))
+                    db.commit()
+            else:
+                from test_core_buy_authority import _command
+                from test_core_handoff_v4 import _plan_payload, _refresh_material_fingerprint
+                from app.services.core_buy_authority import apply_core_buy_authority_observation
+
+                payload = _plan_payload(plan_id="caution-broker-plan")
+                payload["mode"] = "live"
+                payload["metadata"]["account_reference"] = "KIS:12345678-01"
+                for raw in payload["items"]:
+                    raw["risk_context"]["account_reference"] = "KIS:12345678-01"
+                entry = payload["items"][0]
+                entry.update(intent="intraday_watch_buy", trigger_price="100", limit_price="100",
+                             quantity_policy=quantity_policy)
+                if next_open:
+                    entry.update(intent="next_open_buy", trigger_price=None)
+                entry["risk_context"].update(stop_price="95", target_price="120",
+                                             trigger_direction="at_or_below", chase_limit_price="100",
+                                             market_regime_context={"market": "KOSPI"})
+                if next_open:
+                    entry["risk_context"].pop("trigger_direction")
+                    entry["risk_context"].pop("chase_limit_price")
+                payload["items"][1]["trigger_price"] = "120"
+                payload["items"][2]["trigger_price"] = "95"
+                _refresh_material_fingerprint(payload)
+                accepted = client.post("/v4/execution-plans", json=payload)
+                assert accepted.status_code == 201, accepted.text
+                with app.state.db_session_factory() as db:
+                    apply_core_buy_authority_observation(
+                        settings=settings, db=db,
+                        command=_command(action="allow", source_observed_at=now,
+                                         evaluated_at=now, market_date=now.date(), breadth_fingerprints={
+                                             name: market_breadth_material_fingerprint(
+                                                 market=name, observed_at=now,
+                                                 breadth=market["market_regime_context"]["markets"].get(
+                                                     name, market["market_regime_context"]["markets"]["KOSPI"],
+                                                 ),
+                                             ) for name in ("KOSPI", "KOSDAQ")
+                                         }), now=now,
+                    )
+                    item = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+                    for status, committed in (("filled", filled), ("submitted", open_quantity)):
+                        if committed:
+                            db.add(BrokerOrder(
+                                execution_plan_item_id=item.id, broker_name="kis", mode="live",
+                                idempotency_key=f"prior-{status}", broker_order_id=f"prior-{status}",
+                                symbol=item.symbol, side="buy", quantity=committed, status=status,
+                                asset_class="stock", venue="kis", limit_price=Decimal("100"),
+                                request_metadata={
+                                    "execution_scope": _test_kis_execution_scope(settings, venue="kis"),
+                                    "metadata": {broker_orders.STRATEGY_ENTRY_FAMILY_METADATA_KEY:
+                                                 broker_orders._strategy_entry_family_identity(item)},
+                                    "original_command": {"metadata": {
+                                        broker_orders.STRATEGY_ENTRY_FAMILY_METADATA_KEY:
+                                        broker_orders._strategy_entry_family_identity(item),
+                                    }},
+                                },
+                            ))
+                    db.commit()
+            response = client.post("/execution-jobs/dispatch") if next_open else client.post("/monitoring/evaluate", json={
                 "observed_at": now.isoformat(),
                 "prices": [{
                     "symbol": "005930", "price": "100", "bid": "99.9", "ask": "100",
@@ -256,6 +347,131 @@ def test_scoped_caution_downsize_reaches_broker_without_rewriting_core_target(mo
                       if event["event"] == "watch_buy_core_market_regime_capped")
     assert adjustment["original_quantity"] == 7
     assert adjustment["adjusted_quantity"] == 2
+
+
+def test_core_allow_with_numeric_sizing_risk_off_reaches_fake_broker(monkeypatch, tmp_path):
+    market = _core_live_breadth_context(up_count=350, down_count=550, observed_at=NOW)
+    kospi = market["market_regime_context"]["markets"]["KOSPI"]
+    kospi.update(flat_count=100, market_symbol_count=1000, up_ratio="0.35",
+                 advance_decline_ratio="0.636364")
+    result, adapter, item = _evaluate_caution_watch(
+        monkeypatch, tmp_path, core_managed=True, market_context=market, quantity=20,
+    )
+    assert [order.quantity for order in adapter.order_calls] == [3], result["items"]
+    assert result["submitted_order_count"] == 1
+    assert item["quantity_policy"]["target_quantity"] == 20
+
+
+def test_newer_core_allow_reaches_refresh_despite_lagging_fresh_market_cache(monkeypatch, tmp_path):
+    market = _core_live_breadth_context(up_count=350, down_count=550, observed_at=NOW)
+    refreshed = []
+    load_context = monitoring._live_market_regime_context_for_item
+
+    def record_refresh(**kwargs):
+        refreshed.append(kwargs["evaluated_at"])
+        return load_context(**kwargs)
+
+    monkeypatch.setattr(monitoring, "_live_market_regime_context_for_item", record_refresh)
+    evaluated_at = NOW + timedelta(seconds=20)
+    result, adapter, _ = _evaluate_caution_watch(
+        monkeypatch, tmp_path, core_managed=True, market_context=market,
+        quantity=20, at=evaluated_at,
+    )
+    assert refreshed == [evaluated_at]
+    assert [order.quantity for order in adapter.order_calls] == [3], result["items"]
+
+
+@pytest.mark.parametrize(("filled", "open_quantity", "expected"), [(0, 0, 3), (1, 0, 2), (0, 1, 2), (1, 1, 1)])
+def test_core_next_open_submits_reduced_market_allowance_without_resizing_again(monkeypatch, tmp_path, filled, open_quantity, expected):
+    market = _core_live_breadth_context(up_count=350, down_count=550, observed_at=NOW)
+    market["market_regime_context"]["markets"]["KOSPI"].update(
+        flat_count=100, market_symbol_count=1000, up_ratio="0.35", advance_decline_ratio="0.636364",
+    )
+    result, adapter, item = _evaluate_caution_watch(
+        monkeypatch, tmp_path, core_managed=True, next_open=True, market_context=market, quantity=20,
+        filled=filled, open_quantity=open_quantity,
+    )
+    assert [command.quantity for command in adapter.dispatch_requests] == [expected]
+    assert [order.quantity for order in adapter.order_calls] == ([] if open_quantity else [expected]), [
+        {key: job[key] for key in ("status", "last_error")} for job in result["jobs"]
+    ]
+    assert item["quantity_policy"]["target_quantity"] == 20
+    assert adapter.dispatch_requests[0].limit_price == Decimal("100")
+    if open_quantity:
+        assert "durable active buy reservation" in result["jobs"][0]["last_error"]
+
+
+def test_core_next_open_exhausted_market_allowance_waits_without_closing_core_target(monkeypatch, tmp_path):
+    market = _core_live_breadth_context(up_count=350, down_count=550, observed_at=NOW)
+    result, adapter, item = _evaluate_caution_watch(
+        monkeypatch, tmp_path, core_managed=True, next_open=True,
+        market_context=market, quantity=20, filled=3,
+    )
+    assert adapter.order_calls == []
+    assert result["jobs"][0]["status"] == "retrying"
+    assert item["status"] == "next_open_buy_retry_pending"
+    assert item["quantity_policy"]["target_quantity"] == 20
+
+
+@pytest.mark.parametrize("change", ["expiry", "new_block", "new_kospi", "new_kosdaq", "same_time_correction"])
+@pytest.mark.parametrize("next_open", [False, True])
+def test_core_admission_is_rechecked_after_final_authority_lock(monkeypatch, tmp_path, change, next_open):
+    from app.services import live_market_context
+    from app.services.core_buy_authority import apply_core_buy_authority_observation
+    from test_core_buy_authority import _command
+
+    cached = _core_live_breadth_context(up_count=442, down_count=449, observed_at=NOW)
+    markets = cached["market_regime_context"]["markets"]
+    markets["KOSDAQ"] = {**deepcopy(markets["KOSPI"]), "market": "KOSDAQ"}
+    monkeypatch.setattr(live_market_context, "load_cached_live_market_regime_context", lambda **kw: cached)
+    original = broker_orders.core_buy_authority_block_reason
+    locked_checks = 0
+
+    def authority_check(**kwargs):
+        nonlocal locked_checks
+        if kwargs.get("lock"):
+            locked_checks += 1
+            if locked_checks == 3:
+                if change == "new_block":
+                    apply_core_buy_authority_observation(
+                        settings=kwargs["settings"], db=kwargs["db"],
+                        command=_command(action="block_new_buy", source_observed_at=NOW,
+                                         evaluated_at=NOW, market_date=NOW.date()), now=NOW,
+                    )
+                elif change in {"new_kospi", "new_kosdaq"}:
+                    market = "KOSPI" if change == "new_kospi" else "KOSDAQ"
+                    markets[market]["observed_at"] = (NOW + timedelta(seconds=1)).isoformat()
+                elif change == "same_time_correction":
+                    markets["KOSDAQ"]["breadth_fingerprint"] = "c" * 64
+        return original(**kwargs)
+
+    monkeypatch.setattr(broker_orders, "core_buy_authority_block_reason", authority_check)
+    result, adapter, _ = _evaluate_caution_watch(
+        monkeypatch, tmp_path, core_managed=True, quantity=20,
+        next_open=next_open,
+        final_clock_hook=lambda now: (
+            now + timedelta(seconds=421) if change == "expiry" and locked_checks >= 3 else now
+        ),
+    )
+    assert locked_checks == 3
+    assert adapter.order_calls == [], result["items"]
+    outcome = adapter.dispatch_results[-1] if next_open else result["items"][0]
+    assert outcome["block_reason"] == {
+        "expiry": "core_buy_authority_stale", "new_block": "core_buy_authority_blocked",
+        "new_kospi": "core_buy_authority_superseded", "new_kosdaq": "core_buy_authority_superseded",
+        "same_time_correction": "core_buy_authority_superseded",
+    }[change]
+
+
+@pytest.mark.parametrize("final_evidence", ["market_missing", "market_stale", "sector_missing", "sector_stale"])
+@pytest.mark.parametrize("next_open", [False, True])
+def test_core_allow_keeps_final_market_and_sector_proof_required(monkeypatch, tmp_path, final_evidence, next_open):
+    result, adapter, _ = _evaluate_caution_watch(
+        monkeypatch, tmp_path, core_managed=True, quantity=20, final_evidence=final_evidence, next_open=next_open,
+    )
+    assert adapter.order_calls == [], result["items"]
+    outcome = adapter.dispatch_results[-1] if next_open else result["items"][0]
+    assert outcome["block_reason"] == "market_regime_final_evidence_unavailable"
 
 
 @pytest.mark.parametrize(("final_evidence", "reason"), [

@@ -12,9 +12,10 @@ The effective order-admission decision is evaluated in this order:
 1. The process-local shutdown fence rejects new broker calls while a process is
    draining. It is not persisted.
 2. The kill switch rejects every automated broker submission.
-3. For a new or increasing buy, operator pause, hourly risk-off, Core buy
-   authority, account drawdown, session, quote, sizing, exposure, and capital
-   gates are evaluated independently.
+3. For a new or increasing buy, operator pause, account drawdown, session,
+   quote, sizing, exposure and capital gates apply. Proven Core-v4 live KRX
+   buys use accepted exact-scope Core market authority; other live KRX buys
+   retain hourly risk-off and hourly freshness gates.
 4. A sell must still prove an owned position and a risk-reducing quantity. Entry
    pause, hourly buy risk-off, and account drawdown do not block that exit.
 
@@ -31,18 +32,32 @@ It is not persisted and it is not itself an admission authority.
 | Bootstrap pause | Blocked | Active | Active | Explicit operator resume after readiness review |
 | Operator pause | Blocked | Active | Active | Explicit operator resume |
 | Kill switch | Blocked | Active | Blocked | Compare-and-swap reset using the current kill-switch event ID; runtime remains paused until explicit resume |
-| Hourly KRX risk-off | Blocked only for live KRX new/increasing buys | Active; candidates and trigger geometry are preserved | Active | Configured distinct healthy observations, observation interval, and cooldown within one KRX session; a risk-off whose latest risk is from an earlier KRX session is released by the first validated healthy observation of the current session |
-| Core buy-authority fence | Blocked for the bound live KIS/KRX scope | Active | Active | Configured distinct fresh authoritative allow observations |
+| Hourly KRX risk-off | Blocked for legacy live KRX new/increasing buys; does not apply to proven Core-v4 buys | Active; candidates and trigger geometry are preserved | Active | Configured distinct healthy observations, observation interval, and cooldown within one KRX session; a risk-off whose latest risk is from an earlier KRX session is released by the first validated healthy observation of the current session |
+| Core buy-authority fence | Blocked for the bound live KIS/KRX scope | Active | Active | One fresh authoritative allow, with non-regressing per-market evidence and advancement of every trusted blocking market in provider time or bound breadth material with a later trusted Core evaluation; durable projection completes before ACK release |
 | Account-drawdown latch | Blocked for the exact account/currency lane | Active | Active | Cooldown plus distinct healthy account snapshots; release requires a fresh candidate and never revives the rejected order |
 | Process shutdown fence | Blocked in the draining process | Draining | No new submission | New process generation after startup; no durable pause is written |
 
-A due live-KRX buy job is checked against pause, hourly risk-off, and a fresh
-current-session market observation before claim, calendar lookup,
+A due live-KRX buy job is checked against pause and its applicable current
+market authority (Core-v4 scoped authority or the legacy hourly fence) before claim, calendar lookup,
 authentication, quote lookup, account lookup, or broker-order creation. Its
 attempt counter and durable job/item state remain unchanged. A due sell retry
 in the same batch is still claimable. Pause release is an explicit resume;
 hourly risk-off schedules its next check at the calculated recovery deadline
 instead of spinning on a past-due buy job.
+
+For proven Core-v4 buys, Exec's numeric market `risk_off` posture is a sizing
+advisory; the accepted Core observation owns market admission. Size/notional,
+whole-share, zero-quantity, stock-strength, sector, account, quote and order
+guards remain active. Either newer cached KOSPI or KOSDAQ provider timestamp
+temporarily supersedes the corresponding Core evidence until Core observes it.
+Changed bound integer breadth counts also supersede Core evidence at the same
+provider timestamp. Next-open jobs and final checks size against the cumulative
+Core target minus fills/open commitments, preserving the chosen subset without
+reducing it twice. An exhausted market allowance remains retryable.
+The final serialized broker boundary rechecks authority with fresh wall-clock
+time before and after acquiring its lock. A legacy hourly latch stays factual
+in `/runtime/safety` with `applies_to_core_v4=false`; its generic compatibility
+BUY boolean is not Core admission or runtime readiness.
 
 A startup recovery may clear only the exact historical pause written by the
 retired `lifespan_shutdown` path and only when its linked applied event, actor,

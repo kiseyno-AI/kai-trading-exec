@@ -363,6 +363,8 @@ def dispatch_due_execution_jobs(
             symbol=job.plan_item.symbol,
             venue=job.plan_item.venue,
             risk_context=job.plan_item.risk_context,
+            plan_item=job.plan_item,
+            db=db,
             now=triggered_at,
         )
         if job_buy_block_reason is not None and job.plan_item.side == "buy":
@@ -1628,10 +1630,21 @@ def _build_place_order_request(
     if is_legacy_unverified_exec_agent_sizing(plan_item.quantity_policy):
         raise ValueError("unverified_exec_agent_sizing")
     quantity = _next_open_buy_quantity(plan_item)
+    market_sizing_audit = None
     if isinstance(plan_item.quantity_policy, dict) and plan_item.quantity_policy.get('type') == 'core_sized':
         from app.services.core_quantity import executable_core_quantity
+        from app.services.core_buy_authority import is_core_managed_live_krx_buy
 
         quantity = executable_core_quantity(db=db, item=plan_item) or None
+        if (
+            quantity is not None and settings.market_context_enabled
+            and settings.market_regime_guard_enabled
+            and is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
+        ):
+            quantity, market_sizing_audit = _core_next_open_market_quantity(
+                settings=settings, db=db, item=plan_item, remaining=quantity,
+                evaluated_at=_normalize_utc(job.locked_at or datetime.now(UTC)),
+            )
     if quantity is None:
         raise ValueError("next_open_buy job requires quantity_policy.kind='shares' with a positive integer quantity")
     exchange = _plan_item_exchange(plan_item)
@@ -1649,11 +1662,58 @@ def _build_place_order_request(
         time_in_force=plan_item.time_in_force or "day",
         exchange=exchange,
         metadata=(
-            {'core_quantity_revision': plan_item.quantity_policy['revision']}
+            {'core_quantity_revision': plan_item.quantity_policy['revision'],
+             **({'market_regime_guardrail': market_sizing_audit} if market_sizing_audit else {})}
             if isinstance(plan_item.quantity_policy, dict) and plan_item.quantity_policy.get('type') == 'core_sized'
             else {}
         ),
     )
+
+
+def _core_next_open_market_quantity(
+    *, settings: Settings, db: Session, item: ExecutionPlanItem,
+    remaining: int, evaluated_at: datetime,
+) -> tuple[int, dict[str, object]]:
+    from app.services.core_quantity import core_quantity_state
+    from app.services.live_market_context import (
+        load_live_market_regime_context, load_live_sector_regime_context,
+        merge_live_market_regime_context, merge_live_sector_regime_context,
+    )
+    from app.services.market_regime_guardrails import (
+        evaluate_market_regime_guardrail, market_regime_context_from_item_payloads,
+    )
+    from app.services.trigger_time_exec_agent import evaluate_live_market_buy_authority_gate
+
+    context = merge_live_market_regime_context(
+        market_regime_context_from_item_payloads(item.risk_context, item.quantity_policy),
+        load_live_market_regime_context(settings=settings, now=evaluated_at),
+    )
+    context = merge_live_sector_regime_context(context, load_live_sector_regime_context(
+        settings=settings, symbol=item.symbol, source_market_date=item.source_market_date,
+        now=evaluated_at,
+    ))
+    gate, reason = evaluate_live_market_buy_authority_gate(
+        settings=settings, item=item, live_payload=context,
+        session_type="regular", evaluated_at=evaluated_at,
+    )
+    state = core_quantity_state(db=db, item=item)
+    price = item.limit_price or _parse_positive_decimal(item.quantity_policy.get("sizing_inputs", {}).get("sizing_price"))
+    decision = evaluate_market_regime_guardrail(
+        settings=settings, context=context,
+        market_date=evaluated_at.astimezone(KRX_TIMEZONE).date(),
+        original_quantity=state["target_quantity"],
+        original_notional=price * state["target_quantity"] if price is not None else None,
+        reference_price=price, now=evaluated_at,
+    )
+    adjusted = _parse_positive_int(decision.audit.get("adjusted_quantity")) or 0
+    available = max(0, min(remaining, adjusted - state["filled_quantity"] - state["open_quantity"]))
+    if reason is not None or decision.rejected or available <= 0:
+        raise RetryOrderGuardError(
+            str(gate.get("reason_code")) if reason is not None
+            else decision.reason_code if decision.rejected else "market_regime_min_lot_rejected",
+            job_status="retrying", plan_item_status="next_open_buy_retry_pending",
+        )
+    return available, decision.audit
 
 
 def _verified_agent_next_open_quote_guard(
@@ -2112,6 +2172,8 @@ def _next_dispatchable_job_at(
                 symbol=item.symbol,
                 venue=item.venue,
                 risk_context=item.risk_context,
+                plan_item=item,
+                db=db,
                 now=triggered_at,
             )
             is not None

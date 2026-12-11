@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from pydantic import ValidationError
 from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.orm import Session, undefer
 
@@ -14,6 +15,7 @@ from app.api.schemas.buy_authority import (
     ACK_SCHEMA_VERSION,
     OBSERVATION_ID_PREFIX,
     CoreBuyAuthorityAckV1,
+    CoreBuyAuthorityMarketEvidenceV1,
     CoreBuyAuthorityObservationV1,
     core_buy_authority_material_fingerprint,
 )
@@ -146,6 +148,10 @@ def _temporal_freshness_failure(
         return "source_observed_at_missing"
     observed_utc = _utc(observed_at)
     now_utc = _utc(now)
+    if _utc(command.evaluated_at) > now_utc + timedelta(
+        seconds=settings.core_buy_authority_max_future_skew_seconds
+    ):
+        return "evaluated_at_in_future"
     if any(
         evidence.observed_at is not None
         and _utc(evidence.observed_at)
@@ -178,23 +184,11 @@ def _trusted_block_source_observed_at(
     """Return the newest trustworthy market observation that caused a block."""
     if command.action != "block_new_buy":
         return None
-    now_utc = _utc(now)
-    oldest_allowed = now_utc - timedelta(
-        seconds=settings.core_buy_authority_max_observation_age_seconds
-    )
-    newest_allowed = now_utc + timedelta(
-        seconds=settings.core_buy_authority_max_future_skew_seconds
-    )
-    current_market_date = now_utc.astimezone(SEOUL).date()
     candidates = [
         _utc(evidence.observed_at)
         for evidence in command.market_evidence
         if evidence.action == "block_new_buy"
-        and evidence.status == "available"
-        and evidence.authoritative is True
-        and evidence.observed_at is not None
-        and oldest_allowed <= _utc(evidence.observed_at) <= newest_allowed
-        and evidence.observed_at.astimezone(SEOUL).date() == current_market_date
+        and _trusted_market_evidence(settings=settings, evidence=evidence, now=now)
     ]
     return max(candidates) if candidates else None
 
@@ -202,6 +196,7 @@ def _trusted_block_source_observed_at(
 def _freshness_failure(
     *,
     settings: Settings,
+    db: Session,
     command: CoreBuyAuthorityObservationV1,
     state: CoreBuyAuthorityState | None,
     now: datetime,
@@ -215,22 +210,160 @@ def _freshness_failure(
     )
     if temporal_failure is not None:
         return temporal_failure
-    observed_utc = _utc(command.source_observed_at)  # type: ignore[arg-type]
-    if state is not None and state.fence_active:
-        recovery_floors = [
-            _utc(value)
-            for value in (
-                state.last_blocked_at,
-                state.last_block_source_observed_at,
-            )
-            if value is not None
-        ]
-        if recovery_floors and observed_utc <= max(recovery_floors):
-            return "source_observation_precedes_latest_block"
-    watermark = state.source_observed_at if state is not None else None
-    if watermark is not None and observed_utc < _utc(watermark):
+    if state is None:
+        return None
+    watermarks, blocking_watermarks = _market_watermarks(
+        settings=settings, db=db, state=state, now=now,
+    )
+    current = {e.market: _utc(e.observed_at) for e in command.market_evidence
+               if e.observed_at is not None}
+    if any(current[market] < value for market, value in watermarks.items()):
         return "source_observation_regressed"
+    if state.fence_active:
+        prior_evidence, prior_evaluated_at = _state_market_evidence(settings=settings, db=db, state=state)
+        context = state.context if isinstance(state.context, dict) else {}
+        previous_hashes = context.get("market_breadth_fingerprints") or {
+            e.market: e.breadth_fingerprint for e in prior_evidence
+        }
+        blocking_hashes = context.get("blocking_market_breadth_fingerprints") or {
+            e.market: e.breadth_fingerprint for e in prior_evidence if e.action == "block_new_buy"
+        }
+        trusted_evaluated_at = _parse_trusted_evaluated_at(
+            settings=settings, value=context.get("trusted_evaluated_at") or prior_evaluated_at, now=now,
+        )
+        current_evaluated_at = _parse_trusted_evaluated_at(
+            settings=settings, value=command.evaluated_at, now=now,
+        )
+        later_evaluation = bool(current_evaluated_at is not None and (
+            trusted_evaluated_at is None or current_evaluated_at > trusted_evaluated_at
+        ))
+        current_hashes = {e.market: e.breadth_fingerprint for e in command.market_evidence}
+        changed_hashes = {
+            e.market for e in command.market_evidence
+            if later_evaluation and e.breadth_fingerprint is not None
+            and e.breadth_fingerprint != previous_hashes.get(e.market)
+        }
+        if any(
+            current[market] < value or (
+                current[market] == value and not (
+                    later_evaluation
+                    and current_hashes[market] is not None
+                    and current_hashes[market] != blocking_hashes.get(market)
+                )
+            ) for market, value in blocking_watermarks.items()
+        ):
+            return "source_observation_precedes_latest_block"
+        if watermarks and not any(
+            market not in watermarks or value > watermarks[market] or market in changed_hashes
+            for market, value in current.items()
+        ):
+            return "source_observation_precedes_latest_block"
     return None
+
+
+def _state_market_evidence(
+    *, settings: Settings, db: Session, state: CoreBuyAuthorityState,
+) -> tuple[list[CoreBuyAuthorityMarketEvidenceV1], datetime | None]:
+    context = state.context if isinstance(state.context, dict) else {}
+    if (
+        context.get("observation_id") == state.last_observation_id
+        and context.get("material_fingerprint") == state.last_material_fingerprint
+        and context.get("action") == state.last_action
+        and context.get("market_date") == state.market_date.isoformat()
+    ):
+        try:
+            evidence = [CoreBuyAuthorityMarketEvidenceV1.model_validate(e)
+                        for e in context.get("market_evidence", [])]
+            if [e.market for e in evidence] == ["KOSPI", "KOSDAQ"]:
+                evaluated_at = datetime.fromisoformat(str(context.get("evaluated_at")))
+                return evidence, evaluated_at if evaluated_at.tzinfo is not None else None
+        except (ValidationError, TypeError, ValueError):
+            pass
+    # Older states lack per-market evidence. The immutable ledger is keyed by
+    # the accepted observation, never by a caller-supplied item marker.
+    row = db.get(CoreBuyAuthorityObservation, state.last_observation_id)
+    if (
+        row is None or row.scope_fingerprint != state.scope_fingerprint
+        or row.material_fingerprint != state.last_material_fingerprint
+        or row.action != state.last_action or not isinstance(row.payload, dict)
+    ):
+        return [], None
+    payload = dict(row.payload)
+    scope = payload.get("scope")
+    if not isinstance(scope, dict):
+        return [], None
+    # Account references are redacted in the ledger; the exact configured scope
+    # was proven before persistence and is checked again below.
+    payload["scope"] = {**scope, "account_reference": configured_kis_account_reference(settings)}
+    try:
+        command = CoreBuyAuthorityObservationV1.model_validate(payload)
+        scope_identity = _scope_identity(settings=settings, command=command)
+    except (ValidationError, CoreBuyAuthorityScopeError):
+        return [], None
+    if (
+        command.observation_id != state.last_observation_id
+        or command.material_fingerprint != state.last_material_fingerprint
+        or command.action != state.last_action or command.market_date != state.market_date
+        or scope_identity != (state.scope_fingerprint, state.account_scope)
+    ):
+        return [], None
+    return list(command.market_evidence), command.evaluated_at
+
+
+def _market_watermarks(
+    *, settings: Settings, db: Session, state: CoreBuyAuthorityState, now: datetime,
+) -> tuple[dict[str, datetime], dict[str, datetime]]:
+    context = state.context if isinstance(state.context, dict) else {}
+    result: list[dict[str, datetime]] = []
+    for key in ("market_source_watermarks", "blocking_market_source_watermarks"):
+        values = context.get(key)
+        parsed: dict[str, datetime] = {}
+        if isinstance(values, dict):
+            for market in ("KOSPI", "KOSDAQ"):
+                try:
+                    value = datetime.fromisoformat(str(values[market]))
+                    if value.tzinfo is not None:
+                        parsed[market] = _utc(value)
+                except (KeyError, TypeError, ValueError):
+                    pass
+        result.append(parsed)
+    watermarks, blocking = result
+    if not watermarks:
+        evidence_rows, _ = _state_market_evidence(settings=settings, db=db, state=state)
+        for evidence in evidence_rows:
+            if _trusted_market_evidence(settings=settings, evidence=evidence, now=now):
+                value = _utc(evidence.observed_at)  # type: ignore[arg-type]
+                watermarks[evidence.market] = value
+                if state.fence_active and evidence.action == "block_new_buy":
+                    blocking[evidence.market] = value
+    return watermarks, blocking
+
+
+def _parse_trusted_evaluated_at(*, settings: Settings, value: object, now: datetime) -> datetime | None:
+    try:
+        evaluated_at = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if (
+        evaluated_at.tzinfo is None
+        or _utc(evaluated_at) > _utc(now) + timedelta(seconds=settings.core_buy_authority_max_future_skew_seconds)
+        or evaluated_at.astimezone(SEOUL).date() != _utc(now).astimezone(SEOUL).date()
+    ):
+        return None
+    return _utc(evaluated_at)
+
+
+def _trusted_market_evidence(
+    *, settings: Settings, evidence: CoreBuyAuthorityMarketEvidenceV1, now: datetime,
+) -> bool:
+    return bool(
+        evidence.status == "available" and evidence.authoritative
+        and evidence.observed_at is not None
+        and _utc(now) - timedelta(seconds=settings.core_buy_authority_max_observation_age_seconds)
+        <= _utc(evidence.observed_at)
+        <= _utc(now) + timedelta(seconds=settings.core_buy_authority_max_future_skew_seconds)
+        and evidence.observed_at.astimezone(SEOUL).date() == _utc(now).astimezone(SEOUL).date()
+    )
 
 
 def _new_state(
@@ -347,6 +480,7 @@ def apply_core_buy_authority_observation(
                 state.last_blocked_at = received_at
                 state.last_received_at = received_at
                 state.context = {
+                    **(state.context if isinstance(state.context, dict) else {}),
                     "status": "blocked",
                     "observation_id": command.observation_id,
                     "material_fingerprint": command.material_fingerprint,
@@ -437,6 +571,7 @@ def apply_core_buy_authority_observation(
         state.healthy_observation_count = 0
         state.last_received_at = received_at
         state.context = {
+            **(state.context if isinstance(state.context, dict) else {}),
             "status": "conflict",
             "conflicting_observation_id": command.observation_id,
             "received_at": received_at.isoformat(),
@@ -473,6 +608,7 @@ def apply_core_buy_authority_observation(
         state.healthy_observation_count = 0
         state.last_received_at = received_at
         state.context = {
+            **(state.context if isinstance(state.context, dict) else {}),
             "status": "conflict",
             "conflicting_observation_id": command.observation_id,
             "received_at": received_at.isoformat(),
@@ -502,13 +638,27 @@ def apply_core_buy_authority_observation(
 
     freshness_failure = _freshness_failure(
         settings=settings,
+        db=db,
         command=command,
         state=state,
         now=received_at,
     )
     prior_active = bool(state.fence_active and not state_was_new)
-    prior_blocked_at = state.last_blocked_at
-    prior_healthy_count = int(state.healthy_observation_count or 0)
+    watermarks, blocking_watermarks = _market_watermarks(
+        settings=settings, db=db, state=state, now=received_at,
+    )
+    prior_evidence, prior_evaluated_at = _state_market_evidence(settings=settings, db=db, state=state)
+    prior_context = state.context if isinstance(state.context, dict) else {}
+    breadth_hashes = dict(prior_context.get("market_breadth_fingerprints") or {
+        e.market: e.breadth_fingerprint for e in prior_evidence if e.breadth_fingerprint is not None
+    })
+    blocking_hashes = dict(prior_context.get("blocking_market_breadth_fingerprints") or {
+        e.market: e.breadth_fingerprint for e in prior_evidence
+        if e.action == "block_new_buy" and e.breadth_fingerprint is not None
+    })
+    trusted_evaluated_at = _parse_trusted_evaluated_at(
+        settings=settings, value=prior_context.get("trusted_evaluated_at") or prior_evaluated_at, now=received_at,
+    )
     trusted_block_source = _trusted_block_source_observed_at(
         settings=settings,
         command=command,
@@ -539,45 +689,40 @@ def apply_core_buy_authority_observation(
         projection_mode = "block"
     elif not prior_active:
         state.fence_active = False
-        state.healthy_observation_count = 0
+        state.healthy_observation_count = 1
         state.source_observed_at = command.source_observed_at
         state.last_healthy_source_observed_at = command.source_observed_at
         state.projection_pending = False
         projection_mode = "none"
     else:
-        source_observed_at = _utc(command.source_observed_at)  # type: ignore[arg-type]
-        last_healthy = state.last_healthy_source_observed_at
-        advances = bool(
-            last_healthy is None
-            or source_observed_at
-            >= _utc(last_healthy)
-            + timedelta(
-                seconds=(
-                    settings.hourly_plan_judgment_recovery_min_observation_interval_seconds
-                )
-            )
-        )
-        healthy_count = prior_healthy_count + (1 if advances else 0)
-        state.healthy_observation_count = min(
-            settings.hourly_plan_judgment_recovery_required_healthy_observations,
-            healthy_count,
-        )
+        # Freshness already requires evidence newer than the durable block.
+        state.healthy_observation_count = 1
         state.source_observed_at = command.source_observed_at
-        if advances:
-            state.last_healthy_source_observed_at = command.source_observed_at
-        cooldown_satisfied = received_at >= _utc(
-            prior_blocked_at or received_at
-        ) + timedelta(
-            seconds=settings.hourly_plan_judgment_recovery_cooldown_seconds
-        )
-        recovery_ready = bool(
-            state.healthy_observation_count
-            >= settings.hourly_plan_judgment_recovery_required_healthy_observations
-            and cooldown_satisfied
-        )
+        state.last_healthy_source_observed_at = command.source_observed_at
         state.fence_active = True
-        projection_mode = "recover" if recovery_ready else "observe"
+        projection_mode = "recover"
 
+    if freshness_failure is None:
+        for evidence in command.market_evidence:
+            if _trusted_market_evidence(settings=settings, evidence=evidence, now=received_at):
+                value = _utc(evidence.observed_at)  # type: ignore[arg-type]
+                if value >= watermarks.get(evidence.market, value):
+                    breadth_hashes[evidence.market] = evidence.breadth_fingerprint
+                watermarks[evidence.market] = max(watermarks.get(evidence.market, value), value)
+                if evidence.action == "block_new_buy":
+                    if value >= blocking_watermarks.get(evidence.market, value):
+                        blocking_hashes[evidence.market] = evidence.breadth_fingerprint
+                    blocking_watermarks[evidence.market] = max(
+                        blocking_watermarks.get(evidence.market, value), value,
+                    )
+        if command.action == "allow":
+            blocking_watermarks = {}
+            blocking_hashes = {}
+        current_evaluated_at = _parse_trusted_evaluated_at(
+            settings=settings, value=command.evaluated_at, now=received_at,
+        )
+        if current_evaluated_at is not None:
+            trusted_evaluated_at = max(trusted_evaluated_at or current_evaluated_at, current_evaluated_at)
     state.context = {
         "status": (
             "blocked"
@@ -590,16 +735,22 @@ def apply_core_buy_authority_observation(
         ),
         "observation_id": command.observation_id,
         "material_fingerprint": command.material_fingerprint,
+        "action": command.action,
+        "market_date": command.market_date.isoformat(),
+        "evaluated_at": command.evaluated_at.isoformat(),
+        "market_evidence": [e.model_dump(mode="json") for e in command.market_evidence],
+        "market_source_watermarks": {k: v.isoformat() for k, v in watermarks.items()},
+        "blocking_market_source_watermarks": {k: v.isoformat() for k, v in blocking_watermarks.items()},
+        "market_breadth_fingerprints": breadth_hashes,
+        "blocking_market_breadth_fingerprints": blocking_hashes,
+        "trusted_evaluated_at": trusted_evaluated_at.isoformat() if trusted_evaluated_at is not None else None,
         "reason_codes": list(command.reason_codes),
         "freshness_failure": freshness_failure,
         "received_at": received_at.isoformat(),
-        "required_healthy_observations": (
-            settings.hourly_plan_judgment_recovery_required_healthy_observations
-        ),
-        "cooldown_seconds": settings.hourly_plan_judgment_recovery_cooldown_seconds,
-        "min_observation_interval_seconds": (
-            settings.hourly_plan_judgment_recovery_min_observation_interval_seconds
-        ),
+        "required_healthy_observations": 1,
+        "cooldown_seconds": 0,
+        "min_observation_interval_seconds": 0,
+        "recovery_policy": "fresh_advancing_core_allow",
     }
     ledger = CoreBuyAuthorityObservation(
         observation_id=command.observation_id,
@@ -774,6 +925,27 @@ def _item_matches_scope(*, settings: Settings, item: ExecutionPlanItem) -> bool:
         )
         == "active"
     )
+
+
+def is_core_managed_live_krx_buy(
+    *, settings: Settings, plan_item: ExecutionPlanItem | None,
+) -> bool:
+    if (
+        settings.runtime_mode != "live" or plan_item is None
+        or getattr(plan_item, "side", None) != "buy"
+        or not _item_matches_scope(settings=settings, item=plan_item)
+    ):
+        return False
+    plan = getattr(plan_item, "plan", None)
+    if plan is None or plan.mode != "live":
+        return False
+    from app.services.core_handoff_v4 import persisted_core_plan_contract_ack
+
+    proof = persisted_core_plan_contract_ack(plan)
+    return bool(proof is not None and any(
+        ack.get("execution_plan_item_id") == plan_item.id
+        for ack in proof["item_acks"]
+    ))
 
 
 def _project_block(
@@ -1000,6 +1172,33 @@ def core_buy_authority_block_reason(
         or state.market_date != observed_at.astimezone(SEOUL).date()
     ):
         return "core_buy_authority_stale"
+    evidence, _ = _state_market_evidence(settings=settings, db=db, state=state)
+    if len(evidence) != 2 or any(e.action != "allow" or e.observed_at is None for e in evidence):
+        return "core_buy_authority_unavailable"
+    from app.services.live_market_context import load_cached_live_market_regime_context
+
+    cached = load_cached_live_market_regime_context(settings=settings, now=observed_at)
+    regime = cached.get("market_regime_context")
+    markets = regime.get("markets") if isinstance(regime, dict) else None
+    if isinstance(markets, dict):
+        for accepted in evidence:
+            current = markets.get(accepted.market)
+            if not isinstance(current, dict):
+                continue
+            try:
+                current_at = datetime.fromisoformat(str(current.get("observed_at")))
+            except (TypeError, ValueError):
+                continue
+            if current_at.tzinfo is not None and _utc(current_at) > _utc(accepted.observed_at):
+                return "core_buy_authority_superseded"
+            current_hash = current.get("breadth_fingerprint")
+            if (
+                isinstance(current_hash, str) and current_hash != accepted.breadth_fingerprint
+                and (accepted.breadth_fingerprint is None or (
+                    current_at.tzinfo is not None and _utc(current_at) == _utc(accepted.observed_at)
+                ))
+            ):
+                return "core_buy_authority_superseded"
     return None
 
 

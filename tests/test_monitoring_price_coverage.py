@@ -1006,6 +1006,7 @@ def test_kis_price_source_ignores_zero_intraday_high_low_from_quote_payload() ->
 
 def test_autonomous_monitoring_keeps_partial_prices_when_one_live_quote_fails(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
 ) -> None:
     started_at = _freeze_autonomous_runtime_at_krx_open(monkeypatch)
     broker_adapter = SymbolScopedQuoteErrorAdapter(
@@ -1028,7 +1029,7 @@ def test_autonomous_monitoring_keeps_partial_prices_when_one_live_quote_fails(
         },
     )
     settings = Settings(
-        database_url="sqlite:///:memory:",
+        database_url=f"sqlite:///{tmp_path / 'monitoring.db'}",
         runtime_mode="paper",
         kis_app_key="paper-key",
         kis_app_secret="paper-secret",

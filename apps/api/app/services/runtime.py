@@ -284,6 +284,7 @@ def default_safety(settings: Settings, reason: str) -> dict[str, object]:
         "automated_buy_submission_allowed": False,
         "automated_buy_submission_block_reason": "paused",
         "hourly_risk_off": {
+            "applies_to_core_v4": False,
             "available": False,
             "active": None,
             "epoch": None,

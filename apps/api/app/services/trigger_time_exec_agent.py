@@ -1286,7 +1286,10 @@ def evaluate_live_market_buy_authority_gate(
             },
             "fresh live market breadth is unavailable for trigger-time buy",
         )
-    if guardrail.posture == "risk_off" or guardrail.rejected:
+    from app.services.core_buy_authority import is_core_managed_live_krx_buy
+
+    core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
+    if guardrail.rejected or (guardrail.posture == "risk_off" and not core_managed):
         reason = (
             "fresh live market breadth is risk_off for trigger-time buy"
             if guardrail.posture == "risk_off"

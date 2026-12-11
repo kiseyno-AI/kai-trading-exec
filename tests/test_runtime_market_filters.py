@@ -1,7 +1,11 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
 from app.core.config import Settings
-from app.models.runtime import RuntimeControlState
+from app.models.runtime import ExecutionPlanItem, RuntimeControlState
 from app.services.monitoring import (
     _placement_preserves_current_plan_status,
     _watch_buy_approval_reason_is_transient,
@@ -11,6 +15,7 @@ from app.services.runtime_controls import (
     automated_buy_submission_block_reason,
     is_transient_market_buy_filter_reason,
     market_scoped_automated_buy_submission_block_reason,
+    runtime_safety_payload,
 )
 
 
@@ -24,6 +29,65 @@ def _state(*, context: dict[str, object] | None = None) -> RuntimeControlState:
         hourly_risk_off_epoch=0,
         hourly_risk_off_context=context,
     )
+
+
+@pytest.mark.parametrize("legacy_active", [False, True])
+def test_proven_core_buy_uses_core_authority_instead_of_hourly_latch_or_freshness(legacy_active):
+    from test_core_buy_authority import _command, _settings
+    from test_core_handoff_v4 import _build_test_app, _plan_payload, _refresh_material_fingerprint
+    from app.services.core_buy_authority import apply_core_buy_authority_observation
+
+    settings = _settings()
+    app, engine = _build_test_app(settings=settings)
+    payload = _plan_payload()
+    payload["mode"] = "live"
+    payload["metadata"]["account_reference"] = "KIS:12345678-01"
+    for raw in payload["items"]:
+        raw["risk_context"]["account_reference"] = "KIS:12345678-01"
+    _refresh_material_fingerprint(payload)
+    with TestClient(app) as client:
+        result = client.post("/v4/execution-plans", json=payload)
+        assert result.status_code == 201, result.json()
+        with app.state.db_session_factory() as db:
+            item = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+            apply_core_buy_authority_observation(
+                settings=settings, db=db,
+                command=_command(action="allow", source_observed_at=now, evaluated_at=now), now=now,
+            )
+            state = _state()
+            state.hourly_risk_off_active = legacy_active
+            state.hourly_risk_off_epoch = 4
+            state.hourly_risk_off_context = {"status": "legacy_latched"}
+            state.last_transition_at = state.updated_at = now
+            safety = runtime_safety_payload(state, settings=settings, now=now)
+            assert safety["hourly_risk_off"] == {
+                "applies_to_core_v4": False, "available": True, "active": legacy_active,
+                "epoch": 4, "context": {"status": "legacy_latched"},
+            }
+            kwargs = dict(settings=settings, provider=item.provider, asset_class=item.asset_class,
+                          exchange="KRX", symbol=item.symbol, risk_context=item.risk_context,
+                          plan_item=item, db=db, now=now)
+            assert market_scoped_automated_buy_submission_block_reason(state, **kwargs) is None
+            state.paused = True
+            assert market_scoped_automated_buy_submission_block_reason(state, **kwargs) == "paused"
+            state.paused = False
+            state.kill_switch_enabled = True
+            assert market_scoped_automated_buy_submission_block_reason(state, **kwargs) == "kill_switch"
+            state.kill_switch_enabled = False
+            apply_core_buy_authority_observation(
+                settings=settings, db=db,
+                command=_command(action="block_new_buy", source_observed_at=now, evaluated_at=now), now=now,
+            )
+            assert market_scoped_automated_buy_submission_block_reason(state, **kwargs) == "core_buy_authority_blocked"
+            item.risk_context = {**item.risk_context, "_core_v4_contract_binding": {
+                "version": "core-v4-persisted-binding-v1",
+            }}
+            kwargs["risk_context"] = item.risk_context
+            assert market_scoped_automated_buy_submission_block_reason(state, **kwargs) == (
+                "hourly_plan_risk_off" if legacy_active else "hourly_market_observation_missing"
+            )
+    engine.dispose()
 
 
 def test_buy_submission_requires_a_fresh_current_krx_market_observation() -> None:
@@ -197,6 +261,7 @@ def test_dynamic_market_and_core_authority_reasons_are_transient_buy_fences() ->
         "core_buy_authority_blocked",
         "core_buy_authority_unavailable",
         "core_buy_authority_stale",
+        "core_buy_authority_superseded",
     ):
         assert is_transient_market_buy_filter_reason(reason)
     assert not is_transient_market_buy_filter_reason("execution_plan_item_state_changed")

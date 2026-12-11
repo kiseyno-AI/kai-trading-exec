@@ -99,6 +99,8 @@ def evaluate_short_term_watcher_decision(
             provider=item_provider,
             asset_class=item_asset_class,
             exchange=item_exchange,
+            plan_item=item,
+            db=db,
             now=now,
         ) is None
     ):
@@ -184,6 +186,8 @@ def evaluate_short_term_watcher_decision(
             provider=item_provider,
             asset_class=item_asset_class,
             exchange=item_exchange,
+            plan_item=item,
+            db=db,
             now=now,
         ) is not None
     ):
@@ -193,6 +197,8 @@ def evaluate_short_term_watcher_decision(
             provider=item_provider,
             asset_class=item_asset_class,
             exchange=item_exchange,
+            plan_item=item,
+            db=db,
             now=now,
         )
         rejection = ("runtime_safety_blocked", str(block_reason))
