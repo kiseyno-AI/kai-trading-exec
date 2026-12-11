@@ -76,6 +76,20 @@ def _open_private_directory(directory: Path) -> int:
         raise
 
 
+def _discard_empty_initialization(descriptor: int, directory_descriptor: int, filename: str) -> None:
+    try:
+        info = os.fstat(descriptor)
+        entry = os.stat(filename, dir_fd=directory_descriptor, follow_symlinks=False)
+        if (
+            info.st_size == 0 and info.st_nlink == 1
+            and (entry.st_dev, entry.st_ino) == (info.st_dev, info.st_ino)
+        ):
+            os.unlink(filename, dir_fd=directory_descriptor)
+    except OSError:
+        # If cleanup itself fails, retain the file and keep later calls closed.
+        pass
+
+
 class KISRequestRateLimiter:
     """Admit at current monotonic time, never reserve future HTTP capacity."""
 
@@ -136,7 +150,11 @@ class KISRequestRateLimiter:
         descriptor: int | None = None
         locked = False
         directory_locked = False
+        created = False
+        write_started = False
         try:
+            boot = _boot_identity()
+            self.remaining_seconds(deadline_ns)
             directory_descriptor = _open_private_directory(self.directory)
             try:
                 # Serialize file initialization so another creator cannot mistake
@@ -145,8 +163,8 @@ class KISRequestRateLimiter:
             except BlockingIOError:
                 return KISRequestAdmission(0.01)
             directory_locked = True
+            self.remaining_seconds(deadline_ns)
             flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
-            created = False
             try:
                 descriptor = os.open(
                     self.filename, flags | os.O_CREAT | os.O_EXCL,
@@ -171,8 +189,9 @@ class KISRequestRateLimiter:
             if not raw and not created:
                 raise ValueError('existing request budget is empty')
             state = json.loads(raw) if raw else None
+            if raw and not isinstance(state, dict):
+                raise ValueError('request budget state must be an object')
             now = time.monotonic_ns()
-            boot = _boot_identity()
             self.remaining_seconds(deadline_ns)
             if state is not None:
                 checksum = state.pop('checksum', None)
@@ -206,6 +225,7 @@ class KISRequestRateLimiter:
                 encoded = json.dumps(record, sort_keys=True, separators=(',', ':')).encode()
                 record['checksum'] = hashlib.sha256(encoded).hexdigest()
                 encoded = json.dumps(record, sort_keys=True, separators=(',', ':')).encode()
+                write_started = True
                 if os.pwrite(descriptor, encoded, 0) != len(encoded):
                     raise OSError('incomplete request budget write')
                 os.ftruncate(descriptor, len(encoded))
@@ -223,6 +243,10 @@ class KISRequestRateLimiter:
         finally:
             if descriptor is not None:
                 try:
+                    if created and locked and directory_locked and not write_started:
+                        # Only this call's never-written inode may be removed;
+                        # pre-existing empty/corrupt or written state is preserved.
+                        _discard_empty_initialization(descriptor, directory_descriptor, self.filename)
                     if locked:
                         fcntl.flock(descriptor, fcntl.LOCK_UN)
                 finally:

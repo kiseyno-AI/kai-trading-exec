@@ -437,3 +437,104 @@ def test_exec_admission_timeout_maps_to_retryable_rate_limit_without_http(monkey
     assert exc.value.status_code == 503
     assert exc.value.retryable
     assert sent == []
+
+
+@pytest.mark.parametrize('payload', [b'null', b'false', b'true', b'0', b'1', b'"text"', b'[]'])
+def test_existing_nonobject_json_never_initializes_a_fresh_budget(tmp_path: Path, payload):
+    limiter = _limiter(tmp_path, environment='demo', interval=1)
+    assert limiter.try_acquire() == 0
+    path = tmp_path / limiter.filename
+    path.write_bytes(payload)
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        limiter.try_acquire()
+    assert path.read_bytes() == payload
+
+
+@pytest.mark.parametrize('phase', ['boot', 'directory', 'create', 'read', 'write'])
+def test_first_initialization_timeout_allows_a_healthy_retry_without_resetting_written_state(monkeypatch, tmp_path: Path, phase):
+    import os
+    now, delayed = [10_000_000_000], [False]
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'test-boot')
+    limiter = _limiter(tmp_path)
+    path = tmp_path / limiter.filename
+
+    def delay_once():
+        if not delayed[0]:
+            delayed[0] = True
+            now[0] += 60_000_000
+
+    if phase == 'boot':
+        def boot():
+            delay_once()
+            return 'test-boot'
+        monkeypatch.setattr(rate_module, '_boot_identity', boot)
+    elif phase == 'directory':
+        original = rate_module._open_private_directory
+        def directory(value):
+            result = original(value)
+            delay_once()
+            return result
+        monkeypatch.setattr(rate_module, '_open_private_directory', directory)
+    elif phase == 'create':
+        original = rate_module.os.open
+        def create(name, flags, *args, **kwargs):
+            result = original(name, flags, *args, **kwargs)
+            if str(name) == limiter.filename and flags & os.O_CREAT:
+                delay_once()
+            return result
+        monkeypatch.setattr(rate_module.os, 'open', create)
+    elif phase == 'read':
+        original = rate_module.os.pread
+        def read(*args):
+            result = original(*args)
+            delay_once()
+            return result
+        monkeypatch.setattr(rate_module.os, 'pread', read)
+    else:
+        original = rate_module.os.pwrite
+        def write(*args):
+            delay_once()
+            return original(*args)
+        monkeypatch.setattr(rate_module.os, 'pwrite', write)
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        limiter.wait(timeout_seconds=.03)
+    if phase == 'write':
+        assert path.exists() and path.stat().st_size > 0
+    else:
+        assert not path.exists()
+    now[0] += 2_000_000_000
+    limiter.wait(timeout_seconds=.03)
+    assert path.stat().st_size > 0
+
+
+@pytest.mark.parametrize('payload', [b'', b'null', b'{broken', None])
+def test_initialization_deadline_never_deletes_or_resets_preexisting_state(monkeypatch, tmp_path: Path, payload):
+    now, delayed = [10_000_000_000], [False]
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'test-boot')
+    limiter = _limiter(tmp_path)
+    assert limiter.try_acquire() == 0
+    path = tmp_path / limiter.filename
+    if payload is not None:
+        path.write_bytes(payload)
+    before = path.read_bytes()
+    inode = path.stat().st_ino
+
+    def boot():
+        if not delayed[0]:
+            now[0] += 60_000_000
+            delayed[0] = True
+        return 'test-boot'
+
+    monkeypatch.setattr(rate_module, '_boot_identity', boot)
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        limiter.wait(timeout_seconds=.03)
+    assert path.read_bytes() == before and path.stat().st_ino == inode
+    now[0] += 2_000_000_000
+    if payload is None:
+        limiter.wait(timeout_seconds=.03)
+    else:
+        with pytest.raises(rate_module.KISRequestRateLimitError):
+            limiter.wait(timeout_seconds=.03)
+        assert path.read_bytes() == before and path.stat().st_ino == inode

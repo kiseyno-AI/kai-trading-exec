@@ -40,9 +40,18 @@ so cancelled or late wakeups do not accumulate a burst. Admission carries a
 that window. Slow durable writes or delayed async delivery must obtain a fresh
 window instead of sending against an old timestamp. Persistently slow storage
 fails closed after three writes. An existing empty/truncated state cannot reset
-the budget; directory locking serializes first initialization. A changed operating-system
+the budget; directory locking serializes first initialization. A failed first
+initializer may discard only its own never-written empty inode while holding
+both initialization and file locks; pre-existing or written state is preserved.
+A changed operating-system
 boot identity starts one quiet interval instead of trusting persisted monotonic
 timestamps from the previous boot.
+
+The guarantee is cooperative HTTP admission at the clients' final pre-send
+checks. Operating-system suspension after that check can delay the actual
+HTTP syscall or network arrival; there is no hard real-time arrival SLA.
+The conservative internal ceilings leave provider headroom and do not justify
+bypassing the deadline or admission checks.
 
 Admission waiting is bounded: Exec supplies each HTTP request's timeout to the
 shared gate; Core's asynchronous gate allows at most 10 seconds by default.
