@@ -1096,6 +1096,7 @@ def _place_broker_order_serialized(
         and command.side == "buy"
         and _is_new_buy_order(command=command, plan_item=None)
     ):
+        # Identify Core admission before I/O; final boundaries refresh the item and lock current authority.
         submission_block_reason = market_scoped_automated_buy_submission_block_reason(
             control_state,
             settings=settings,

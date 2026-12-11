@@ -1684,6 +1684,14 @@ def _core_next_open_market_quantity(
     )
     from app.services.trigger_time_exec_agent import evaluate_live_market_buy_authority_gate
 
+    sizing_inputs = item.quantity_policy.get("sizing_inputs")
+    sizing_inputs = sizing_inputs if isinstance(sizing_inputs, dict) else {}
+    price = _parse_positive_decimal(item.limit_price) or _parse_positive_decimal(sizing_inputs.get("sizing_price"))
+    if price is None:
+        raise RetryOrderGuardError(
+            "next_open_market_reference_price_unavailable",
+            job_status="retrying", plan_item_status="next_open_buy_retry_pending",
+        )
     context = merge_live_market_regime_context(
         market_regime_context_from_item_payloads(item.risk_context, item.quantity_policy),
         load_live_market_regime_context(settings=settings, now=evaluated_at),
@@ -1697,12 +1705,11 @@ def _core_next_open_market_quantity(
         session_type="regular", evaluated_at=evaluated_at,
     )
     state = core_quantity_state(db=db, item=item)
-    price = item.limit_price or _parse_positive_decimal(item.quantity_policy.get("sizing_inputs", {}).get("sizing_price"))
     decision = evaluate_market_regime_guardrail(
         settings=settings, context=context,
         market_date=evaluated_at.astimezone(KRX_TIMEZONE).date(),
         original_quantity=state["target_quantity"],
-        original_notional=price * state["target_quantity"] if price is not None else None,
+        original_notional=price * state["target_quantity"],
         reference_price=price, now=evaluated_at,
     )
     adjusted = _parse_positive_int(decision.audit.get("adjusted_quantity")) or 0

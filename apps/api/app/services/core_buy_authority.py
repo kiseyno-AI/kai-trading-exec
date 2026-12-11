@@ -1178,6 +1178,7 @@ def core_buy_authority_block_reason(
     from app.services.live_market_context import load_cached_live_market_regime_context
 
     cached = load_cached_live_market_regime_context(settings=settings, now=observed_at)
+    # Missing local proof must reach the existing loader; trigger/final proof gates still forbid submission.
     regime = cached.get("market_regime_context")
     markets = regime.get("markets") if isinstance(regime, dict) else None
     if isinstance(markets, dict):

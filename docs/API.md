@@ -1746,6 +1746,8 @@ at its own fresh timestamp; neither the oldest route source nor block receipt
 time is a recovery delay. Replaying an old allow or changing only its evaluation
 time cannot clear a newer block. Future, stale or wrong-date block evidence
 cannot advance trusted recovery watermarks. Terminal items remain terminal.
+The `hourly_plan_judgment_recovery_*` settings control only the legacy hourly
+fence. Changing them does not delay or alter Core observation recovery.
 
 Each market's optional `breadth_fingerprint` binds its normalized integer
 `up_count`, `down_count`, `flat_count`, `market_symbol_count`, market identity
@@ -1761,6 +1763,12 @@ remain intake-compatible. The item projection
 marker is never admission proof. Final broker checks retain the global control
 lock, scoped authority lock, and fresh wall-clock checks before and after any
 lock wait; no provider request is added inside these locks.
+An absent or malformed local market cache does not override a fresh Core
+observation at the early admission check: the candidate must reach the existing
+context loader to obtain execution proof. Core admission alone cannot submit
+an order. Trigger/job and final broker checks still require usable current
+market/sector and quote proof; missing or malformed local proof produces no order,
+and valid refreshed proof permits a later eligible attempt.
 
 Core's severe market admission predicate remains 30% advancing, 60% declining
 and advance/decline below 0.50. Exec's 35%/0.70 `risk_off` classification is a
@@ -1773,6 +1781,12 @@ target minus lifetime fills/open commitments. Final checks use that same target
 and exclude only the current unsubmitted intent, avoiding a second reduction
 of the submitted subset. Exhausted market allowance remains retryable without
 closing or increasing Core's target.
+Next-open market sizing requires a finite positive reference price from the
+immutable limit or valid sizing inputs so the notional cap cannot be skipped.
+Missing/invalid price or absent/zero adjusted quantity creates no shares and
+keeps the job retryable while its session/quantity window remains eligible;
+it is not a permanent market veto. Confirmed cancelled orders no longer reserve
+their unfilled quantity; active and uncertain orders retain their reservations.
 
 ### `POST /v4/execution-plans/activations`
 

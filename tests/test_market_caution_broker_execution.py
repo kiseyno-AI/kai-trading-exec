@@ -29,7 +29,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                             strength_history=None, strength_enabled=False,
                             at=None, quantity=7, decision_agent_name='signal-decider',
                             market_context=None, final_market_hook=None, core_managed=False,
-                            final_clock_hook=None, next_open=False, filled=0, open_quantity=0):
+                            final_clock_hook=None, next_open=False, filled=0, open_quantity=0,
+                            initial_market_proof=None, open_status="submitted"):
     # Default fixtures keep their original session; strength callers supply a
     # separately certified history/session without changing existing tests.
     now = at or NOW
@@ -40,6 +41,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
             return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
 
     books = []
+    market_proof_ready = initial_market_proof is None
 
     class Adapter(StubBrokerAdapter):
         def get_live_market_context(self, access_token, *, symbol, **_kwargs):
@@ -162,11 +164,13 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         "market_regime_context": {"sector_context": sector},
     }
     for module in (monitoring, broker_orders):
-        monkeypatch.setattr(module, "load_live_market_regime_context", lambda **_kwargs: deepcopy(market))
+        monkeypatch.setattr(module, "load_live_market_regime_context", lambda **_kwargs:
+                            deepcopy(market if market_proof_ready else initial_market_proof))
         monkeypatch.setattr(module, "load_live_sector_regime_context", lambda **_kwargs: deepcopy(sector_context))
     from app.services import live_market_context
 
-    monkeypatch.setattr(live_market_context, "load_live_market_regime_context", lambda **_kwargs: deepcopy(market))
+    monkeypatch.setattr(live_market_context, "load_live_market_regime_context", lambda **_kwargs:
+                        deepcopy(market if market_proof_ready else initial_market_proof))
     monkeypatch.setattr(live_market_context, "load_live_sector_regime_context", lambda **_kwargs: deepcopy(sector_context))
     cached_market = deepcopy(market)
     cached_sector = deepcopy(sector_context)
@@ -190,6 +194,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     def cached_market_read(**_kwargs):
         nonlocal cached_reads
         cached_reads += 1
+        if not market_proof_ready:
+            return deepcopy(initial_market_proof)
         value = deepcopy(cached_market)
         if final_evidence == 'second_market_recovery_lost' and cached_reads >= 2:
             value['market_regime_context']['markets']['KOSPI'].pop('intraday_context', None)
@@ -207,6 +213,9 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
             "loaded_at": now, "context": cached_market, "error": None,
             "identity": live_market_context._market_context_cache_identity(settings),
         })
+    if initial_market_proof is not None:
+        monkeypatch.setattr(live_market_context, "load_cached_live_market_regime_context", lambda **kw:
+                            deepcopy(cached_market if market_proof_ready else initial_market_proof))
     app, engine = build_test_app(settings=settings, broker_adapter=adapter)
     try:
         with TestClient(app) as client:
@@ -298,7 +307,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                                          }), now=now,
                     )
                     item = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
-                    for status, committed in (("filled", filled), ("submitted", open_quantity)):
+                    for status, committed in (("filled", filled), (open_status, open_quantity)):
                         if committed:
                             db.add(BrokerOrder(
                                 execution_plan_item_id=item.id, broker_name="kis", mode="live",
@@ -316,7 +325,13 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                                 },
                             ))
                     db.commit()
-            response = client.post("/execution-jobs/dispatch") if next_open else client.post("/monitoring/evaluate", json={
+                    if initial_market_proof is not None:
+                        from app.services.core_buy_authority import core_buy_authority_block_reason
+
+                        adapter.initial_core_authority_reason = core_buy_authority_block_reason(
+                            settings=settings, db=db, plan_item=item, now=now,
+                        )
+            evaluation_payload = {
                 "observed_at": now.isoformat(),
                 "prices": [{
                     "symbol": "005930", "price": "100", "bid": "99.9", "ask": "100",
@@ -327,7 +342,26 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                         "freshness_source": "kis_exchange_orderbook_time", "observed_at": now.isoformat(),
                     } for side in ("bid", "ask")}},
                 }],
-            })
+            }
+            def evaluate():
+                return client.post("/execution-jobs/dispatch") if next_open else client.post(
+                    "/monitoring/evaluate", json=evaluation_payload,
+                )
+
+            response = evaluate()
+            if initial_market_proof is not None:
+                adapter.first_market_proof_attempt = {
+                    "result": response.json(), "order_count": len(adapter.order_calls),
+                }
+                market_proof_ready = True
+                if not next_open:
+                    now += timedelta(seconds=settings.monitoring_watch_buy_retry_cooldown_seconds)
+                    evaluation_payload["observed_at"] = now.isoformat()
+                    quote = evaluation_payload["prices"][0]
+                    quote["observed_at"] = now.isoformat()
+                    for field in quote["provenance"]["field_sources"].values():
+                        field["observed_at"] = now.isoformat()
+                response = evaluate()
             assert response.status_code == 200, response.json()
             readback = client.get("/execution-plans")
             assert readback.status_code == 200, readback.json()
@@ -379,6 +413,44 @@ def test_newer_core_allow_reaches_refresh_despite_lagging_fresh_market_cache(mon
     )
     assert refreshed == [evaluated_at]
     assert [order.quantity for order in adapter.order_calls] == [3], result["items"]
+
+
+@pytest.mark.parametrize("next_open", [False, True])
+@pytest.mark.parametrize("bad_proof", [
+    {}, {"market_context_status": "unavailable"},
+    {"market_context_status": "ready", "market_regime_context": {"markets": []}},
+    {"market_context_status": "ready", "market_regime_context": {"markets": {"KOSPI": []}}},
+    {"market_context_status": "ready", "market_regime_context": {"markets": {"KOSPI": {
+        "market": "KOSPI", "market_date": NOW.date().isoformat(),
+        "source": "kai-trading-core:/market/snapshot", "observed_at": "malformed",
+    }}}},
+])
+def test_core_allow_needs_local_execution_proof_then_continues_after_refresh(monkeypatch, tmp_path, next_open, bad_proof):
+    result, adapter, item = _evaluate_caution_watch(
+        monkeypatch, tmp_path, core_managed=True, next_open=next_open,
+        quantity=20, initial_market_proof=bad_proof,
+    )
+    first = adapter.first_market_proof_attempt
+    assert adapter.initial_core_authority_reason is None
+    assert first["order_count"] == 0
+    if next_open:
+        assert first["result"]["jobs"][0]["status"] == "retrying"
+        assert first["result"]["jobs"][0]["last_error"] == "live_market_breadth_unavailable"
+    else:
+        assert first["result"]["items"][0]["block_reason"] == "live_market_breadth_unavailable"
+    assert [order.quantity for order in adapter.order_calls] == [6], result.get("items", result.get("jobs"))
+    assert item["quantity_policy"]["target_quantity"] == 20
+
+
+def test_confirmed_cancelled_next_open_reservation_releases_market_allowance(monkeypatch, tmp_path):
+    market = _core_live_breadth_context(up_count=350, down_count=550, observed_at=NOW)
+    result, adapter, item = _evaluate_caution_watch(
+        monkeypatch, tmp_path, core_managed=True, next_open=True, market_context=market,
+        quantity=20, open_quantity=5, open_status="canceled",
+    )
+    assert [request.quantity for request in adapter.dispatch_requests] == [3]
+    assert [order.quantity for order in adapter.order_calls] == [3], result
+    assert item["quantity_policy"]["target_quantity"] == 20
 
 
 @pytest.mark.parametrize(("filled", "open_quantity", "expected"), [(0, 0, 3), (1, 0, 2), (0, 1, 2), (1, 1, 1)])
