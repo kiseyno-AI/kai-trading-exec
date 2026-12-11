@@ -44,6 +44,48 @@ the budget; directory locking serializes first initialization. A changed operati
 boot identity starts one quiet interval instead of trusting persisted monotonic
 timestamps from the previous boot.
 
+Admission waiting is bounded: Exec supplies each HTTP request's timeout to the
+shared gate; Core's asynchronous gate allows at most 10 seconds by default.
+Contention, a future eligible slot, expired grants and storage work all consume
+that same admission deadline. Sleeps stop at the remaining budget. Deadline
+exhaustion sends no HTTP request and is a retryable rate-limit failure (Exec
+`503`, `rate_limit`). Core cancellation continues to drain an already-running
+cache operation before releasing its resources. An operating-system storage
+call cannot be forcibly preempted, but a result returned after the deadline is
+never usable for sending. Admission waiting and the subsequent network timeout
+are distinct budgets.
+
+## Corrupted-state policy and recovery
+
+Corruption, unsafe permissions or an unreadable budget block **all KIS REST
+calls**, including cancellation, modification, reconciliation and token refresh.
+There is no exception for protective orders. The limiter itself changes no order
+state and never declares an existing order cancelled or filled; the normal
+runtime may record a retryable failure. Orders already accepted by the broker
+remain live and may fill while REST access is unavailable. REST uncertainty must
+not be treated as confirmation of an order outcome.
+
+Recovery is a coordinated maintenance operation, never an automatic reset:
+
+1. Pause automation and quiesce **both Core and Exec**, plus every other process
+   sharing the application key. Drain in-flight HTTP and cache work. Do not
+   rename a lock file while a writer can still hold its original inode.
+2. Preserve a private forensic copy of the affected `.rest-rate.lock` file and
+   quarantine only that rate-state file. Verify the configured cache location,
+   ownership and `0700`/`0600` permissions without following symlinks. Preserve
+   OAuth token and issuance-lock files. If all participating writers cannot be
+   accounted for, leave admission closed.
+3. After the last writer/request has drained, keep a quiet interval of at least
+   **one second and the longest configured shared admission interval plus 10ms**,
+   whichever is longer. Use the known service configuration, not corrupted state,
+   to determine that interval.
+4. Restart both services with the same directory and rate policy while automation
+   remains paused. Verify healthy admission and reconcile existing orders with
+   broker truth before restoring the previously authorized automation state.
+
+Do not delete/reset rate state during normal operation, bypass the limiter for
+cancel/reconciliation, or introduce an alternative order path to recover it.
+
 This protects cooperating processes on one machine using the same directory.
 Separate machines or unrelated programs using the same application key need a
 shared deployment-level budget; they cannot be counted by a local file lock.

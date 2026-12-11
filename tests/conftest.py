@@ -28,7 +28,7 @@ def isolate_shared_kis_rest_budget(request, monkeypatch):
 
     # Transport mocks elsewhere neither touch the user's cache nor pay live
     # throttle delays; marked budget tests exercise actual admission in tmp_path.
-    monkeypatch.setattr(KISRequestRateLimiter, 'wait', lambda _self: None)
+    monkeypatch.setattr(KISRequestRateLimiter, 'wait', lambda _self, **_kwargs: None)
 
 
 @pytest.fixture(autouse=True)

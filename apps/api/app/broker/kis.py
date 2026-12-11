@@ -226,7 +226,7 @@ class UrllibJsonHttpClient:
         self._wait_for_request_slot()
         if self._shared_rate_limiter is not None:
             try:
-                self._shared_rate_limiter.wait()
+                self._shared_rate_limiter.wait(timeout_seconds=timeout_seconds)
             except KISRequestRateLimitError as exc:
                 raise BrokerAdapterError(
                     "Shared KIS REST request budget is unavailable",

@@ -98,20 +98,40 @@ class KISRequestRateLimiter:
         ).hexdigest()
         self.filename = f'{environment}-{self.scope}.rest-rate.lock'
 
-    def wait(self) -> None:
+    @staticmethod
+    def deadline_after(timeout_seconds: float) -> int:
+        if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise KISRequestRateLimitError('Shared KIS REST admission timeout is invalid')
+        return time.monotonic_ns() + math.ceil(timeout_seconds * 1_000_000_000)
+
+    @staticmethod
+    def remaining_seconds(deadline_ns: int | None) -> float:
+        if deadline_ns is None:
+            return math.inf
+        remaining = (deadline_ns - time.monotonic_ns()) / 1_000_000_000
+        if remaining <= 0:
+            raise KISRequestRateLimitError('Shared KIS REST admission timed out')
+        return remaining
+
+    def wait(self, *, timeout_seconds: float = 10.0) -> None:
+        deadline = self.deadline_after(timeout_seconds)
         while True:
-            admission = self.try_acquire_lease()
+            self.remaining_seconds(deadline)
+            admission = self.try_acquire_lease(deadline_ns=deadline)
+            remaining = self.remaining_seconds(deadline)
             if admission.delay_seconds == 0 and admission.is_current():
+                self.remaining_seconds(deadline)
                 return
             if admission.delay_seconds > 0:
-                time.sleep(admission.delay_seconds)
+                time.sleep(min(remaining, admission.delay_seconds))
 
     def try_acquire(self) -> float:
         """Return zero on admission, or a delay to recheck without holding a lock."""
         return self.try_acquire_lease().delay_seconds
 
-    def try_acquire_lease(self) -> KISRequestAdmission:
+    def try_acquire_lease(self, *, deadline_ns: int | None = None) -> KISRequestAdmission:
         """A caller must recheck this immutable lease immediately before sending."""
+        self.remaining_seconds(deadline_ns)
         directory_descriptor: int | None = None
         descriptor: int | None = None
         locked = False
@@ -153,6 +173,7 @@ class KISRequestRateLimiter:
             state = json.loads(raw) if raw else None
             now = time.monotonic_ns()
             boot = _boot_identity()
+            self.remaining_seconds(deadline_ns)
             if state is not None:
                 checksum = state.pop('checksum', None)
                 encoded = json.dumps(state, sort_keys=True, separators=(',', ':')).encode()
@@ -174,6 +195,7 @@ class KISRequestRateLimiter:
                         return KISRequestAdmission(remaining / 1_000_000_000)
             restarted = state is not None and state['boot_id'] != boot
             for _ in range(3):
+                self.remaining_seconds(deadline_ns)
                 now = time.monotonic_ns()
                 valid_until = now + 10_000_000
                 record = {
@@ -188,6 +210,7 @@ class KISRequestRateLimiter:
                     raise OSError('incomplete request budget write')
                 os.ftruncate(descriptor, len(encoded))
                 os.fsync(descriptor)
+                self.remaining_seconds(deadline_ns)
                 # Followers wait a full interval after the latest permitted send,
                 # not a timestamp sampled before a possibly slow durable write.
                 if time.monotonic_ns() <= valid_until:

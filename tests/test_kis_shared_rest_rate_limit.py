@@ -326,3 +326,114 @@ def test_persistently_slow_storage_never_authorizes_a_request(monkeypatch, tmp_p
     with pytest.raises(rate_module.KISRequestRateLimitError):
         _limiter(tmp_path).try_acquire_lease()
     assert len(writes) == 3
+
+
+def test_future_admission_wait_has_an_overall_deadline_and_capped_sleep(monkeypatch, tmp_path: Path):
+    now, sleeps = [10_000_000_000], []
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'test-boot')
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += round(seconds * 1_000_000_000)
+
+    monkeypatch.setattr(rate_module.time, 'sleep', sleep)
+    limiter = _limiter(tmp_path, environment='demo', interval=1)
+    assert limiter.try_acquire() == 0
+    before = (tmp_path / limiter.filename).read_bytes()
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        limiter.wait(timeout_seconds=.03)
+    assert sleeps == [pytest.approx(.03)]
+    assert now[0] == 10_030_000_000
+    assert (tmp_path / limiter.filename).read_bytes() == before
+
+
+def test_held_cross_process_lock_cannot_wait_forever(tmp_path: Path):
+    import subprocess
+    import sys
+    limiter = _limiter(tmp_path)
+    assert limiter.try_acquire() == 0
+    worker = """
+import fcntl,sys
+with open(sys.argv[1],'r+b') as lock:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    print('ready',flush=True)
+    sys.stdin.readline()
+"""
+    process = subprocess.Popen(
+        [sys.executable, '-c', worker, str(tmp_path / limiter.filename)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert process.stdout.readline().strip() == 'ready'
+        started = time.monotonic()
+        with pytest.raises(rate_module.KISRequestRateLimitError):
+            limiter.wait(timeout_seconds=.03)
+        assert time.monotonic() - started < .5
+    finally:
+        process.communicate('release\n', timeout=3)
+    # Exhaustion did not break or reset the held file's budget.
+    assert (tmp_path / limiter.filename).stat().st_size > 0
+
+
+def test_slow_storage_past_admission_deadline_returns_no_grant(monkeypatch, tmp_path: Path):
+    now, writes = [10_000_000_000], []
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'test-boot')
+
+    def slow_fsync(fd):
+        writes.append(fd)
+        now[0] += 100_000_000
+
+    monkeypatch.setattr(rate_module.os, 'fsync', slow_fsync)
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        _limiter(tmp_path).wait(timeout_seconds=.03)
+    assert len(writes) == 1
+
+
+def test_expired_grants_cannot_spin_beyond_overall_deadline(monkeypatch, tmp_path: Path):
+    now, attempts = [10_000_000_000], []
+
+    def clock():
+        now[0] += 1_000_000
+        return now[0]
+
+    def expired(_self, **_kwargs):
+        attempts.append(True)
+        return rate_module.KISRequestAdmission(0, now[0] - 1)
+
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', clock)
+    monkeypatch.setattr(rate_module.KISRequestRateLimiter, 'try_acquire_lease', expired)
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        _limiter(tmp_path).wait(timeout_seconds=.03)
+    assert 1 <= len(attempts) <= 10
+
+
+@pytest.mark.parametrize('method', ['GET', 'POST'])
+def test_exec_admission_timeout_maps_to_retryable_rate_limit_without_http(monkeypatch, tmp_path: Path, method):
+    import fcntl
+    from app.broker.base import BrokerAdapterError, BrokerErrorClassification
+    limiter = _limiter(tmp_path, key='timeout-test')
+    assert limiter.try_acquire() == 0
+    sent = []
+    monkeypatch.setattr(kis_module, 'urlopen', lambda *_args, **_kwargs: sent.append(True))
+    adapter = KisBrokerAdapter(settings=Settings(
+        runtime_mode='live', kis_app_key='timeout-test', kis_app_secret='test-secret',
+        kis_token_cache_directory=str(tmp_path), kis_min_request_interval_seconds=0,
+    ))
+    with (tmp_path / limiter.filename).open('r+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            started = time.monotonic()
+            with pytest.raises(BrokerAdapterError) as exc:
+                if method == 'GET':
+                    adapter.http_client.get_json(url='https://broker.invalid/quote', headers={}, params={}, timeout_seconds=.03)
+                else:
+                    adapter.http_client.post_json(url='https://broker.invalid/order', headers={}, payload={}, timeout_seconds=.03)
+            assert time.monotonic() - started < .5
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    assert exc.value.classification == BrokerErrorClassification.RATE_LIMIT
+    assert exc.value.status_code == 503
+    assert exc.value.retryable
+    assert sent == []
