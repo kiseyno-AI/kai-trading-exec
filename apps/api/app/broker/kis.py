@@ -38,6 +38,7 @@ from app.broker.base import (
     NormalizedBrokerOrderStatus,
 )
 from app.core.config import Settings
+from app.broker.kis_request_rate_limit import KISRequestRateLimitError, KISRequestRateLimiter
 from app.broker.kis_token_coordinator import (
     invalidate_shared_kis_token,
 )
@@ -148,6 +149,7 @@ class UrllibJsonHttpClient:
         min_request_interval_seconds: float = 0.0,
         get_network_retry_attempts: int = 0,
         get_network_retry_backoff_seconds: float = 0.0,
+        shared_rate_limiter: KISRequestRateLimiter | None = None,
     ) -> None:
         self._ssl_context = ssl_context or _default_ssl_context()
         self._min_request_interval_seconds = max(0.0, min_request_interval_seconds)
@@ -157,6 +159,7 @@ class UrllibJsonHttpClient:
         )
         self._request_lock = threading.Lock()
         self._last_request_started_at: float | None = None
+        self._shared_rate_limiter = shared_rate_limiter
 
     def get_json(
         self,
@@ -221,6 +224,15 @@ class UrllibJsonHttpClient:
         timeout_seconds: float,
     ) -> JsonHttpResponse:
         self._wait_for_request_slot()
+        if self._shared_rate_limiter is not None:
+            try:
+                self._shared_rate_limiter.wait()
+            except KISRequestRateLimitError as exc:
+                raise BrokerAdapterError(
+                    "Shared KIS REST request budget is unavailable",
+                    status_code=503, classification=BrokerErrorClassification.RATE_LIMIT,
+                    retryable=True, normalized_status=NormalizedBrokerOrderStatus.RETRY_PENDING,
+                ) from exc
         try:
             with urlopen(
                 request,
@@ -326,6 +338,19 @@ class KisBrokerAdapter(BrokerAdapter):
             get_network_retry_attempts=settings.kis_get_network_retry_attempts,
             get_network_retry_backoff_seconds=(
                 settings.kis_get_network_retry_backoff_seconds
+            ),
+            shared_rate_limiter=(
+                KISRequestRateLimiter(
+                    directory=settings.kis_token_cache_directory,
+                    environment="real" if settings.runtime_mode == "live" else "demo",
+                    app_key=settings.kis_app_key,
+                    interval_seconds=max(
+                        settings.kis_min_request_interval_seconds,
+                        settings.kis_shared_rest_real_interval_seconds
+                        if settings.runtime_mode == "live"
+                        else settings.kis_shared_rest_demo_interval_seconds,
+                    ),
+                ) if settings.runtime_mode != "mock" and settings.kis_app_key else None
             ),
         )
         self.http_client = _TokenInvalidatingJsonHttpClient(

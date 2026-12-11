@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import time
+
+import pytest
+
+from app.broker import kis as kis_module
+from app.broker.kis import KisBrokerAdapter
+from app.core.config import Settings
+
+
+from app.broker import kis_request_rate_limit as rate_module
+
+pytestmark = pytest.mark.shared_kis_rest_rate_limit
+
+
+def test_real_http_sends_share_one_budget_across_exec_adapter_instances(monkeypatch, tmp_path: Path):
+    cache = tmp_path / 'kis'
+    cache.mkdir(mode=0o700)
+    starts: list[float] = []
+
+    class Response:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            starts.append(time.monotonic())
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return b'{"rt_cd":"0"}'
+
+    monkeypatch.setattr(kis_module, 'urlopen', lambda *_args, **_kwargs: Response())
+    settings = Settings(
+        runtime_mode='live', kis_app_key='same-test-application', kis_app_secret='test-secret',
+        kis_token_cache_directory=str(cache), kis_min_request_interval_seconds=0,
+    )
+    adapters = [KisBrokerAdapter(settings=settings) for _ in range(4)]
+
+    def send(adapter):
+        return adapter.http_client.get_json(
+            url='https://broker.invalid/quote', headers={'appkey': settings.kis_app_key},
+            params={}, timeout_seconds=1,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(send, adapters))
+    starts.sort()
+    assert len(results) == 4
+    assert min(b - a for a, b in zip(starts, starts[1:])) >= 0.09
+
+
+def test_shared_budget_aggregates_real_processes(tmp_path: Path):
+    import json
+    import os
+    import subprocess
+    import sys
+    cache = tmp_path / 'process-budget'
+    cache.mkdir(mode=0o700)
+    worker = """
+import json,runpy,sys,time
+module=runpy.run_path(sys.argv[1])
+limiter=module['KISRequestRateLimiter'](directory=sys.argv[2],environment='real',app_key='shared-process-key',interval_seconds=.1)
+print('ready',flush=True)
+sys.stdin.readline()
+starts=[]
+for _ in range(6):
+    limiter.wait()
+    starts.append(time.monotonic())
+print(json.dumps(starts),flush=True)
+"""
+    processes = [subprocess.Popen(
+        [sys.executable, '-c', worker, rate_module.__file__, str(cache)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) for _ in range(2)]
+    try:
+        for process in processes:
+            assert process.stdout.readline().strip() == 'ready'
+        for process in processes:
+            process.stdin.write('go\n')
+            process.stdin.flush()
+        starts = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=10)
+            assert process.returncode == 0, stderr
+            starts.extend(json.loads(stdout))
+        starts.sort()
+        assert len(starts) == 12
+        assert min(b - a for a, b in zip(starts, starts[1:])) >= .08
+        assert max(sum(start <= t < start + .99 for t in starts) for start in starts) <= 10
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=3)
+
+
+def _limiter(cache: Path, *, key='test-app', environment='real', interval=.1):
+    return rate_module.KISRequestRateLimiter(
+        directory=str(cache), app_key=key, environment=environment, interval_seconds=interval,
+    )
+
+
+def test_real_demo_keys_and_stricter_limits_have_explicit_scopes(monkeypatch, tmp_path: Path):
+    now = [10_000_000_000]
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'test-boot')
+    real = _limiter(tmp_path, key='private-app-key', interval=0)
+    demo = _limiter(tmp_path, key='private-app-key', environment='demo', interval=0)
+    other = _limiter(tmp_path, key='another-app-key')
+    assert real.try_acquire() == 0
+    assert real.try_acquire() == pytest.approx(.11)
+    assert demo.try_acquire() == 0
+    assert demo.try_acquire() == pytest.approx(1.01)
+    assert other.try_acquire() == 0
+    assert all('private-app-key' not in path.name for path in tmp_path.iterdir())
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in tmp_path.iterdir())
+    now[0] += 200_000_000
+    stricter = _limiter(tmp_path, key='private-app-key', interval=.4)
+    assert stricter.try_acquire() == pytest.approx(.21)
+    now[0] += 210_000_000
+    assert stricter.try_acquire() == 0
+    assert real.try_acquire() == pytest.approx(.41)
+
+
+def test_waiters_do_not_reserve_future_slots_or_burst_after_late_wakeup(monkeypatch, tmp_path: Path):
+    now = [10_000_000_000]
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'test-boot')
+    first, second = _limiter(tmp_path), _limiter(tmp_path)
+    assert first.try_acquire() == 0
+    before = (tmp_path / first.filename).read_bytes()
+    for _ in range(4):
+        assert second.try_acquire() == pytest.approx(.11)
+    assert (tmp_path / first.filename).read_bytes() == before
+    now[0] += 5_000_000_000
+    assert first.try_acquire() == 0
+    assert second.try_acquire() == pytest.approx(.11)
+
+
+def test_reboot_cools_down_once_without_trusting_old_monotonic_time(monkeypatch, tmp_path: Path):
+    now, boot = [90_000_000_000], ['old-boot']
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: boot[0])
+    limiter = _limiter(tmp_path)
+    assert limiter.try_acquire() == 0
+    now[0], boot[0] = 1_000_000_000, 'new-boot'
+    assert limiter.try_acquire() == pytest.approx(.11)
+    now[0] += 110_000_000
+    assert limiter.try_acquire() == 0
+    now[0] -= 1
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        limiter.try_acquire()
+
+
+@pytest.mark.parametrize('unsafe', ['directory_mode', 'symlink', 'file_mode', 'hardlink', 'corrupt'])
+def test_unsafe_or_unreadable_budget_state_fails_closed(tmp_path: Path, unsafe):
+    import os
+    cache = tmp_path / 'cache'
+    cache.mkdir(mode=0o700)
+    limiter = _limiter(cache)
+    path = cache / limiter.filename
+    if unsafe == 'directory_mode':
+        cache.chmod(0o755)
+    elif unsafe == 'symlink':
+        target = tmp_path / 'outside'
+        target.write_text('preserve')
+        path.symlink_to(target)
+    elif unsafe == 'file_mode':
+        path.write_text('')
+        path.chmod(0o644)
+    elif unsafe == 'hardlink':
+        target = tmp_path / 'outside'
+        target.write_text('preserve')
+        target.chmod(0o600)
+        os.link(target, path)
+    else:
+        path.write_text('{broken')
+        path.chmod(0o600)
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        limiter.try_acquire()
+    if unsafe in {'symlink', 'hardlink'}:
+        assert target.read_text() == 'preserve'
+
+
+def test_another_process_lock_is_retried_without_claiming_capacity(tmp_path: Path):
+    import fcntl
+    limiter = _limiter(tmp_path)
+    assert limiter.try_acquire() == 0
+    with (tmp_path / limiter.filename).open('r+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert limiter.try_acquire() == pytest.approx(.01)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+@pytest.mark.parametrize('method', ['GET', 'POST'])
+def test_exec_sends_nothing_when_shared_budget_is_unsafe(monkeypatch, tmp_path: Path, method):
+    from app.broker.base import BrokerAdapterError, BrokerErrorClassification
+    cache = tmp_path / 'unsafe-budget'
+    cache.mkdir(mode=0o755)
+    sent = []
+    monkeypatch.setattr(kis_module, 'urlopen', lambda *_args, **_kwargs: sent.append(True))
+    adapter = KisBrokerAdapter(settings=Settings(
+        runtime_mode='live', kis_app_key='guard-test', kis_app_secret='test-secret',
+        kis_token_cache_directory=str(cache), kis_min_request_interval_seconds=0,
+    ))
+    with pytest.raises(BrokerAdapterError, match='request budget') as exc:
+        if method == 'GET':
+            adapter.http_client.get_json(url='https://broker.invalid/quote', headers={}, params={}, timeout_seconds=1)
+        else:
+            adapter.http_client.post_json(url='https://broker.invalid/order', headers={}, payload={}, timeout_seconds=1)
+    assert exc.value.classification == BrokerErrorClassification.RATE_LIMIT
+    assert exc.value.retryable
+    assert sent == []
+
+
+def test_network_get_retries_enter_the_shared_budget_again(monkeypatch, tmp_path: Path):
+    from urllib.error import URLError
+    starts = []
+
+    class Response:
+        status = 200
+        headers = {}
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def read(self): return b'{"rt_cd":"0"}'
+
+    def fake_open(*_args, **_kwargs):
+        starts.append(time.monotonic())
+        if len(starts) == 1:
+            raise URLError('temporary fake network failure')
+        return Response()
+
+    monkeypatch.setattr(kis_module, 'urlopen', fake_open)
+    adapter = KisBrokerAdapter(settings=Settings(
+        runtime_mode='live', kis_app_key='retry-test', kis_app_secret='test-secret',
+        kis_token_cache_directory=str(tmp_path), kis_min_request_interval_seconds=0,
+        kis_get_network_retry_attempts=1, kis_get_network_retry_backoff_seconds=0,
+    ))
+    assert adapter.http_client.get_json(
+        url='https://broker.invalid/quote', headers={}, params={}, timeout_seconds=1,
+    ).status_code == 200
+    assert len(starts) == 2
+    assert starts[1] - starts[0] >= .09
+
+
+@pytest.mark.parametrize('previous_admission', [False, True])
+def test_existing_empty_budget_never_resets_admission(tmp_path: Path, previous_admission):
+    limiter = _limiter(tmp_path, environment='demo', interval=1)
+    path = tmp_path / limiter.filename
+    if previous_admission:
+        assert limiter.try_acquire() == 0
+    path.write_bytes(b'')
+    path.chmod(0o600)
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        limiter.try_acquire()
+
+
+def test_slow_storage_does_not_compress_actual_exec_http_starts(monkeypatch, tmp_path: Path):
+    import threading
+    fsync, first, lock = rate_module.os.fsync, [True], threading.Lock()
+    starts = []
+
+    def slow_fsync(fd):
+        with lock:
+            delay = first[0]
+            first[0] = False
+        if delay:
+            time.sleep(.3)
+        return fsync(fd)
+
+    class Response:
+        status = 200
+        headers = {}
+        def __enter__(self):
+            starts.append(time.monotonic())
+            return self
+        def __exit__(self, *_args): return None
+        def read(self): return b'{"rt_cd":"0"}'
+
+    monkeypatch.setattr(rate_module.os, 'fsync', slow_fsync)
+    monkeypatch.setattr(kis_module, 'urlopen', lambda *_args, **_kwargs: Response())
+    adapters = [KisBrokerAdapter(settings=Settings(
+        runtime_mode='live', kis_app_key='slow-storage-test', kis_app_secret='test-secret',
+        kis_token_cache_directory=str(tmp_path), kis_min_request_interval_seconds=0,
+    )) for _ in range(2)]
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda adapter: adapter.http_client.get_json(
+            url='https://broker.invalid/quote', headers={}, params={}, timeout_seconds=1,
+        ), adapters))
+    starts.sort()
+    assert len(starts) == 2
+    assert starts[1] - starts[0] >= .09
+
+
+def test_later_admission_cannot_revive_an_older_callers_lease(monkeypatch, tmp_path: Path):
+    now = [10_000_000_000]
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'test-boot')
+    limiter = _limiter(tmp_path)
+    old = limiter.try_acquire_lease()
+    assert old.delay_seconds == 0 and old.is_current()
+    now[0] += 110_000_000
+    new = limiter.try_acquire_lease()
+    assert new.delay_seconds == 0 and new.is_current()
+    assert not old.is_current()
+
+
+def test_persistently_slow_storage_never_authorizes_a_request(monkeypatch, tmp_path: Path):
+    now, writes = [10_000_000_000], []
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'test-boot')
+
+    def slow_fsync(fd):
+        writes.append(fd)
+        now[0] += 20_000_000
+
+    monkeypatch.setattr(rate_module.os, 'fsync', slow_fsync)
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        _limiter(tmp_path).try_acquire_lease()
+    assert len(writes) == 3

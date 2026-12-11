@@ -16,6 +16,21 @@ ALEMBIC_CONFIG = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")
 ALEMBIC_SCRIPT = ScriptDirectory.from_config(ALEMBIC_CONFIG)
 
 
+def pytest_configure(config):
+    config.addinivalue_line('markers', 'shared_kis_rest_rate_limit: exercise the real shared request budget')
+
+
+@pytest.fixture(autouse=True)
+def isolate_shared_kis_rest_budget(request, monkeypatch):
+    if request.node.get_closest_marker('shared_kis_rest_rate_limit'):
+        return
+    from app.broker.kis_request_rate_limit import KISRequestRateLimiter
+
+    # Transport mocks elsewhere neither touch the user's cache nor pay live
+    # throttle delays; marked budget tests exercise actual admission in tmp_path.
+    monkeypatch.setattr(KISRequestRateLimiter, 'wait', lambda _self: None)
+
+
 @pytest.fixture(autouse=True)
 def isolate_nxt_catalogue(monkeypatch):
     """Routing tests must not use live market membership or another test's cache."""
