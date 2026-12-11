@@ -410,6 +410,7 @@ Current response includes:
 - `automated_buy_submission_block_reason`
 - `hourly_risk_off`
   - `available`
+  - `applies_to_core_v4` (`false`)
   - `active`
   - `epoch`
   - `context`
@@ -431,9 +432,13 @@ Current response includes:
 `automated_order_submission_allowed` represents the all-side kill-switch gate.
 `automated_buy_submission_allowed` is a conservative compatibility summary that
 additionally reflects the entry pause and hourly risk-off state. Actual order
-admission is route-scoped: the hourly fence and current-session observation
-gate apply to live KRX new/increasing buys, not US equity, Alpaca, crypto,
-paper-mode simulation, or risk-reducing sells.
+admission is route-scoped: proven Core-v4 live KIS/KRX buys use the exact-scope
+accepted Core BUY authority below. The hourly fence and hourly observation
+freshness apply to other live KRX new/increasing buys. They do not apply to US
+equity, Alpaca, crypto, paper-mode simulation, or risk-reducing sells. The
+legacy `active`, `epoch` and `context` remain factual and are never reset to
+admit a Core buy. Consumers must not interpret the generic compatibility BUY
+boolean as Core plan admission; runtime readiness also remains independent of it.
 
 If the runtime-control schema cannot be read, both automated submission flags
 fail closed. In that fallback payload `hourly_risk_off.available` is `false`
@@ -442,9 +447,10 @@ for an inactive fence.
 
 ### `POST /runtime/plan-judgment/action`
 
-Apply one hourly risk judgment to the durable live-KRX buy fence. The fence
+Apply one hourly risk judgment to the legacy durable live-KRX buy fence. The fence
 blocks submission without expiring or deleting persisted `intraday_watch_buy`
-and `next_open_buy` candidates. The body requires an
+and `next_open_buy` candidates. Proven Core-v4 buys use scoped Core authority
+and do not inherit this fence or its recovery timers. The body requires an
 explicit non-negative integer `risk_flags` and explicit string array
 `risk_reasons[]`; booleans, numeric strings, fractional flags, scalar reasons,
 unknown fields, and omitted fields return `422` instead of being coerced into a
@@ -1725,11 +1731,62 @@ Core's scoped OPEN buy-authority observation (`CoreBuyAuthorityObservationV1`, a
 
 Status codes:
 
-- `200` with an ACK whose `status` is `applied`, `duplicate`, or `rejected_stale`. A stale `allow` observation (too old for the configured window, a source time earlier than the latest block, or a regressed source watermark) is **not** an HTTP error: it returns `200` with `status: "rejected_stale"`, `fence_active: true` and `projection_pending: true`, and new OPEN v4 buys stay blocked until a fresh healthy observation clears the fence. Consumers must read `status` and the fence fields, not only the HTTP code.
+- `200` with an ACK whose `status` is `applied`, `duplicate`, or `rejected_stale`. A stale `allow` observation (too old for the configured window, non-advancing blocking-market evidence, or a regressed market watermark) is **not** an HTTP error: it returns `200` with `status: "rejected_stale"` and `fence_active: true`; `projection_pending` reflects whether durable projection has completed. New OPEN v4 buys stay blocked until a fresh healthy observation clears the fence. Consumers must read `status` and the fence fields, not only the HTTP code.
 - `409` only when the scope does not match this runtime (runtime mode, KIS/KRX/KRW route, or account reference) or the ledger already binds this `observation_id` to different material; a material conflict also fences the scope before the error is returned.
 - `422` when the request fails validation, including an `observation_id` or `material_fingerprint` that does not bind the canonical material.
 
-A duplicate healthy observation never advances the recovery streak.
+A single fresh accepted Core `allow` recovers an active fence through the same
+durable fence, item projection and ACK sequence. It has no hourly 900-second
+cooldown, 300-second sampling interval or two-sample requirement. Every market's
+provider timestamp must be non-regressing, and each market whose trusted
+evidence caused the block must advance in provider time or supply changed
+valid breadth material at the same timestamp with a later trusted Core
+evaluation. An unchanged healthy peer may remain
+at its own fresh timestamp; neither the oldest route source nor block receipt
+time is a recovery delay. Replaying an old allow or changing only its evaluation
+time cannot clear a newer block. Future, stale or wrong-date block evidence
+cannot advance trusted recovery watermarks. Terminal items remain terminal.
+The `hourly_plan_judgment_recovery_*` settings control only the legacy hourly
+fence. Changing them does not delay or alter Core observation recovery.
+
+Each market's optional `breadth_fingerprint` binds its normalized integer
+`up_count`, `down_count`, `flat_count`, `market_symbol_count`, market identity
+and aware provider timestamp. Exec persists accepted evidence in existing state context, with
+validated lookup of the exact observation ledger for older states. If either
+current cached KOSPI or KOSDAQ provider timestamp exceeds that market's accepted
+Core timestamp, new buys wait with transient `core_buy_authority_superseded`
+until a subsequent Core observation covers the new evidence. Changed cached
+breadth fingerprints also supersede an allow at identical provider timestamps.
+If current validated cached breadth has a fingerprint, an older packet without
+one cannot admit an order until Core supplies bound material. Such packets
+remain intake-compatible. The item projection
+marker is never admission proof. Final broker checks retain the global control
+lock, scoped authority lock, and fresh wall-clock checks before and after any
+lock wait; no provider request is added inside these locks.
+An absent or malformed local market cache does not override a fresh Core
+observation at the early admission check: the candidate must reach the existing
+context loader to obtain execution proof. Core admission alone cannot submit
+an order. Trigger/job and final broker checks still require usable current
+market/sector and quote proof; missing or malformed local proof produces no order,
+and valid refreshed proof permits a later eligible attempt.
+
+Core's severe market admission predicate remains 30% advancing, 60% declining
+and advance/decline below 0.50. Exec's 35%/0.70 `risk_off` classification is a
+sizing advisory for proven Core-managed live KRX buys, retaining its existing
+0.15 sizing factor, notional cap, whole-share floor, sector and account guards.
+It cannot independently veto a current Core allow. Zero executable quantity
+still blocks. Legacy non-Core paths retain their existing market vetoes.
+Core-sized next-open jobs choose the permitted subset from the cumulative Core
+target minus lifetime fills/open commitments. Final checks use that same target
+and exclude only the current unsubmitted intent, avoiding a second reduction
+of the submitted subset. Exhausted market allowance remains retryable without
+closing or increasing Core's target.
+Next-open market sizing requires a finite positive reference price from the
+immutable limit or valid sizing inputs so the notional cap cannot be skipped.
+Missing/invalid price or absent/zero adjusted quantity creates no shares and
+keeps the job retryable while its session/quantity window remains eligible;
+it is not a permanent market veto. Confirmed cancelled orders no longer reserve
+their unfilled quantity; active and uncertain orders retain their reservations.
 
 ### `POST /v4/execution-plans/activations`
 

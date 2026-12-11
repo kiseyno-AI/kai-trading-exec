@@ -2237,6 +2237,7 @@ def test_runtime_status_requires_hourly_risk_off_schema_columns() -> None:
     assert payload["safety"]["automated_buy_submission_allowed"] is False
     assert payload["safety"]["automated_buy_submission_block_reason"] == "paused"
     assert payload["safety"]["hourly_risk_off"] == {
+        "applies_to_core_v4": False,
         "available": False,
         "active": None,
         "epoch": None,

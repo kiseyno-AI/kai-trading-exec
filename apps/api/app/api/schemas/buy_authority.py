@@ -58,10 +58,40 @@ def core_buy_authority_material_fingerprint(payload: dict[str, Any]) -> str:
     material = dict(payload)
     material.pop("observation_id", None)
     material.pop("material_fingerprint", None)
+    if isinstance(material.get("market_evidence"), list):
+        material["market_evidence"] = [
+            {key: value for key, value in item.items()
+             if key != "breadth_fingerprint" or value is not None}
+            if isinstance(item, dict) else item
+            for item in material["market_evidence"]
+        ]
     encoded = json.dumps(
         _canonical(material),
         ensure_ascii=False,
         separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def market_breadth_material_fingerprint(
+    *, market: str, observed_at: datetime | None, breadth: dict[str, Any],
+) -> str | None:
+    counts = {key: breadth.get(key) for key in (
+        "up_count", "down_count", "flat_count", "market_symbol_count",
+    )}
+    if (
+        market not in {"KOSPI", "KOSDAQ"}
+        or observed_at is None or observed_at.tzinfo is None
+        or observed_at.utcoffset() is None
+        or any(type(value) is not int or value < 0 for value in counts.values())
+        or counts["market_symbol_count"] <= 0
+        or sum(counts[key] for key in ("up_count", "down_count", "flat_count"))
+        != counts["market_symbol_count"]
+    ):
+        return None
+    material = {"market": market, "observed_at": observed_at, **counts}
+    encoded = json.dumps(
+        _canonical(material), ensure_ascii=False, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -98,6 +128,7 @@ class CoreBuyAuthorityMarketEvidenceV1(BaseModel):
     action: Literal["allow", "block_new_buy"]
     observed_at: datetime | None = None
     reason_code: str = Field(min_length=1, max_length=128)
+    breadth_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @field_validator("observed_at")
     @classmethod

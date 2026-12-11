@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from app.broker.base import BrokerAccountSnapshot
+from app.api.schemas.buy_authority import market_breadth_material_fingerprint
 from app.core.config import Settings
 from app.services.krx_watch_market_context import validated_krx_intraday_context
 
@@ -1110,6 +1111,9 @@ def _market_breadth_from_snapshot_market(
         )
         if intraday is not None:
             breadth['intraday_context'] = intraday
+    breadth['breadth_fingerprint'] = market_breadth_material_fingerprint(
+        market=str(breadth.get('market')), observed_at=observed_at, breadth=breadth,
+    )
     return breadth
 
 

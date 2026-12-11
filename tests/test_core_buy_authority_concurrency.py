@@ -26,7 +26,7 @@ def test_delayed_recovery_projection_preserves_newer_block(
         setup.add(plan)
         setup.commit()
         item_id = item.id
-        for offset, action in ((0, "block_new_buy"), (2, "allow")):
+        for offset, action in ((0, "block_new_buy"),):
             observed_at = blocked_at + timedelta(seconds=offset)
             core_buy_authority.apply_core_buy_authority_observation(
                 settings=settings, db=setup,

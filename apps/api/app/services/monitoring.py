@@ -3849,6 +3849,8 @@ def _evaluate_monitoring_cycle(
                 symbol=action.item.symbol,
                 venue=action.item.venue,
                 risk_context=action.item.risk_context,
+                plan_item=action.item,
+                db=db,
                 now=triggered_at,
             )
             if entry_block_reason is not None:
@@ -4113,6 +4115,8 @@ def _evaluate_monitoring_cycle(
                     symbol=action.item.symbol,
                     venue=action.item.venue,
                     risk_context=action.item.risk_context,
+                    plan_item=action.item,
+                    db=db,
                     now=triggered_at,
                 ) is None:
                     if watch_buy_cash_reservation is None:
@@ -14396,6 +14400,8 @@ def _resolve_watch_buy_order(
         symbol=item.symbol,
         venue=item.venue,
         risk_context=item.risk_context,
+        plan_item=item,
+        db=db,
         now=live_veto_recorded_at,
     )
     if block_reason is not None:
@@ -14437,7 +14443,9 @@ def _resolve_watch_buy_order(
         return pre_submit_guard
     if isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized':
         from app.services.core_quantity import core_quantity_state, executable_core_quantity
+        from app.services.core_buy_authority import is_core_managed_live_krx_buy
 
+        core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
         remaining = executable_core_quantity(db=db, item=item)
         if remaining <= 0:
             return WatchBuyOrderApproval(
@@ -14445,7 +14453,7 @@ def _resolve_watch_buy_order(
                 message='Core quantity authority is exhausted, expired, or awaiting broker truth',
             )
         if (
-            settings.watch_buy_live_breadth_caution_downsize_allowed
+            (settings.watch_buy_live_breadth_caution_downsize_allowed or core_managed)
             and item.intent in INTRADAY_WATCH_BUY_INTENTS
             and _live_watch_buy_veto_applies(settings=settings, item=item)
         ):
@@ -14469,6 +14477,7 @@ def _resolve_watch_buy_order(
             )
             if guardrail.rejected or (
                 guardrail.action == 'downsize'
+                and not core_managed
                 and not _live_watch_buy_fresh_caution_downsize_applies(
                     settings=settings, item=item, guardrail=guardrail,
                     evaluated_at=live_veto_recorded_at,
@@ -14767,7 +14776,12 @@ def _live_watch_buy_submission_veto(
         now=recorded_at,
     )
     reasons: list[str] = []
-    if market_guardrail.reason_code == "market_breadth_risk_off":
+    from app.services.core_buy_authority import is_core_managed_live_krx_buy
+
+    core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
+    if market_guardrail.rejected:
+        reasons.append(market_guardrail.reason_code)
+    elif market_guardrail.reason_code == "market_breadth_risk_off" and not core_managed:
         if _live_watch_buy_market_regime_downsize_veto_applies(settings=settings, action=market_guardrail.action):
             reasons.append("market_breadth_risk_off")
     elif (
@@ -14779,13 +14793,13 @@ def _live_watch_buy_submission_veto(
             and _live_watch_buy_breadth_override(item=item) is None
         ):
             reasons.append("market_breadth_stale")
-    elif market_guardrail.posture == "risk_off":
+    elif market_guardrail.posture == "risk_off" and not core_managed:
         if _live_watch_buy_market_regime_downsize_veto_applies(settings=settings, action=market_guardrail.action):
             reasons.append(market_guardrail.reason_code or "market_breadth_risk_off")
     elif _live_watch_buy_market_regime_downsize_veto_applies(
         settings=settings,
         action=market_guardrail.action,
-    ) and not _live_watch_buy_fresh_caution_downsize_applies(
+    ) and not core_managed and not _live_watch_buy_fresh_caution_downsize_applies(
         settings=settings, item=item, guardrail=market_guardrail, evaluated_at=recorded_at,
     ):
         reasons.append(market_guardrail.reason_code)

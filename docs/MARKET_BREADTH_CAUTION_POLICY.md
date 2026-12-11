@@ -2,18 +2,31 @@
 
 ## Execution contract
 
+Proven Core-v4 live KIS/KRX BUY admission follows the accepted exact-scope Core
+observation. For those entries, Exec's breadth classes are sizing advice:
+`risk_off` retains its existing `0.15` factor and notional cap, while caution
+retains `0.33`. Every reduced allowance still floors to whole shares and
+subtracts lifetime fills and open commitments; zero quantity blocks. The
+legacy hourly latch and Exec's numeric `risk_off` classification cannot
+independently veto a current Core allow. Fresh index/breadth proof, per-market
+Core supersession checks, sector rejection, account risk and final broker
+validation remain required. No stock-strength promotion applies to risk-off.
+
 The optional `KAI_EXEC_WATCH_BUY_LIVE_BREADTH_CAUTION_DOWNSIZE_ALLOWED=true`
 setting permits live KIS `core_sized` intraday watches to use the existing market guard's
 reduced allowance for `market_breadth_caution` and `market_breadth_below_normal`.
-It defaults off. Keep the broader legacy downsize flag off for this policy.
+It defaults off and governs legacy entries; proven Core-v4 entries use their
+applicable market sizing allowance regardless of that legacy opt-in. Keep the
+broader legacy downsize flag off for this policy.
 It does not grant BUY authority, change score eligibility, resume trading,
 run an agent, alter prices/stops, or raise a Core target.
 
 Breadth must have the exact Core market-snapshot source, identified KOSPI/KOSDAQ
 market, same-session aware provider time, no more than 360 seconds of age, and
 no more than 30 seconds of future skew. Existing stricter configured freshness
-and trigger-time authority checks still apply. Risk-off, missing, stale,
-incomplete or untrusted breadth receives no exception. Explicit sector
+and trigger-time authority checks still apply. Missing, stale, incomplete or
+untrusted breadth receives no exception. Legacy risk-off keeps its existing
+veto; Core-managed risk-off uses the reduced allowance above. Explicit sector
 rejection, Core revision/expiry checks, quote provenance, buying power,
 liquidity, account risk and final cached evidence checks remain active.
 

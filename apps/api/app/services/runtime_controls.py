@@ -8,7 +8,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.models.runtime import RuntimeControlEvent, RuntimeControlState, new_id
+from app.models.runtime import ExecutionPlanItem, RuntimeControlEvent, RuntimeControlState, new_id
 from app.services.execution_semantics import resolve_execution_market_scope
 
 RUNTIME_CONTROL_ID = "global"
@@ -33,6 +33,7 @@ TRANSIENT_MARKET_BUY_FILTER_REASONS = frozenset(
         "core_buy_authority_blocked",
         "core_buy_authority_unavailable",
         "core_buy_authority_stale",
+        "core_buy_authority_superseded",
     }
 )
 
@@ -237,6 +238,8 @@ def market_scoped_automated_buy_submission_block_reason(
     symbol: str | None = None,
     venue: str | None = None,
     risk_context: object = None,
+    plan_item: ExecutionPlanItem | None = None,
+    db: Session | None = None,
     now: datetime | None = None,
 ) -> str | None:
     runtime_reason = automated_order_submission_block_reason(state)
@@ -271,6 +274,17 @@ def market_scoped_automated_buy_submission_block_reason(
     # live KRX latch when the shared state row is mode-synchronized.
     if str(state.mode or "").strip().lower() != "live":
         return None
+    from app.services.core_buy_authority import (
+        core_buy_authority_block_reason,
+        is_core_managed_live_krx_buy,
+    )
+
+    if is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item):
+        if db is None:
+            return "core_buy_authority_unavailable"
+        return core_buy_authority_block_reason(
+            settings=settings, db=db, plan_item=plan_item, now=now,
+        )
     if state.hourly_risk_off_active:
         return "hourly_plan_risk_off"
     return hourly_market_observation_block_reason(
@@ -360,6 +374,7 @@ def runtime_safety_payload(
         "automated_buy_submission_allowed": automated_buy_submission_allowed(state),
         "automated_buy_submission_block_reason": automated_buy_submission_block_reason(state),
         "hourly_risk_off": {
+            "applies_to_core_v4": False,
             "available": True,
             "active": state.hourly_risk_off_active,
             "epoch": state.hourly_risk_off_epoch,
