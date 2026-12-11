@@ -9203,6 +9203,15 @@ def _build_blocked_next_open_recovery_scenario(
     assert blocked.payload["due_job_count"] == 1
     assert blocked.payload["jobs"][0]["status"] == "scheduled"
     assert broker_adapter.order_calls == []
+    with app.state.db_session_factory() as session:
+        source_order = session.scalars(
+            select(BrokerOrder).where(BrokerOrder.execution_plan_item_id == item_id)
+        ).one()
+        assert source_order.status == "rejected"
+        assert source_order.last_broker_sync_at is not None
+        # The gate records dispatch elapsed time; later fixture observations
+        # must use that persisted cooldown anchor, not the nominal start time.
+        blocked_at = source_order.last_broker_sync_at.replace(tzinfo=UTC)
     return app, engine, broker_adapter, item_id, job_id, blocked_at
 
 
@@ -9379,16 +9388,25 @@ def test_execution_job_recovery_accepts_snapshot_after_slow_preflight(
 
 
 @pytest.mark.parametrize("regression_kind", ["unhealthy", "unavailable"])
+@pytest.mark.parametrize("initial_dispatch_elapsed_seconds", [0, 2])
 def test_drawdown_recovery_regression_resets_streak_and_restarts_cooldown(
     regression_kind: str,
+    initial_dispatch_elapsed_seconds: int,
+    monkeypatch,
 ) -> None:
+    from itertools import chain, repeat
+    from app.services import execution_jobs
+
     cooldown_seconds = 10
-    app, engine, broker_adapter, item_id, _job_id, blocked_at = (
-        _build_blocked_next_open_recovery_scenario(
-            required_healthy_observations=2,
-            cooldown_seconds=cooldown_seconds,
+    ticks = chain([0.0], repeat(float(initial_dispatch_elapsed_seconds)))
+    with monkeypatch.context() as initial_clock:
+        initial_clock.setattr(execution_jobs, "monotonic", lambda: next(ticks))
+        app, engine, broker_adapter, item_id, _job_id, blocked_at = (
+            _build_blocked_next_open_recovery_scenario(
+                required_healthy_observations=2,
+                cooldown_seconds=cooldown_seconds,
+            )
         )
-    )
     first_healthy_at = blocked_at + timedelta(seconds=cooldown_seconds + 1)
     broker_adapter.account_snapshot = _daily_drawdown_snapshot(
         drawdown_krw=Decimal("70000"),
@@ -9402,6 +9420,15 @@ def test_drawdown_recovery_regression_resets_streak_and_restarts_cooldown(
             now=first_healthy_at,
         )
     assert first_healthy.payload["jobs"][0]["status"] == "scheduled", first_healthy.payload
+    with app.state.db_session_factory() as session:
+        observations = session.scalars(
+            select(ExecutionPlanItemAudit).where(
+                ExecutionPlanItemAudit.execution_plan_item_id == item_id,
+                ExecutionPlanItemAudit.event_type == "account_drawdown_recovery_observed",
+            )
+        ).all()
+        assert len(observations) == 1
+        assert observations[0].summary["healthy_observation_count"] == 1
 
     regressed_at = datetime.fromisoformat(
         first_healthy.payload["jobs"][0]["scheduled_for"]
