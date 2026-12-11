@@ -1758,6 +1758,20 @@ selection even when only one market has fresh data. Original context remains
 unchanged, and the selected live breadth must still satisfy every proof and
 freshness check at the trigger and final broker boundaries.
 
+Core can mark its overall snapshot `stale` solely because daily FX uses a prior
+published date (`stale_reason: koreaexim_date_fallback_applied`), including when
+index-only refreshes report the FX leg as `cached`. Exec interprets this exact
+optional-component reason as a `partial` execution context and preserves it in
+`market_context_component_stale_reason`. Core's source payload is unchanged.
+An authoritative new context also replaces an obsolete blocking stale reason
+from the previous context rather than carrying that failure into recovered data.
+Required index-leg, provider timestamp, trading-date, breadth/master proof and
+freshness checks still run independently; a degraded optional FX refresh cannot
+invalidate current index evidence or make stale index evidence current. Unknown
+stale reasons and unavailable snapshots retain their existing fail-closed
+behavior. Market risk-off, scoped Core BUY authority and runtime recovery gates
+remain authoritative after conversion.
+
 An explicit `upper_bound` proof may have `breadth_completeness.status` equal to
 `bounded`: observed directional count `O` can be less than completed KIS-master
 count `E`. Its same-session master date, completion time, membership digest,
