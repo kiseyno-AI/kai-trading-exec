@@ -568,6 +568,130 @@ def test_partial_snapshot_keeps_fresh_index_breadth_when_only_optional_legs_fail
     assert context["market_context_component_stale_reason"] == "koreaexim_upstream_error"
 
 
+def _fx_fallback_snapshot() -> dict[str, object]:
+    observed_at = "2026-12-11T09:10:00+09:00"
+    payload = {
+        "status": "stale",
+        "stale_reason": "koreaexim_date_fallback_applied",
+        "as_of": observed_at,
+        "missing_fields": [],
+        "legs": {"index": {"status": "ready"}, "fx": {"status": "stale"}},
+        "usd_krw": {"pair": "USD/KRW", "rate": 1450, "source": "live", "captured_at": observed_at,
+                    "status": "stale", "fallback_applied": True, "effective_date": "2026-12-10"},
+        "freshness": {"refresh_interval_seconds": 300, "last_refresh_status": "degraded",
+                      "last_refresh_error": "koreaexim_date_fallback_applied"},
+        "markets": {
+            key: _ready_market(label, observed_at, advancers=650, unchanged=10, decliners=340,
+                               index_code=code, value=2500, change=25, change_percent=1.0101,
+                               open=2485, trading_value=3000000, trading_value_unit="million_krw")
+            for key, label, code in (("kospi", "KOSPI", "0001"), ("kosdaq", "KOSDAQ", "1001"))
+        },
+    }
+    for market in payload["markets"].values():
+        market["breadth_completeness"].update({
+            "coverage_ratio": 1.0, "unobserved_symbol_count": 0,
+            "risk_count_basis": "unobserved_as_decliners",
+            "verification_basis": "kis_directional_buckets_with_same_date_completed_master_upper_bound",
+            "master_count_relation": "upper_bound",
+        })
+        market["breadth_completeness"]["expected_universe"]["relation_to_observed_count"] = "upper_bound"
+    return payload
+
+
+@pytest.mark.parametrize("market", ["KOSPI", "KOSDAQ"])
+@pytest.mark.parametrize("status,fx_leg_status", [("stale", "stale"), ("stale", "cached"), ("partial", "stale"), ("ready", "stale")])
+@pytest.mark.parametrize("previous_reason", [None, "koreaexim_date_fallback_applied"])
+def test_previous_day_fx_preserves_fresh_breadth_at_the_actual_buy_authority_gate(market, status, fx_leg_status, previous_reason) -> None:
+    snapshot = _fx_fallback_snapshot()
+    snapshot["status"] = status
+    snapshot["legs"]["fx"]["status"] = fx_leg_status
+    original = deepcopy(snapshot)
+    evaluated_at = datetime(2026, 12, 11, 0, 10, tzinfo=UTC)
+    context = market_regime_context_from_market_snapshot(snapshot, fetched_at=evaluated_at)
+    base = {"market": market}
+    if previous_reason:
+        base["market_context_stale_reason"] = previous_reason
+    original_base = deepcopy(base)
+    payload = merge_live_market_regime_context(base, context)
+    item = SimpleNamespace(provider="kis", side="buy", asset_class="stock", symbol="005930",
+                           venue="KRX", risk_context={"market": market}, quantity_policy={})
+    gate, reason = evaluate_live_market_buy_authority_gate(
+        settings=Settings(runtime_mode="live"), item=item, live_payload=payload,
+        session_type="regular", evaluated_at=evaluated_at,
+    )
+    assert gate["status"] == "allowed"
+    assert reason is None
+    assert set(context["market_regime_context"]["markets"]) == {"KOSPI", "KOSDAQ"}
+    assert context["market_context_status"] == "partial"
+    assert context["market_context_component_stale_reason"] == "koreaexim_date_fallback_applied"
+    assert "market_context_stale_reason" not in context
+    assert snapshot == original
+    assert base == original_base
+
+
+@pytest.mark.parametrize("invalidity", [
+    "expired", "prior_session", "future", "missing_index_leg", "unverified_market_index",
+    "missing_provider_timestamp", "as_of_mismatch", "missing_master_proof", "wrong_master_date",
+    "required_field_missing", "unrelated_stale_reason", "unavailable_snapshot",
+])
+def test_fx_fallback_does_not_waive_required_index_evidence(invalidity) -> None:
+    snapshot = _fx_fallback_snapshot()
+    market = snapshot["markets"]["kospi"]
+    if invalidity in {"expired", "prior_session", "future"}:
+        observed = {"expired": "2026-12-11T09:00:00+09:00", "prior_session": "2026-12-10T09:10:00+09:00",
+                    "future": "2026-12-11T09:11:00+09:00"}[invalidity]
+        snapshot["markets"] = {"kospi": _ready_market("KOSPI", observed)}
+        snapshot["as_of"] = observed
+    elif invalidity == "missing_index_leg":
+        snapshot["legs"].pop("index")
+    elif invalidity == "unverified_market_index":
+        market["index_leg"]["status"] = "unverified"
+    elif invalidity == "missing_provider_timestamp":
+        market.pop("provider_observed_at")
+    elif invalidity == "as_of_mismatch":
+        snapshot["as_of"] = "2026-12-11T09:09:00+09:00"
+    elif invalidity == "missing_master_proof":
+        market.pop("breadth_completeness")
+    elif invalidity == "wrong_master_date":
+        market["breadth_completeness"]["expected_universe"]["market_date"] = "2026-12-10"
+    elif invalidity == "required_field_missing":
+        snapshot["missing_fields"] = ["markets.index"]
+    elif invalidity == "unrelated_stale_reason":
+        snapshot["stale_reason"] = "market_snapshot_observation_regressed"
+    else:
+        snapshot["status"] = "unavailable"
+    checked = datetime(2026, 12, 11, 0, 10, tzinfo=UTC)
+    context = market_regime_context_from_market_snapshot(snapshot, fetched_at=checked)
+    payload = merge_live_market_regime_context({"market": "KOSPI"}, context)
+    item = SimpleNamespace(provider="kis", side="buy", asset_class="stock", symbol="005930",
+                           venue="KRX", risk_context={"market": "KOSPI"}, quantity_policy={})
+    gate, _ = evaluate_live_market_buy_authority_gate(
+        settings=Settings(runtime_mode="live"), item=item, live_payload=payload,
+        session_type="regular", evaluated_at=checked,
+    )
+    assert gate["reason_code"] == "live_market_breadth_unavailable"
+    assert gate["status"] == "blocked"
+
+
+@pytest.mark.parametrize("market", ["KOSPI", "KOSDAQ"])
+def test_fx_fallback_keeps_genuine_market_risk_off_blocked(market) -> None:
+    snapshot = _fx_fallback_snapshot()
+    snapshot["markets"][market.lower()] = _ready_market(
+        market, "2026-12-11T09:10:00+09:00", advancers=200, unchanged=10, decliners=790,
+    )
+    checked = datetime(2026, 12, 11, 0, 10, tzinfo=UTC)
+    context = market_regime_context_from_market_snapshot(snapshot, fetched_at=checked)
+    payload = merge_live_market_regime_context({"market": market}, context)
+    item = SimpleNamespace(provider="kis", side="buy", asset_class="stock", symbol="005930",
+                           venue="KRX", risk_context={"market": market}, quantity_policy={})
+    gate, _ = evaluate_live_market_buy_authority_gate(
+        settings=Settings(runtime_mode="live"), item=item, live_payload=payload,
+        session_type="regular", evaluated_at=checked,
+    )
+    assert gate["status"] == "blocked"
+    assert gate["reason_code"] == "market_breadth_risk_off"
+
+
 def test_partial_snapshot_rejects_breadth_when_index_leg_is_not_ready() -> None:
     context = market_regime_context_from_market_snapshot(
         {

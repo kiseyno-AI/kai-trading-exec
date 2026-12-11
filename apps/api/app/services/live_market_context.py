@@ -612,6 +612,9 @@ def market_regime_context_from_market_snapshot(
 ) -> dict[str, object]:
     fetched = fetched_at or datetime.now(UTC)
     status = str(payload.get("status") or "unavailable").strip().lower()
+    # Daily FX fallback does not determine the freshness of KIS index evidence.
+    if status in {"ready", "stale"} and payload.get("stale_reason") == "koreaexim_date_fallback_applied":
+        status = "partial"
     context: dict[str, object] = {
         "market_context_status": status,
         "market_context_as_of": payload.get("as_of"),
@@ -801,6 +804,8 @@ def merge_live_market_regime_context(
         combined_regime.pop("market_breadth", None)
         return merged
 
+    if live_status in _AUTHORITATIVE_MARKET_CONTEXT_STATUSES:
+        merged.pop("market_context_stale_reason", None)
     selected_breadth = _select_market_breadth(
         base_context=merged,
         live_context=live_context,

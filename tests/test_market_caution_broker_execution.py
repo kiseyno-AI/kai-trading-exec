@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
@@ -106,6 +107,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     )
     monkeypatch.setattr(core_quantity, "utc_now", lambda: now)
     monkeypatch.setattr(monitoring, "datetime", Clock)
+    monkeypatch.setattr(monitoring, "time", SimpleNamespace(monotonic=lambda: 0.0))
     if final_evidence == 'normalized_rest_book':
         from app.broker import kis
 

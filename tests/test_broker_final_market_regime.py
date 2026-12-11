@@ -137,11 +137,13 @@ def test_caution_watch_opt_in_preserves_legacy_next_open_policy(monkeypatch, ena
 
 
 @pytest.mark.parametrize("identity", ["top", "nested", "conflicting", "unknown"])
-def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadth(monkeypatch, identity) -> None:
+@pytest.mark.parametrize("fx_case", ["none", "stale", "cached", "severe"])
+def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadth(monkeypatch, identity, fx_case) -> None:
     observed_at = "2026-11-05T00:59:30+00:00"
     buckets = {
-        "upper_limit_count": 0, "advancers": 650, "unchanged": 25,
-        "decliners": 230, "lower_limit_count": 0,
+        "upper_limit_count": 0, "advancers": 200 if fx_case == "severe" else 650,
+        "unchanged": 25, "decliners": 680 if fx_case == "severe" else 230,
+        "lower_limit_count": 0,
     }
     payload = {
         "status": "ready", "as_of": observed_at, "missing_fields": [],
@@ -169,6 +171,19 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
             },
         }},
     }
+    if fx_case != "none":
+        payload.update({
+            "status": "stale",
+            "stale_reason": "koreaexim_date_fallback_applied",
+            "usd_krw": {
+                "status": "stale", "fallback_applied": True,
+                "effective_date": "20261104", "rate": 1400,
+            },
+        })
+        payload["legs"].update({
+            "flow": {"status": "ready"},
+            "fx": {"status": "cached" if fx_case == "cached" else "stale"},
+        })
     if identity != "unknown":
         payload["markets"]["kosdaq"] = deepcopy(payload["markets"]["kospi"])
         payload["markets"]["kosdaq"]["label"] = "KOSDAQ"
@@ -209,7 +224,12 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
         assert result[0] == "market_regime_final_evidence_unavailable"
         assert result[1] == "final broker boundary cannot prove current breadth for the target KRX market"
         return
-    assert result is None
+    if fx_case == "severe":
+        assert result[0] == "market_regime_final_boundary_changed"
+        assert result[2]["reason_code"] == "market_breadth_risk_off"
+        assert result[2]["posture"] == "risk_off"
+    else:
+        assert result is None
     expired = broker_orders._evaluate_final_market_regime_boundary(
         **common, evaluated_at=CHECKED_AT + timedelta(seconds=361),
     )
