@@ -264,7 +264,9 @@ def test_dynamic_market_and_core_authority_reasons_are_transient_buy_fences() ->
         "core_buy_authority_superseded",
     ):
         assert is_transient_market_buy_filter_reason(reason)
+        assert _watch_buy_approval_reason_is_transient(reason)
     assert not is_transient_market_buy_filter_reason("execution_plan_item_state_changed")
+    assert not _watch_buy_approval_reason_is_transient("execution_plan_item_state_changed")
 
 
 def test_live_regime_downsize_reasons_remain_retryable_watch_blocks() -> None:
