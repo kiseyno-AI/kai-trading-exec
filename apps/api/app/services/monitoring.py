@@ -156,6 +156,7 @@ from app.services.monitoring_price_source import (
 )
 from app.services.runtime_controls import (
     ensure_runtime_control_state,
+    is_transient_market_buy_filter_reason,
     market_scoped_automated_buy_submission_block_reason,
 )
 from app.services.trading_sessions import (
@@ -321,7 +322,8 @@ BLOCKED_WATCH_BUY_APPROVAL_REASONS = frozenset(
 def _watch_buy_approval_reason_is_transient(reason: object) -> bool:
     normalized = str(reason or "").strip()
     return bool(
-        normalized in BLOCKED_WATCH_BUY_APPROVAL_REASONS
+        is_transient_market_buy_filter_reason(normalized)
+        or normalized in BLOCKED_WATCH_BUY_APPROVAL_REASONS
         or normalized in RETRYABLE_WATCH_BUY_APPROVAL_REASONS
         or normalized.startswith("market_breadth_stale")
         or normalized.startswith("market_regime_")
