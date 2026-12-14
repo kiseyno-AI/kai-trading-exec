@@ -64,6 +64,7 @@ from app.services.exec_agent_approval import (
 )
 from app.services.json_compaction import compact_json_object, json_payload_hash
 from app.services.plan_item_identity import plan_item_origin_matches, plan_item_entry_family_key, rule_origin_for_plan_item
+from app.services.runtime_controls import is_transient_market_buy_filter_reason
 
 
 ENTRY_INTENTS = frozenset({"next_open_buy", "intraday_watch_buy"})
@@ -2503,6 +2504,38 @@ def _core_v4_terminal_decision(
                 "reason_family": "short_term_exec_agent",
                 "rejection_disposition": "terminal",
                 "reason": reason,
+            }
+
+    event = risk_context.get("last_monitoring_event")
+    reason = event.get("reason") if isinstance(event, dict) else None
+    recorded_at = event.get("recorded_at") if isinstance(event, dict) else None
+    if (
+        item.status == "watch_buy_rejected"
+        and item.side == "buy"
+        and item.intent == "intraday_watch_buy"
+        and isinstance(event, dict)
+        and event.get("event") == "watch_buy_rejected"
+        and isinstance(reason, str)
+        and reason.startswith("core_buy_authority_")
+        and is_transient_market_buy_filter_reason(reason)
+        and isinstance(recorded_at, str)
+    ):
+        try:
+            parsed_at = datetime.fromisoformat(recorded_at.replace("Z", "+00:00"))
+        except ValueError:
+            parsed_at = None
+        if parsed_at is not None and parsed_at.tzinfo is not None and parsed_at.utcoffset() is not None:
+            # Diagnose the legacy terminal state without granting new authority.
+            return {
+                "action": "defer",
+                "decision": "deferred",
+                "reason_code": reason,
+                "reason_family": "core_buy_authority",
+                "rejection_disposition": "defer",
+                "reason": event.get("message") if isinstance(event.get("message"), str) else reason,
+                "source": "persisted_monitoring_event",
+                "event": event["event"],
+                "recorded_at": recorded_at,
             }
 
     if item.status in CORE_V4_TERMINAL_CANCELLED_STATUSES:

@@ -4594,6 +4594,147 @@ def test_v4_readback_keeps_immutable_acks_visible_for_quarantined_current_state(
     engine.dispose()
 
 
+def _transient_core_watch_event() -> dict[str, object]:
+    return {
+        "event": "watch_buy_rejected",
+        "reason": "core_buy_authority_superseded",
+        "message": "automated buy submission is blocked by runtime safety controls",
+        "recorded_at": "2026-12-14T01:46:45.067638+00:00",
+    }
+
+
+def _legacy_watch_rejection_readback(
+    *, event: object, status="watch_buy_rejected", intent="intraday_watch_buy",
+    side="buy", terminal_source=None,
+) -> dict[str, object]:
+    app, engine = _build_test_app()
+    try:
+        client = TestClient(app)
+        payload = _plan_payload(plan_id="core-v4-legacy-transient-watch-readback")
+        if intent == "intraday_watch_buy":
+            payload["items"][0].update(
+                intent=intent, trigger_price="70000", limit_price="71000",
+            )
+            payload["items"][1]["trigger_price"] = "76000"
+            payload["items"][2]["trigger_price"] = "69000"
+        _refresh_material_fingerprint(payload)
+        created = client.post("/v4/execution-plans", json=payload)
+        assert created.status_code == 201, created.json()
+
+        with app.state.db_session_factory() as db:
+            plan = db.scalar(select(ExecutionPlan).options(selectinload(ExecutionPlan.items)))
+            item = next(row for row in plan.items if row.side == side)
+            item.status = status
+            risk = {**item.risk_context, "last_monitoring_event": event}
+            terminal_decision = {
+                "action": "reject", "decision": "rejected",
+                "reason_code": "permanent_strategy_rejection",
+                "rejection_disposition": "terminal", "reason": "original terminal decision",
+            }
+            if terminal_source == "quantity_policy":
+                item.quantity_policy = {**item.quantity_policy, "exec_agent_decision": terminal_decision}
+            elif terminal_source == "trigger_interaction":
+                risk["last_trigger_time_exec_agent_interaction"] = {"decision": terminal_decision}
+            elif terminal_source == "risk_context":
+                risk["exec_agent_decision"] = terminal_decision
+            item.risk_context = risk
+            db.commit()
+            item_id = item.id
+            before = (item.status, deepcopy(item.risk_context), deepcopy(item.quantity_policy), item.updated_at)
+            counts_before = tuple(db.scalar(select(func.count()).select_from(model)) for model in (
+                BrokerOrder, ExecutionJob, ExecutionPlanItemAudit,
+            ))
+
+        response = client.get("/v4/execution-plans", params={"external_plan_id": payload["plan_id"]})
+        assert response.status_code == 200, response.json()
+        state = next(row for row in response.json()[0]["item_states"] if row["execution_plan_item_id"] == item_id)
+        with app.state.db_session_factory() as db:
+            item = db.get(ExecutionPlanItem, item_id)
+            assert (item.status, item.risk_context, item.quantity_policy, item.updated_at) == before
+            assert tuple(db.scalar(select(func.count()).select_from(model)) for model in (
+                BrokerOrder, ExecutionJob, ExecutionPlanItemAudit,
+            )) == counts_before
+        return state
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("reason", [
+    "core_buy_authority_missing", "core_buy_authority_projection_pending",
+    "core_buy_authority_blocked", "core_buy_authority_unavailable",
+    "core_buy_authority_stale", "core_buy_authority_superseded",
+])
+def test_v4_readback_preserves_transient_core_watch_rejection_reason_without_rearming(reason):
+    event = {**_transient_core_watch_event(), "reason": reason}
+    state = _legacy_watch_rejection_readback(event=event)
+
+    assert state["status"] == "watch_buy_rejected"
+    assert state["terminal"] is True
+    assert state["decision"] == {
+        "action": "defer", "decision": "deferred", "reason_code": reason,
+        "reason_family": "core_buy_authority", "rejection_disposition": "defer",
+        "reason": event["message"], "source": "persisted_monitoring_event",
+        "event": "watch_buy_rejected", "recorded_at": event["recorded_at"],
+    }
+
+
+@pytest.mark.parametrize("drift", [
+    "missing", "not_object", "wrong_event", "missing_reason", "unknown_core_reason",
+    "non_core_transient", "permanent_reason", "missing_time", "malformed_time",
+    "naive_time", "wrong_intent", "wrong_side", "revoked", "quarantined",
+])
+def test_v4_readback_does_not_infer_recovery_from_unproven_watch_events(drift):
+    event = _transient_core_watch_event()
+    kwargs = {}
+    if drift == "missing":
+        event = None
+    elif drift == "not_object":
+        event = []
+    elif drift == "wrong_event":
+        event["event"] = "watch_buy_triggered"
+    elif drift == "missing_reason":
+        event.pop("reason")
+    elif drift == "unknown_core_reason":
+        event["reason"] = "core_buy_authority_unknown"
+    elif drift == "non_core_transient":
+        event["reason"] = "paused"
+    elif drift == "permanent_reason":
+        event["reason"] = "execution_plan_item_state_changed"
+    elif drift == "missing_time":
+        event.pop("recorded_at")
+    elif drift == "malformed_time":
+        event["recorded_at"] = "not-a-timestamp"
+    elif drift == "naive_time":
+        event["recorded_at"] = "2026-12-14T01:46:45"
+    elif drift == "wrong_intent":
+        kwargs["intent"] = "next_open_buy"
+    elif drift == "wrong_side":
+        kwargs["side"] = "sell"
+    elif drift == "revoked":
+        kwargs["status"] = "revoked"
+    elif drift == "quarantined":
+        kwargs["status"] = "contract_quarantined"
+    state = _legacy_watch_rejection_readback(event=event, **kwargs)
+
+    assert state["status"] == kwargs.get("status", "watch_buy_rejected")
+    assert state["terminal"] is True
+    assert state["decision"]["rejection_disposition"] == "terminal"
+    assert state["decision"].get("source") != "persisted_monitoring_event"
+
+
+@pytest.mark.parametrize("terminal_source", ["quantity_policy", "trigger_interaction", "risk_context"])
+def test_v4_readback_keeps_real_terminal_decisions_ahead_of_transient_watch_diagnostics(terminal_source):
+    state = _legacy_watch_rejection_readback(
+        event=_transient_core_watch_event(), terminal_source=terminal_source,
+    )
+
+    assert state["terminal"] is True
+    assert state["decision"]["action"] == "reject"
+    assert state["decision"]["rejection_disposition"] == "terminal"
+    assert state["decision"].get("source") != "persisted_monitoring_event"
+    assert state["decision"]["reason"] == "original terminal decision"
+
+
 def test_v4_readback_paginates_with_bounded_query_parameters() -> None:
     app, engine = _build_test_app()
     client = TestClient(app)
