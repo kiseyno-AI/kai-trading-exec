@@ -94,6 +94,12 @@ zero anchor. Missing or invalid anchors, duplicate/gapped timestamps, regressing
 totals, non-finite values and mixed sessions leave the recent value unknown.
 Preserve original provider timestamps; receipt time is not a replacement.
 
+Live and paper evaluation clocks restart from current UTC after entering the
+serialized order stage, then include subsequent monotonic elapsed time. Time
+spent waiting before that stage cannot make a newly collected account snapshot
+look future-dated. Logical trigger/audit times, provider timestamps and all
+existing freshness limits remain unchanged; mock runs retain their supplied clock.
+
 Use one response's `output2` sequence. `output1` summary totals can refer to a
 later time than a requested historical sequence and must not be mixed into its
 window. This parsing reuses the existing request and adds no per-tick REST call.

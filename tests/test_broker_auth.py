@@ -9215,7 +9215,10 @@ def _build_blocked_next_open_recovery_scenario(
     return app, engine, broker_adapter, item_id, job_id, blocked_at
 
 
-def test_drawdown_recovery_does_not_count_same_broker_snapshot_twice() -> None:
+def test_drawdown_recovery_does_not_count_same_broker_snapshot_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     app, engine, broker_adapter, item_id, _job_id, blocked_at = (
         _build_blocked_next_open_recovery_scenario(
             required_healthy_observations=2,
@@ -9325,6 +9328,7 @@ def test_drawdown_recovery_cooldown_does_not_resurrect_cancelled_job_item() -> N
 def test_execution_job_recovery_accepts_snapshot_after_slow_preflight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     app, engine, broker_adapter, item_id, _job_id, blocked_at = (
         _build_blocked_next_open_recovery_scenario(
             required_healthy_observations=2,
@@ -9394,6 +9398,7 @@ def test_drawdown_recovery_regression_resets_streak_and_restarts_cooldown(
     initial_dispatch_elapsed_seconds: int,
     monkeypatch,
 ) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     from itertools import chain, repeat
     from app.services import execution_jobs
 
@@ -9545,6 +9550,7 @@ def test_drawdown_recovery_never_releases_from_stale_or_incomplete_snapshot(
     preflight_elapsed_seconds: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     if preflight_elapsed_seconds:
         ticks = count(100.0, preflight_elapsed_seconds)
         monkeypatch.setattr(execution_jobs_service, 'monotonic', lambda: next(ticks))
@@ -24000,11 +24006,13 @@ def test_final_broker_command_is_durable_before_process_loss_at_broker_boundary(
     ids=["target-fell-below-trigger", "stop-recovered-above-trigger"],
 )
 def test_live_monitoring_sell_rechecks_executable_bid_after_position_reservation(
+    monkeypatch: pytest.MonkeyPatch,
     intent: str,
     initial_bid: Decimal,
     final_bid: Decimal,
     expected_reason: str,
 ) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     observed_at = datetime(2026, 9, 9, 1, 0, tzinfo=UTC)
     call_order: list[str] = []
 
@@ -24788,7 +24796,9 @@ def test_kis_us_buy_is_blocked_by_initial_same_account_otc_quarantine() -> None:
 
 def test_kis_us_buy_final_boundary_persists_new_otc_quarantine_fence(
     tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     app, engine, adapter, command, observed_at = _live_kis_us_next_open_order_case(
         case_name="late-otc-quarantine",
         database_url=f"sqlite:///{tmp_path / 'late-otc-quarantine.db'}",
@@ -24859,6 +24869,7 @@ def test_kis_us_buy_final_boundary_persists_new_otc_quarantine_fence(
 def test_kis_us_buy_nowait_conflict_persists_explicit_unavailable_fence(
     monkeypatch,
 ) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     app, engine, adapter, command, observed_at = _live_kis_us_next_open_order_case(
         case_name="otc-quarantine-lock-conflict"
     )
@@ -24958,7 +24969,10 @@ def test_live_sell_boundary_enforces_trigger_agent_valid_until(
     assert (failure[0] if failure is not None else None) == expected_reason
 
 
-def test_live_kis_us_held_stop_ignores_buy_only_otc_quarantine() -> None:
+def test_live_kis_us_held_stop_ignores_buy_only_otc_quarantine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     observed_at = datetime(2026, 9, 9, 14, 0, tzinfo=UTC)
     final_bid = Decimal("223.75")
 
@@ -25318,6 +25332,7 @@ def test_live_alpaca_automated_buy_fails_closed_without_final_quote_or_window(
     expected_reason: str,
     expected_item_status: str,
 ) -> None:
+    _use_historical_broker_boundary(monkeypatch)
     initial_reference_at = datetime(2026, 9, 9, 13, 34, 59, tzinfo=UTC)
     elapsed = {"seconds": 0.0}
 
@@ -31441,14 +31456,16 @@ def test_time_derived_buy_authority_is_rechecked_immediately_before_broker_call(
     initial_boundary_time = datetime.now(UTC)
     expired_boundary_time = initial_boundary_time + timedelta(seconds=61)
     boundary_clock_calls = 0
+    locked_authority_samples: list[tuple[int, datetime]] = []
+    original_core_reason = broker_orders_service.core_buy_authority_block_reason
     calls = 0
 
     def advancing_boundary_clock(**_kwargs: object) -> datetime:
         nonlocal boundary_clock_calls
         boundary_clock_calls += 1
-        # The first final reference and the pre-Core-lock check are fresh.
+        # The serialized-entry sample, final references and pre-Core-lock check are fresh.
         # Authority becomes stale only while the Core row lock is acquired.
-        if boundary_clock_calls < 5:
+        if boundary_clock_calls < 6:
             return initial_boundary_time
         return expired_boundary_time
 
@@ -31474,18 +31491,20 @@ def test_time_derived_buy_authority_is_rechecked_immediately_before_broker_call(
             "market_scoped_automated_buy_submission_block_reason",
             runtime_reason,
         )
-    else:
-
-        def core_reason(**kwargs: object) -> str | None:
-            nonlocal calls
+    def core_reason(**kwargs: object) -> str | None:
+        nonlocal calls
+        if kwargs.get("lock") is True:
+            locked_authority_samples.append((boundary_clock_calls, kwargs["now"]))
+        if authority == "core":
             calls += 1
             return block_reason if kwargs.get("now") == expired_boundary_time else None
+        return original_core_reason(**kwargs)
 
-        monkeypatch.setattr(
-            broker_orders_service,
-            "core_buy_authority_block_reason",
-            core_reason,
-        )
+    monkeypatch.setattr(
+        broker_orders_service,
+        "core_buy_authority_block_reason",
+        core_reason,
+    )
 
     with app.state.db_session_factory() as session:
         result = broker_orders_service.place_broker_order(
@@ -31508,7 +31527,8 @@ def test_time_derived_buy_authority_is_rechecked_immediately_before_broker_call(
             request_source="monitoring:intraday_target_stop_monitor",
         )
 
-    assert boundary_clock_calls == 5
+    assert boundary_clock_calls == 6
+    assert locked_authority_samples[-1] == (5, initial_boundary_time)
     assert calls >= 4
     assert result.status_code == 409, result.payload
     assert result.payload["block_reason"] == block_reason

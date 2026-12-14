@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.api.schemas.execution import PlaceOrderRequest
-from app.broker.base import BrokerAccountSnapshot, BrokerConfig, BrokerLiveMarketContext
+from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError, BrokerConfig, BrokerLiveMarketContext
 from app.broker.kis import KisBrokerAdapter
 from app.core.config import Settings
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlan, ExecutionPlanItem
@@ -205,6 +206,67 @@ def test_small_core_order_uses_observed_liquidity_instead_of_absolute_daily_floo
         assert audit["window_seconds"] == 600
         assert audit["max_age_seconds"] == 90
         json.dumps(audit, allow_nan=False)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("account_offset,quote_age,reason", [
+    (0, 15, None),
+    (-301, 15, "live_buy_liquidity_usage_unavailable"),
+    (6, 15, "live_buy_liquidity_usage_unavailable"),
+    (None, 15, "live_buy_liquidity_usage_unavailable"),
+    (0, 31, "live_buy_quote_stale"),
+])
+def test_serialization_wait_evaluates_evidence_on_the_live_clock(
+    tmp_path, monkeypatch, account_offset, quote_age, reason,
+):
+    clock = {"now": NOW}
+    snapshots = []
+    boundary_checked_at = broker_orders._final_buy_boundary_checked_at
+
+    def wait_before_serialized_submission(**fixture):
+        scope = broker_orders._serialized_order_intent_scope
+
+        @contextmanager
+        def delayed_scope(**kwargs):
+            with scope(**kwargs):
+                clock["now"] += timedelta(seconds=15)
+                yield
+
+        def current_account_snapshot(*_args, **_kwargs):
+            if account_offset is None and snapshots:
+                raise BrokerAdapterError("account snapshot unavailable")
+            snapshot = replace(
+                fixture["adapter"].account_snapshot,
+                observed_at=clock["now"] + timedelta(seconds=account_offset or 0),
+            )
+            snapshots.append(snapshot)
+            return snapshot
+
+        monkeypatch.setattr(broker_orders, "_serialized_order_intent_scope", delayed_scope)
+        monkeypatch.setattr(broker_orders, "_final_buy_boundary_checked_at", boundary_checked_at)
+        monkeypatch.setattr(fixture["adapter"], "get_account_snapshot", current_account_snapshot)
+
+    app, engine, adapter, http, result = _place(
+        tmp_path, monkeypatch, clock=clock, quote_age=quote_age,
+        before_call=wait_before_serialized_submission,
+    )
+    if reason is not None:
+        assert result.status_code == 409, result.payload
+        assert result.payload["block_reason"] == reason
+        assert adapter.order_calls == []
+        engine.dispose()
+        return
+    assert result.status_code == 201, result.payload
+    assert len(adapter.order_calls) == 1
+    assert adapter.order_calls[0].quantity == 24
+    assert adapter.order_calls[0].limit_price == PRICE
+    assert snapshots and all(snapshot.observed_at == NOW + timedelta(seconds=15) for snapshot in snapshots)
+    assert len(adapter.intraday_liquidity_calls) == len(http.get_calls) == 1
+    with app.state.db_session_factory() as db:
+        order = db.scalar(select(BrokerOrder).where(BrokerOrder.idempotency_key == "relative-order"))
+        audit = order.request_metadata["liquidity_policy"]
+        assert audit["status"] == "allowed"
+        assert audit["evaluated_at"] == (NOW + timedelta(seconds=15)).isoformat()
     engine.dispose()
 
 
