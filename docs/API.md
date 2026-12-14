@@ -1079,6 +1079,10 @@ remaining capacity and evaluation time. Missing evidence is unavailable;
 A monitoring `pending_final` result cannot authorize a broker submission.
 Minute evidence uses its separate configured maximum age (90 seconds initially);
 the executable quote limit remains unchanged (30 seconds by default).
+Live/paper final-evidence evaluation starts from current UTC after order
+serialization waits; later elapsed time is added monotonically. Caller trigger
+time remains audit data, and provider/account observation timestamps and their
+existing age/future-skew limits remain authoritative.
 The existing durable final-command commit stores preparation evidence marked
 `validation_stage=prepared_before_final_rechecks`. After lock reacquisition the
 remaining checks still run; a normal submitted result stores `final_pre_submit`.

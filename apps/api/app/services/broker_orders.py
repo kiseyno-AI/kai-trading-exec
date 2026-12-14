@@ -981,8 +981,9 @@ def _place_broker_order_serialized(
     submission_started = monotonic()
     logical_command = command
     observed_at = _normalize_utc_datetime(now or datetime.now(UTC))
-    snapshot_freshness_reference_at = _normalize_utc_datetime(
-        freshness_reference_at or observed_at
+    snapshot_freshness_reference_at = _final_buy_boundary_checked_at(
+        settings=settings,
+        requested_at=freshness_reference_at or observed_at,
     )
     existing = _load_order_by_idempotency_key(
         settings=settings,
