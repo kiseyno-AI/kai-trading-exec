@@ -654,7 +654,17 @@ Every plan object includes:
     active defer state, or durable trigger-time/short-term decision record.
     A terminal non-success status always wins over an older approval or defer;
     when no more specific durable rejection exists, `reason_code` is the
-    current item status. Only nonterminal items expose an active defer.
+    current item status. Nonterminal items may expose an active defer.
+
+A legacy `watch_buy_rejected` BUY watch may also report a deferred decision
+when its exact persisted rejection event records one of the known transient
+Core buy-authority reasons. This diagnostic projection adds
+`decision.source=persisted_monitoring_event`, `decision.event=watch_buy_rejected`
+and the original timezone-aware `decision.recorded_at`; its reason family is
+`core_buy_authority`. The stored `status` and `terminal` flag remain unchanged.
+Permanent agent rejections take precedence. The GET performs no rearming or
+order mutation: Core must validate the original accepted contract and renew
+quantity through the existing revision/ACK path before Exec can resume.
 
 The current terminal taxonomy is:
 
