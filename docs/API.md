@@ -819,6 +819,13 @@ independent items. Exact replay of an accepted revision is unchanged even after
 expiry; a lost response therefore does not require a new target. Revision writes
 use durable compare-and-swap plus an audit proof bound to the original plan.
 
+Monitoring context writes merge their local changes atomically with current
+stored context, preserving a newer revision and its audit proof. Normal
+reconciliation may restore a lost older proof from the unique latest accepted
+server audit for a valid current-session quarantined plan. That marker-only
+repair preserves manual review, quantity and execution state; it never rearms a
+trigger or grants new BUY authority.
+
 A reduction preserves all fills. Excess open BUY orders produce
 `reduction_deferred_open_orders`: a durable `core_quantity_reduction` job in the
 existing independent dispatch worker reconciles, requests cancellation of the remaining BUY,

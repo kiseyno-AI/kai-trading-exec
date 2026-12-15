@@ -1317,6 +1317,39 @@ def reconcile_unproven_legacy_core_buy_authority(
     settings: Settings | None = None,
 ) -> int:
     """Quarantine persisted pre-v4 Core entries before the due-job query."""
+    from app.services.core_quantity import (
+        repair_core_quantity_revision_bindings,
+        utc_now,
+    )
+
+    repair_now = utc_now()
+    failed_quantity_plans = select(ExecutionPlanItem.execution_plan_id).where(
+        ExecutionPlanItem.side == "buy",
+        ExecutionPlanItem.intent == "intraday_watch_buy",
+        ExecutionPlanItem.quantity_policy["type"].as_string() == "core_sized",
+        ExecutionPlanItem.status.in_({"manual_review_required", "contract_quarantined"}),
+    )
+    repair_candidates = db.scalars(
+        select(ExecutionPlan)
+        .where(
+            ExecutionPlan.id.in_(failed_quantity_plans),
+            ExecutionPlan.source == "kai-trading-core",
+            ExecutionPlan.mode == runtime_mode,
+            ExecutionPlan.market_date == repair_now.astimezone(ZoneInfo("Asia/Seoul")).date(),
+        )
+        .order_by(ExecutionPlan.id)
+        .with_for_update()
+        .options(selectinload(ExecutionPlan.items))
+    ).all()
+    repaired = set()
+    for plan in repair_candidates:
+        repaired.update(repair_core_quantity_revision_bindings(db=db, plan=plan, now=repair_now))
+    if repaired:
+        # Restore only server-audited proof, never a quarantined execution state.
+        db.commit()
+    elif repair_candidates:
+        db.rollback()
+
     recovered = _recover_server_liquidity_evidence_quarantines(
         db=db,
         runtime_mode=runtime_mode,

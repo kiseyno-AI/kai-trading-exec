@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
-from functools import partial
+from functools import partial, wraps
 from hashlib import sha256
 import hmac
 import json
@@ -16,10 +16,12 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, distinct, func, or_, select, tuple_, update
+from sqlalchemy import Text, and_, case, cast, distinct, event, func, literal, or_, select, tuple_, update
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Session, load_only, selectinload, sessionmaker
 from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.schemas.execution import (
     MonitoringEvaluationRequest,
@@ -1335,6 +1337,120 @@ def _sell_monitor_route_key(
     item: ExecutionPlanItem,
 ) -> tuple[str, str, str, str] | None:
     return plan_item_inventory_scope_key(item)
+
+
+_MONITORING_MERGED_ITEMS_KEY = "monitoring_core_quantity_merged_items"
+
+
+def _monitoring_context_delta_expression(
+    *,
+    db: Session,
+    changed: dict[str, object],
+    removed: list[str],
+) -> ColumnElement:
+    column = ExecutionPlanItem.risk_context
+    if db.get_bind().dialect.name == "postgresql":
+        expression = func.coalesce(cast(column, JSONB), literal({}, type_=JSONB))
+        if removed:
+            expression = expression.op("-")(literal(removed, type_=ARRAY(Text)))
+        return cast(expression.op("||")(literal(changed, type_=JSONB)), column.type)
+    expression = func.coalesce(column, "{}")
+    if removed:
+        expression = func.json_remove(
+            expression, *("$." + json.dumps(key) for key in removed),
+        )
+    if changed:
+        arguments: list[object] = []
+        for key, value in changed.items():
+            arguments.extend(("$." + json.dumps(key), func.json(json.dumps(value))))
+        expression = func.json_set(expression, *arguments)
+    return expression
+
+
+def _merge_monitoring_core_quantity_writes(
+    db: Session,
+    _flush_context: object,
+    _instances: object,
+) -> None:
+    for item in list(db.dirty):
+        if not isinstance(item, ExecutionPlanItem):
+            continue
+        state = sa_inspect(item)
+        policy = _attribute_value_before_local_changes(
+            state.attrs.quantity_policy.history, fallback=item.quantity_policy,
+        )
+        if not isinstance(policy, dict) or policy.get("type") != "core_sized":
+            continue
+        merged = False
+        history = state.attrs.risk_context.history
+        if history.has_changes() and history.added and isinstance(history.added[0], dict):
+            current = history.added[0]
+            previous = history.deleted[0] if history.deleted and isinstance(history.deleted[0], dict) else {}
+            # Merge at UPDATE time: an unchanged old quantity proof must never
+            # overwrite a revision accepted after this monitor loaded the item.
+            item.risk_context = _monitoring_context_delta_expression(
+                db=db,
+                changed={key: value for key, value in current.items() if key not in previous or previous[key] != value},
+                removed=[key for key in previous if key not in current],
+            )
+            merged = True
+        same_revision = ExecutionPlanItem.quantity_policy["revision"].as_integer() == policy.get("revision")
+        status_history = state.attrs.status.history
+        if status_history.has_changes() and status_history.deleted:
+            item.status = case(
+                (and_(ExecutionPlanItem.status == status_history.deleted[0], same_revision), item.status),
+                else_=ExecutionPlanItem.status,
+            )
+            merged = True
+        if state.attrs.quantity_policy.history.has_changes():
+            item.quantity_policy = case(
+                (same_revision, literal(item.quantity_policy, type_=ExecutionPlanItem.quantity_policy.type)),
+                else_=ExecutionPlanItem.quantity_policy,
+            )
+            merged = True
+        if merged:
+            db.info.setdefault(_MONITORING_MERGED_ITEMS_KEY, {})[item.id] = item
+
+
+def _refresh_merged_monitoring_items(db: Session, _flush_context: object) -> None:
+    items = db.info.pop(_MONITORING_MERGED_ITEMS_KEY, {})
+    if not items:
+        return
+    # SQL expressions expire ORM attributes; reload once so later events in
+    # this cycle see the merged context and its matching quantity policy.
+    with db.no_autoflush:
+        rows = db.execute(
+            select(
+                ExecutionPlanItem.id,
+                ExecutionPlanItem.status,
+                ExecutionPlanItem.risk_context,
+                ExecutionPlanItem.quantity_policy,
+            ).where(ExecutionPlanItem.id.in_(items))
+        ).all()
+    for row in rows:
+        item = items[row.id]
+        for attribute in ("status", "risk_context", "quantity_policy"):
+            set_committed_value(item, attribute, getattr(row, attribute))
+
+
+def _preserve_monitoring_core_quantity_writes(
+    evaluate: Callable[..., EvaluateMonitoringResult],
+) -> Callable[..., EvaluateMonitoringResult]:
+    @wraps(evaluate)
+    def guarded(*, db: Session, **kwargs: object) -> EvaluateMonitoringResult:
+        installed = not event.contains(db, "before_flush", _merge_monitoring_core_quantity_writes)
+        if installed:
+            event.listen(db, "before_flush", _merge_monitoring_core_quantity_writes)
+            event.listen(db, "after_flush_postexec", _refresh_merged_monitoring_items)
+        try:
+            return evaluate(db=db, **kwargs)
+        finally:
+            if installed:
+                event.remove(db, "before_flush", _merge_monitoring_core_quantity_writes)
+                event.remove(db, "after_flush_postexec", _refresh_merged_monitoring_items)
+                db.info.pop(_MONITORING_MERGED_ITEMS_KEY, None)
+
+    return guarded
 
 
 def evaluate_monitoring(
@@ -2926,6 +3042,7 @@ def expire_known_flat_pending_sell_monitors(
     return len(candidates)
 
 
+@_preserve_monitoring_core_quantity_writes
 def _evaluate_monitoring_cycle(
     *,
     settings: Settings,

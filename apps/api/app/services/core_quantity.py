@@ -19,6 +19,7 @@ from app.services.plan_item_identity import plan_item_origin_matches, rule_origi
 
 REVISION_EVENT = "core_quantity_revision"
 REVISION_BINDING_KEY = "_core_quantity_revision"
+REVISION_BINDING_REPAIR_EVENT = "core_quantity_revision_binding_repaired"
 KST = ZoneInfo("Asia/Seoul")
 LIQUIDITY_EVIDENCE_KEY = 'exec_trigger_time_liquidity_evidence_v1'
 RULE_ENTRY_CLOSED_KEY = '_rule_entry_closed'
@@ -124,6 +125,113 @@ def core_quantity_policy_matches(*, raw_policy: dict, item: ExecutionPlanItem) -
         }
         and binding.get('policy_sha256') == json_payload_hash(current_policy)
     )
+
+
+def repair_core_quantity_revision_bindings(*, db: Session, plan: ExecutionPlan, now: datetime) -> set[str]:
+    """Restore exact server-audited markers without changing execution authority.
+
+    The caller owns the transaction and any separate exposure/lifecycle checks.
+    """
+    from app.services.core_handoff_v4 import _persisted_core_plan_intake_ack, persisted_core_plan_contract_ack
+
+    if now.tzinfo is None:
+        return set()
+    with db.no_autoflush:
+        db.refresh(plan, with_for_update=True)
+        if (
+            plan.source != 'kai-trading-core'
+            or plan.status not in {'manual_review_required', 'contract_quarantined'}
+            or not isinstance(plan.raw_payload, dict)
+            or plan.market_date != now.astimezone(KST).date()
+            or now.astimezone(KST).time() >= time(15, 30)
+            or plan.raw_payload.get('origin_type') == 'rule'
+        ):
+            return set()
+        items = db.scalars(select(ExecutionPlanItem).where(
+            ExecutionPlanItem.execution_plan_id == plan.id,
+        ).order_by(ExecutionPlanItem.plan_item_index).with_for_update(
+            of=ExecutionPlanItem,
+        ).execution_options(populate_existing=True)).all()
+        if _persisted_core_plan_intake_ack(plan) is None:
+            return set()
+        raw_items = {row['core_item_key']: row for row in plan.raw_payload['items']}
+        repairs = []
+        for item in items:
+            raw_policy = raw_items.get(item.source_plan_item_id, {}).get('quantity_policy')
+            if not isinstance(raw_policy, dict) or not is_core_sized(item.quantity_policy):
+                continue
+            if core_quantity_policy_matches(raw_policy=raw_policy, item=item):
+                continue
+            if item.side != 'buy' or item.intent != 'intraday_watch_buy' or item.status not in {
+                'manual_review_required', 'contract_quarantined',
+            }:
+                return set()
+            policy = dict(item.quantity_policy)
+            policy.pop(LIQUIDITY_EVIDENCE_KEY, None)
+            try:
+                current = CoreSizedQuantityPolicy.model_validate(policy)
+                original = CoreSizedQuantityPolicy.model_validate(raw_policy)
+            except ValidationError:
+                return set()
+            if (
+                current.revision <= original.revision
+                or current.calculated_at > now or current.valid_until <= now
+                or current.valid_until.astimezone(KST).date() != plan.market_date
+                or current.valid_until.astimezone(KST).time() > time(15, 30)
+            ):
+                return set()
+            audits = db.scalars(select(ExecutionPlanItemAudit).where(
+                ExecutionPlanItemAudit.execution_plan_item_id == item.id,
+                ExecutionPlanItemAudit.event_type == REVISION_EVENT,
+                ExecutionPlanItemAudit.source == 'core_quantity',
+            ).with_for_update()).all()
+            revisions = []
+            for audit in audits:
+                payload = audit.payload if isinstance(audit.payload, dict) else {}
+                try:
+                    audited = CoreSizedQuantityPolicy.model_validate(payload.get('quantity_policy'))
+                except ValidationError:
+                    return set()
+                if set(payload) != {'original_policy_sha256', 'quantity_policy'} or (
+                    payload['original_policy_sha256'] != json_payload_hash(raw_policy)
+                ):
+                    return set()
+                revisions.append((audit, audited))
+            newest = max((revision.revision for _audit, revision in revisions), default=0)
+            matching = [audit for audit, revision in revisions if revision.revision == newest]
+            if newest != current.revision or len(matching) != 1 or matching[0].payload['quantity_policy'] != policy:
+                return set()
+            audit = matching[0]
+            if audit.summary != {'revision': current.revision, 'target_quantity': current.target_quantity}:
+                return set()
+            risk = dict(item.risk_context or {})
+            prior = risk.get(REVISION_BINDING_KEY)
+            if prior is not None:
+                previous = next(((record, revision) for record, revision in revisions
+                                 if isinstance(prior, dict) and record.id == prior.get('audit_id')), None)
+                if (
+                    previous is None or previous[1].revision >= current.revision
+                    or prior.get('policy_sha256') != json_payload_hash(previous[0].payload['quantity_policy'])
+                ):
+                    return set()
+            marker = {'audit_id': audit.id, 'policy_sha256': json_payload_hash(policy)}
+            repairs.append((item, risk, marker, current.revision))
+        if not repairs:
+            return set()
+        for item, risk, marker, _revision in repairs:
+            item.risk_context = {**risk, REVISION_BINDING_KEY: marker}
+        if persisted_core_plan_contract_ack(plan) is None:
+            for item, risk, _marker, _revision in repairs:
+                item.risk_context = risk
+            return set()
+        for item, risk, marker, revision in repairs:
+            db.add(ExecutionPlanItemAudit(
+                id=new_id(), execution_plan_item_id=item.id,
+                event_type=REVISION_BINDING_REPAIR_EVENT, source='core_quantity', occurred_at=now,
+                summary={'revision': revision, 'status_preserved': True},
+                payload={'revision_audit_id': marker['audit_id'], 'prior_binding': risk.get(REVISION_BINDING_KEY)},
+            ))
+        return {item.id for item, _risk, _marker, _revision in repairs}
 
 
 def _entry_family_exit_started(*, db: Session, item: ExecutionPlanItem) -> bool:
