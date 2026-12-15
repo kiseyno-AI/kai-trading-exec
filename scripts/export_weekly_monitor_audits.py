@@ -92,7 +92,7 @@ def generate_weekly_monitor_audits(db: Session, *, week_start: date) -> dict:
         )
         .limit(MAX_EVENTS + 1)
     )
-    groups = {}
+    groups: dict[tuple[date, str, str, str, str, str], dict] = {}
     for index, event in enumerate(db.execute(statement), 1):
         if index > MAX_EVENTS:
             raise ValueError("weekly audit event limit exceeded")
