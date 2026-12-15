@@ -859,7 +859,8 @@ def _project_scope(
                 projection_candidate,
             )
             .order_by(ExecutionPlanItem.id)
-            .with_for_update()
+            # Recovery and revocation lock parents before their child items.
+            .with_for_update(of=ExecutionPlanItem)
         ).all()
     )
     matching = [item for item in items if _item_matches_scope(settings=settings, item=item)]
