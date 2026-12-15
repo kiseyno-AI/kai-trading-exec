@@ -125,6 +125,13 @@ The event is `core_quantity_revision_binding_repaired`. Monitoring cannot delete
 or replace that server-owned marker. Repair maintenance uses a fresh transaction,
 defers caller-owned work, and skips already-proven bindings before row locking.
 
+Legacy BUY quarantine reads a committed position snapshot only to choose between
+`contract_quarantined` and `manual_review_required`. Both revoke entry jobs and
+preserve protective SELL items. This classification must not request position
+row locks while holding item rows: quantity/exposure maintenance reserves the
+position table before locking items. Exposure checks that may restore authority
+or retire exits retain their default position locks and serialization.
+
 Before enabling US new buys, verify that every non-zero holding has a finite,
 non-negative broker valuation or the deterministic average-price, quantity, and
 unrealized-P/L proof, and that every open buy has a known positive-price

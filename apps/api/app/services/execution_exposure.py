@@ -85,6 +85,7 @@ def item_has_external_possible_exposure(
     plan: ExecutionPlan,
     item: ExecutionPlanItem,
     settings: Settings | None,
+    lock_positions: bool = True,
 ) -> bool:
     """Detect broker truth that may not yet be linked to this plan item."""
     provider = str(item.provider or "").strip().lower()
@@ -145,16 +146,17 @@ def item_has_external_possible_exposure(
         ) is not None:
             return True
 
-    positions = db.scalars(
-        select(ExecutionPosition).where(
-            ExecutionPosition.mode == plan.mode,
-            ExecutionPosition.symbol == item.symbol,
-            or_(
-                ExecutionPosition.quantity != 0,
-                ExecutionPosition.base_quantity != 0,
-            ),
-        ).with_for_update()
-    ).all()
+    position_query = select(ExecutionPosition).where(
+        ExecutionPosition.mode == plan.mode,
+        ExecutionPosition.symbol == item.symbol,
+        or_(
+            ExecutionPosition.quantity != 0,
+            ExecutionPosition.base_quantity != 0,
+        ),
+    )
+    if lock_positions:
+        position_query = position_query.with_for_update()
+    positions = db.scalars(position_query).all()
     if not positions:
         return False
     expected_account_scope = _expected_item_position_account_scope(
