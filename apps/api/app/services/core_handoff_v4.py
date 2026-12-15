@@ -1329,18 +1329,20 @@ def reconcile_unproven_legacy_core_buy_authority(
         ExecutionPlanItem.quantity_policy["type"].as_string() == "core_sized",
         ExecutionPlanItem.status.in_({"manual_review_required", "contract_quarantined"}),
     )
-    repair_candidates = db.scalars(
-        select(ExecutionPlan)
-        .where(
-            ExecutionPlan.id.in_(failed_quantity_plans),
-            ExecutionPlan.source == "kai-trading-core",
-            ExecutionPlan.mode == runtime_mode,
-            ExecutionPlan.market_date == repair_now.astimezone(ZoneInfo("Asia/Seoul")).date(),
-        )
-        .order_by(ExecutionPlan.id)
-        .with_for_update()
-        .options(selectinload(ExecutionPlan.items))
-    ).all()
+    repair_candidates = []
+    # Maintenance owns its transaction; defer it rather than consume caller work.
+    if not db.in_transaction():
+        repair_candidates = db.scalars(
+            select(ExecutionPlan)
+            .where(
+                ExecutionPlan.id.in_(failed_quantity_plans),
+                ExecutionPlan.source == "kai-trading-core",
+                ExecutionPlan.mode == runtime_mode,
+                ExecutionPlan.market_date == repair_now.astimezone(ZoneInfo("Asia/Seoul")).date(),
+            )
+            .order_by(ExecutionPlan.id)
+            .options(selectinload(ExecutionPlan.items))
+        ).all()
     repaired = set()
     for plan in repair_candidates:
         repaired.update(repair_core_quantity_revision_bindings(db=db, plan=plan, now=repair_now))

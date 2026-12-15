@@ -1372,6 +1372,8 @@ def _merge_monitoring_core_quantity_writes(
     _flush_context: object,
     _instances: object,
 ) -> None:
+    from app.services.core_quantity import REVISION_BINDING_KEY
+
     for item in list(db.dirty):
         if not isinstance(item, ExecutionPlanItem):
             continue
@@ -1388,10 +1390,11 @@ def _merge_monitoring_core_quantity_writes(
             previous = history.deleted[0] if history.deleted and isinstance(history.deleted[0], dict) else {}
             # Merge at UPDATE time: an unchanged old quantity proof must never
             # overwrite a revision accepted after this monitor loaded the item.
+            # Only the quantity handler may replace or remove its proof marker.
             item.risk_context = _monitoring_context_delta_expression(
                 db=db,
-                changed={key: value for key, value in current.items() if key not in previous or previous[key] != value},
-                removed=[key for key in previous if key not in current],
+                changed={key: value for key, value in current.items() if key != REVISION_BINDING_KEY and (key not in previous or previous[key] != value)},
+                removed=[key for key in previous if key != REVISION_BINDING_KEY and key not in current],
             )
             merged = True
         same_revision = ExecutionPlanItem.quantity_policy["revision"].as_integer() == policy.get("revision")

@@ -52,8 +52,9 @@ def quantity_context_database():
 
 
 @pytest.mark.parametrize("concurrent_revocation", [False, True])
+@pytest.mark.parametrize("marker_mutation", ["none", "remove", "replace"])
 def test_monitoring_event_flush_preserves_newer_zero_quantity_revision(
-    quantity_context_database, monkeypatch, concurrent_revocation,
+    quantity_context_database, monkeypatch, concurrent_revocation, marker_mutation,
 ):
     app, client = quantity_context_database
     now = datetime(2026, 9, 10, 2, tzinfo=UTC)
@@ -86,6 +87,13 @@ def test_monitoring_event_flush_preserves_newer_zero_quantity_revision(
         # The real monitor has already staged its JSON replacement, but has
         # not flushed it. Another real request accepts the next revision now.
         assert item.quantity_policy["revision"] == 2
+        if marker_mutation != "none":
+            staged = dict(item.risk_context)
+            if marker_mutation == "remove":
+                staged.pop(core_quantity.REVISION_BINDING_KEY)
+            else:
+                staged[core_quantity.REVISION_BINDING_KEY] = {"audit_id": "runtime-replacement"}
+            item.risk_context = staged
         response = client.post("/v4/execution-plans/quantities", json={"items": [newer]})
         assert response.status_code == 200, response.text
         assert response.json()["updated_count"] == 1, response.json()
@@ -137,6 +145,19 @@ def test_monitoring_event_flush_preserves_newer_zero_quantity_revision(
         assert core_handoff_v4.persisted_core_plan_contract_ack(item.plan) is not None
         assert item.risk_context["last_monitoring_event"]["event"] == "watch_buy_triggered_blocked"
         assert verify.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+    if concurrent_revocation:
+        with app.state.db_session_factory() as next_cycle:
+            repeated = monitoring.evaluate_monitoring(
+                settings=app.state.settings, db=next_cycle, adapter=adapter, now=now,
+                command=MonitoringEvaluationRequest(prices=[
+                    MonitoringPriceRequest(symbol="005930", price=Decimal("70000")),
+                ]),
+            )
+            assert repeated.payload["evaluated_item_count"] == 0
+            assert repeated.payload["submitted_order_count"] == 0
+            assert next_cycle.get(ExecutionPlanItem, item.id).status == "revoked"
+            assert next_cycle.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+        assert adapter.order_calls == []
 
 
 @pytest.mark.parametrize("failed_flush", [False, True])
@@ -227,10 +248,18 @@ def test_noop_quantity_proof_repair_releases_parent_and_item_locks(quantity_cont
         item.status = item.plan.status = "manual_review_required"
         setup.commit()
 
-    with app.state.db_session_factory() as caller:
+    with app.state.db_session_factory() as locker, app.state.db_session_factory() as caller:
+        locker.scalar(select(ExecutionPlan.id).where(
+            ExecutionPlan.id == plan_id,
+        ).with_for_update())
+        locker.scalar(select(ExecutionPlanItem.id).where(
+            ExecutionPlanItem.id == item_id,
+        ).with_for_update())
+        assert not caller.in_transaction()
         assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
             settings=app.state.settings, db=caller, runtime_mode="mock",
         ) == 0
+        locker.rollback()
         # Keep the caller session open: no-op maintenance must release both
         # lock levels before dispatch can proceed to unrelated broker I/O.
         with app.state.db_session_factory() as probe:

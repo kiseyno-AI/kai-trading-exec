@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select, update
 
 from app.models.runtime import BrokerOrder, ExecutionJob, ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit, new_id
 from app.services import core_quantity
@@ -92,16 +92,89 @@ def test_public_reconciliation_repairs_marker_without_releasing_quarantine(lost_
     with factory() as db:
         item = db.get(ExecutionPlanItem, item_id)
         statuses = (item.status, item.plan.status)
+        db.rollback()
         assert reconcile_unproven_legacy_core_buy_authority(db=db, runtime_mode='mock') == 0
         db.refresh(item)
         assert item.risk_context[core_quantity.REVISION_BINDING_KEY] == binding
         assert (item.status, item.plan.status) == statuses
         assert core_quantity.executable_core_quantity(db=db, item=item, now=now) == 0
+        db.rollback()
         assert reconcile_unproven_legacy_core_buy_authority(db=db, runtime_mode='mock') == 0
         assert db.scalar(select(func.count()).select_from(ExecutionPlanItemAudit).where(
             ExecutionPlanItemAudit.event_type == 'core_quantity_revision_binding_repaired',
         )) == 1
         assert db.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+
+
+@pytest.mark.parametrize('pending', ['read', 'orm', 'new_row', 'direct_dml'])
+def test_public_reconciliation_preserves_existing_caller_transaction(lost_quantity_binding, pending):
+    factory, _plan_id, item_id, _now, _binding = lost_quantity_binding
+    with factory() as lookup:
+        old_binding = deepcopy(lookup.get(ExecutionPlanItem, item_id).risk_context[core_quantity.REVISION_BINDING_KEY])
+    with factory() as db:
+        row = None
+        if pending in {'read', 'orm'}:
+            item = db.get(ExecutionPlanItem, item_id)
+            if pending == 'orm':
+                item.risk_context = {**item.risk_context, 'caller_pending_note': 'preserve'}
+        elif pending == 'new_row':
+            row = ExecutionPlanItemAudit(
+                id=new_id(), execution_plan_item_id=item_id, event_type='caller_pending_event', source='caller',
+            )
+            db.add(row)
+        else:
+            db.execute(update(ExecutionPlanItem).where(ExecutionPlanItem.id == item_id).values(
+                updated_at=datetime(2026, 9, 10, 2, 5, tzinfo=UTC),
+            ))
+        transactions = []
+        event.listen(db, 'after_commit', lambda _session: transactions.append('commit'))
+        event.listen(db, 'after_rollback', lambda _session: transactions.append('rollback'))
+        assert db.in_transaction()
+        assert reconcile_unproven_legacy_core_buy_authority(db=db, runtime_mode='mock') == 0
+        assert transactions == []
+        assert db.in_transaction()
+        item = db.get(ExecutionPlanItem, item_id)
+        assert item.risk_context[core_quantity.REVISION_BINDING_KEY] == old_binding
+        if pending == 'orm':
+            assert item.risk_context['caller_pending_note'] == 'preserve'
+            assert item in db.dirty
+        elif pending == 'new_row':
+            assert row in db.new
+        elif pending == 'direct_dml':
+            assert item.updated_at.strftime('%Y-%m-%dT%H:%M') == '2026-09-10T02:05'
+        db.rollback()
+    with factory() as fresh:
+        assert reconcile_unproven_legacy_core_buy_authority(db=fresh, runtime_mode='mock') == 0
+        assert fresh.get(ExecutionPlanItem, item_id).risk_context[core_quantity.REVISION_BINDING_KEY] != old_binding
+
+
+@pytest.mark.parametrize('entrypoint', ['helper', 'reconcile'])
+@pytest.mark.parametrize('malformed', ['missing_items', 'bad_item', 'missing_key'])
+def test_malformed_intake_cannot_repair_or_raise(lost_quantity_binding, entrypoint, malformed):
+    factory, plan_id, item_id, now, _binding = lost_quantity_binding
+    with factory() as db:
+        item = db.get(ExecutionPlanItem, item_id)
+        raw = deepcopy(item.plan.raw_payload)
+        if malformed == 'missing_items':
+            raw.pop('items')
+        elif malformed == 'bad_item':
+            raw['items'][0] = None
+        else:
+            raw['items'][0].pop('core_item_key')
+        item.plan.raw_payload = raw
+        db.commit()
+        old_risk = deepcopy(item.risk_context)
+        db.rollback()
+        if entrypoint == 'helper':
+            assert core_quantity.repair_core_quantity_revision_bindings(
+                db=db, plan=db.get(ExecutionPlan, plan_id), now=now,
+            ) == set()
+        else:
+            assert reconcile_unproven_legacy_core_buy_authority(db=db, runtime_mode='mock') == 0
+        assert db.get(ExecutionPlanItem, item_id).risk_context == old_risk
+        assert db.scalar(select(func.count()).select_from(ExecutionPlanItemAudit).where(
+            ExecutionPlanItemAudit.event_type == 'core_quantity_revision_binding_repaired',
+        )) == 0
 
 
 @pytest.mark.parametrize('drift', [

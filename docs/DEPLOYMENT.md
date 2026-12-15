@@ -121,6 +121,9 @@ Current-session quarantined Core quantity watches may repair a lost older bindin
 only from the unique newest accepted server revision audit and intact original
 contract. This records a dedicated proof-repair audit and preserves quantities,
 manual-review status, jobs and fences; it grants no execution reactivation.
+The event is `core_quantity_revision_binding_repaired`. Monitoring cannot delete
+or replace that server-owned marker. Repair maintenance uses a fresh transaction,
+defers caller-owned work, and skips already-proven bindings before row locking.
 
 Before enabling US new buys, verify that every non-zero holding has a finite,
 non-negative broker valuation or the deterministic average-price, quantity, and

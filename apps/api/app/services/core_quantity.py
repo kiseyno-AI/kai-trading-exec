@@ -136,16 +136,29 @@ def repair_core_quantity_revision_bindings(*, db: Session, plan: ExecutionPlan, 
 
     if now.tzinfo is None:
         return set()
+
+    def eligible() -> bool:
+        return bool(
+            plan.source == 'kai-trading-core'
+            and plan.status in {'manual_review_required', 'contract_quarantined'}
+            and isinstance(plan.raw_payload, dict)
+            and plan.market_date == now.astimezone(KST).date()
+            and now.astimezone(KST).time() < time(15, 30)
+            and plan.raw_payload.get('origin_type') != 'rule'
+        )
+
     with db.no_autoflush:
-        db.refresh(plan, with_for_update=True)
-        if (
-            plan.source != 'kai-trading-core'
-            or plan.status not in {'manual_review_required', 'contract_quarantined'}
-            or not isinstance(plan.raw_payload, dict)
-            or plan.market_date != now.astimezone(KST).date()
-            or now.astimezone(KST).time() >= time(15, 30)
-            or plan.raw_payload.get('origin_type') == 'rule'
+        if not eligible() or _persisted_core_plan_intake_ack(plan) is None:
+            return set()
+        raw_items = {row['core_item_key']: row for row in plan.raw_payload['items']}
+        if all(
+            not is_core_sized(item.quantity_policy)
+            or core_quantity_policy_matches(raw_policy=raw_items[item.source_plan_item_id]['quantity_policy'], item=item)
+            for item in plan.items
         ):
+            return set()
+        db.refresh(plan, with_for_update=True)
+        if not eligible():
             return set()
         items = db.scalars(select(ExecutionPlanItem).where(
             ExecutionPlanItem.execution_plan_id == plan.id,
