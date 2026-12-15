@@ -1182,6 +1182,9 @@ def fence_unproven_legacy_core_buy_authority(
                 plan=plan,
                 item=item,
                 settings=settings,
+                # Both classifications revoke BUY; do not invert the position
+                # serializer's table-before-item lock order for a status label.
+                lock_positions=False,
             )
         )
         fenced_status = (
