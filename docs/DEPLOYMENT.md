@@ -115,6 +115,16 @@ a rejected, cancelled, or expired order. After the operator-controlled runtime
 resume, each fresh candidate must still pass every current account, session,
 quote, capital, exposure, sizing, and broker-boundary gate.
 
+Monitoring writes merge only locally changed context keys at the database update,
+so a concurrent Core quantity revision keeps its matching server audit binding.
+Current-session quarantined Core quantity watches may repair a lost older binding
+only from the unique newest accepted server revision audit and intact original
+contract. This records a dedicated proof-repair audit and preserves quantities,
+manual-review status, jobs and fences; it grants no execution reactivation.
+The event is `core_quantity_revision_binding_repaired`. Monitoring cannot delete
+or replace that server-owned marker. Repair maintenance uses a fresh transaction,
+defers caller-owned work, and skips already-proven bindings before row locking.
+
 Before enabling US new buys, verify that every non-zero holding has a finite,
 non-negative broker valuation or the deterministic average-price, quantity, and
 unrealized-P/L proof, and that every open buy has a known positive-price
