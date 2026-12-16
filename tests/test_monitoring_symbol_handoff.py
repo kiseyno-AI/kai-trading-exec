@@ -1,7 +1,9 @@
 import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from urllib.error import URLError
+from email.message import Message
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 
 import pytest
 from sqlalchemy import inspect
@@ -14,6 +16,8 @@ from app.services import monitoring
 
 
 class _CoreMonitoringResponse:
+    status = 200
+
     def __init__(self, payload: dict[str, object]) -> None:
         self.payload = payload
 
@@ -88,7 +92,40 @@ def test_core_monitoring_symbol_read_uses_cached_handoff(monkeypatch) -> None:
     symbols = monitoring._load_core_desired_monitoring_symbols(settings=_settings())
 
     assert symbols == ["005930", "000660"]
-    assert requested_urls == ["http://core.test/execution/runtime/monitored-symbols?refresh=false"]
+    assert requested_urls == ["http://core.test/execution/runtime/monitoring-priority"]
+
+
+def test_cold_priority_cache_preserves_local_order_without_stale_membership(monkeypatch, caplog):
+    settings = _settings()
+    monitoring._CORE_DESIRED_MONITORING_SYMBOL_CACHE["http://core.test"] = (
+        100.0, ("032080",),
+    )
+    monkeypatch.setattr(monitoring.time, "monotonic", lambda: 100.0)
+    monkeypatch.setenv("KAI_EXEC_MONITORING_SYMBOL_PRIORITY", "005930")
+    cold = _CoreMonitoringResponse({})
+    cold.status = 204
+    monkeypatch.setattr(monitoring, "urlopen", lambda *_a, **_kw: cold)
+    handoff = monitoring._load_core_monitoring_symbol_handoff(settings=settings)
+    assert handoff.desired_symbols == ("005930",)
+    assert handoff.observation_only_symbols == ()
+    assert "http://core.test" not in monitoring._CORE_DESIRED_MONITORING_SYMBOL_CACHE
+    assert "core_desired_monitoring_symbols_unavailable" not in caplog.text
+
+
+def test_priority_diagnostic_distinguishes_http_failure_without_leaking_request(monkeypatch, caplog):
+    monitoring._CORE_DESIRED_MONITORING_SYMBOL_WARNING_AT.clear()
+    monitoring._CORE_DESIRED_MONITORING_SYMBOL_CACHE.clear()
+
+    def fail(request, **kwargs):
+        raise HTTPError(request.full_url, 503, "private details", Message(), None)
+
+    monkeypatch.setattr(monitoring, "urlopen", fail)
+    handoff = monitoring._load_core_monitoring_symbol_handoff(settings=_settings())
+    assert not handoff.observation_only_symbols
+    assert "core_desired_monitoring_symbols_unavailable" in caplog.text
+    assert "error=HTTPError status=503" in caplog.text
+    assert "elapsed_ms=" in caplog.text
+    assert "private details" not in caplog.text and "core.test" not in caplog.text
 
 
 def test_core_observation_only_handoff_requires_fresh_same_day_non_actionable_items(
@@ -285,6 +322,19 @@ def test_core_observation_universe_is_not_rejected_by_quote_batch_size(
     )
 
     assert list(handoff.observation_only_symbols) == symbols
+
+
+def test_truncated_priority_response_does_not_abort_local_monitoring(monkeypatch):
+    monitoring._CORE_DESIRED_MONITORING_SYMBOL_CACHE.clear()
+    monkeypatch.setenv("KAI_EXEC_MONITORING_SYMBOL_PRIORITY", "005930")
+
+    def interrupted(*args, **kwargs):
+        raise IncompleteRead(b"partial")
+
+    monkeypatch.setattr(monitoring, "urlopen", interrupted)
+    handoff = monitoring._load_core_monitoring_symbol_handoff(settings=_settings())
+    assert handoff.desired_symbols == ("005930",)
+    assert handoff.observation_only_symbols == ()
 
 
 def test_core_monitoring_symbol_read_uses_recent_success_on_transient_failure(monkeypatch) -> None:

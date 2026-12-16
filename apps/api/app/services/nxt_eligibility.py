@@ -6,7 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from app.core.config import Settings
@@ -25,6 +25,7 @@ class NxtEligibleSymbolCache:
     record_count: int | None = None
     last_error: str | None = None
     last_error_at: datetime | None = None
+    last_http_status: int | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def snapshot(self) -> dict[str, object]:
@@ -71,16 +72,14 @@ def refresh_nxt_eligible_symbols(
     checked_at = now or datetime.now(UTC)
     if not settings.nxt_eligible_sync_enabled:
         return _CACHE.snapshot()
-    if not force and not _cache_is_stale(settings=settings, now=checked_at):
+    if not _begin_refresh(settings=settings, now=checked_at, force=force):
         return _CACHE.snapshot()
-
-    _store_refresh_attempt(settings=settings, now=checked_at)
     try:
         payload = _fetch_nxt_eligible_payload(settings=settings)
         symbols, record_count, set_time = parse_nxt_eligible_payload(payload)
     except Exception as exc:
         error_message = str(exc)
-        _store_refresh_error(error=error_message, now=checked_at)
+        _store_refresh_error(error=exc, now=checked_at)
         snapshot = _CACHE.snapshot()
         LOGGER.warning(
             "nxt_eligible_symbol_refresh_failed",
@@ -104,6 +103,7 @@ def refresh_nxt_eligible_symbols(
         _CACHE.record_count = record_count
         _CACHE.last_error = None
         _CACHE.last_error_at = None
+        _CACHE.last_http_status = None
     LOGGER.info(
         "nxt_eligible_symbol_cache_refreshed",
         extra={
@@ -168,20 +168,21 @@ def normalize_nxt_symbol(symbol: str) -> str:
     return normalized
 
 
-def _cache_is_stale(*, settings: Settings, now: datetime) -> bool:
+def _begin_refresh(*, settings: Settings, now: datetime, force: bool) -> bool:
+    # A route check and the scheduled worker may wake at the same instant.
+    ttl = timedelta(seconds=settings.nxt_eligible_source_ttl_seconds)
     with _CACHE._lock:
-        fetched_at = _ensure_aware_utc(_CACHE.fetched_at)
-        last_refresh_attempt_at = _ensure_aware_utc(_CACHE.last_refresh_attempt_at)
-
-    if fetched_at is not None:
-        ttl = timedelta(seconds=settings.nxt_eligible_source_ttl_seconds)
-        if now - fetched_at < ttl:
-            return False
-
-    if last_refresh_attempt_at is not None and now - last_refresh_attempt_at < FAILED_REFRESH_BACKOFF:
-        return False
-
-    return True
+        if not force:
+            fetched_at = _ensure_aware_utc(_CACHE.fetched_at)
+            last_attempt = _ensure_aware_utc(_CACHE.last_refresh_attempt_at)
+            backoff = ttl if _CACHE.last_http_status == 403 else FAILED_REFRESH_BACKOFF
+            if fetched_at is not None and now - fetched_at < ttl:
+                return False
+            if last_attempt is not None and now - last_attempt < backoff:
+                return False
+        _CACHE.last_refresh_attempt_at = now
+        _CACHE.source_url = settings.nxt_eligible_source_url
+        return True
 
 
 def _fetch_nxt_eligible_payload(*, settings: Settings) -> dict[str, Any]:
@@ -196,6 +197,9 @@ def _fetch_nxt_eligible_payload(*, settings: Settings) -> dict[str, Any]:
     try:
         with urlopen(request, timeout=settings.nxt_eligible_source_timeout_seconds) as response:
             raw_body = response.read()
+    except HTTPError as exc:
+        exc.close()
+        raise
     except URLError as exc:
         raise RuntimeError(f"NXT eligibility source request failed: {exc}") from exc
 
@@ -205,16 +209,11 @@ def _fetch_nxt_eligible_payload(*, settings: Settings) -> dict[str, Any]:
     return payload
 
 
-def _store_refresh_attempt(*, settings: Settings, now: datetime) -> None:
+def _store_refresh_error(*, error: Exception, now: datetime) -> None:
     with _CACHE._lock:
-        _CACHE.last_refresh_attempt_at = now
-        _CACHE.source_url = settings.nxt_eligible_source_url
-
-
-def _store_refresh_error(*, error: str, now: datetime) -> None:
-    with _CACHE._lock:
-        _CACHE.last_error = error
+        _CACHE.last_error = str(error)
         _CACHE.last_error_at = now
+        _CACHE.last_http_status = error.code if isinstance(error, HTTPError) else None
 
 
 def _ensure_aware_utc(value: datetime | None) -> datetime | None:

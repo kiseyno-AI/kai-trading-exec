@@ -1,11 +1,16 @@
 import logging
 from datetime import UTC, datetime, timedelta
+from email.message import Message
+from io import BytesIO
+from unittest.mock import Mock
+from urllib.error import HTTPError
 
 import pytest
 
 from app.core.config import Settings
 from app.services import nxt_eligibility
 from app.services.nxt_eligibility import (
+    _fetch_nxt_eligible_payload,
     is_nxt_eligible_symbol,
     normalize_nxt_symbol,
     parse_nxt_eligible_payload,
@@ -31,6 +36,7 @@ def _reset_nxt_cache() -> None:
         nxt_eligibility._CACHE.record_count = None
         nxt_eligibility._CACHE.last_error = None
         nxt_eligibility._CACHE.last_error_at = None
+        nxt_eligibility._CACHE.last_http_status = None
 
 
 def test_parse_nxt_payload_uses_short_codes_without_a_prefix() -> None:
@@ -138,6 +144,26 @@ def test_refresh_keeps_stale_cache_when_official_source_fails(monkeypatch, caplo
     assert failure_record.fallback_used is True
     assert failure_record.last_success_at == "2026-06-05T00:00:00+00:00"
     assert failure_record.last_error_at == "2026-06-05T02:00:00+00:00"
+
+
+def test_forbidden_catalogue_waits_for_configured_ttl_before_retry(monkeypatch) -> None:
+    settings = Settings(allow_nxt_pre_orders=True, nxt_eligible_source_ttl_seconds=900)
+    failed_at = datetime(2026, 6, 5, 0, 0, tzinfo=UTC)
+    transport = Mock(side_effect=[
+        HTTPError(settings.nxt_eligible_source_url, 403, "Forbidden", Message(), None),
+        BytesIO(b'{"brdinfoTimeList": [{"isuSrdCd": "A005930"}]}'),
+    ])
+    monkeypatch.setattr(nxt_eligibility, "urlopen", transport)
+    monkeypatch.setattr(nxt_eligibility, "_fetch_nxt_eligible_payload", _fetch_nxt_eligible_payload)
+    assert not is_nxt_eligible_symbol(settings=settings, symbol="005930", now=failed_at)
+    retry_at = failed_at + timedelta(seconds=900)
+    assert not is_nxt_eligible_symbol(
+        settings=settings, symbol="005930", now=retry_at - timedelta(seconds=1)
+    )
+    assert transport.call_count == 1
+    assert is_nxt_eligible_symbol(settings=settings, symbol="005930", now=retry_at)
+    assert transport.call_count == 2
+    assert nxt_eligibility.get_nxt_eligible_cache_snapshot()["last_error"] is None
 
 
 def test_failed_cold_cache_refresh_backs_off_immediate_lookups(monkeypatch) -> None:

@@ -2,10 +2,41 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from app.core.config import Settings
 from app.services.domestic_order_router import resolve_domestic_order_route
 
 KST = ZoneInfo("Asia/Seoul")
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "flags"),
+    [
+        (11, 59, {}),
+        (11, 59, {"allow_nxt_main_orders": True}),
+        (8, 35, {"allow_nxt_pre_orders": True}),
+        (8, 56, {"allow_nxt_pre_orders": True}),
+        (16, 0, {"allow_nxt_after_orders": True, "allow_after_hours_buy_orders": False}),
+        (19, 0, {"allow_nxt_after_orders": True, "allow_after_hours_buy_orders": False}),
+    ],
+)
+def test_route_skips_inapplicable_nxt_catalogue(monkeypatch, hour, minute, flags) -> None:
+    def unexpected_lookup(**kwargs):
+        pytest.fail("Inapplicable NXT routes must not fetch eligibility")
+
+    monkeypatch.setattr("app.services.domestic_order_router.is_nxt_eligible_symbol", unexpected_lookup)
+    decision = resolve_domestic_order_route(
+        settings=Settings(domestic_order_session_routing_enabled=True, **flags),
+        now=datetime(2026, 5, 28, hour, minute, tzinfo=KST),
+        symbol="005930",
+        side="buy",
+        purpose="approved_buy",
+        desired_order_type="limit",
+        limit_price=Decimal(70000),
+        requested_exchange="KRX",
+    )
+    assert decision.exchange == "KRX"
 
 
 def test_nxt_eligible_symbol_routes_to_nxt_pre_when_enabled() -> None:

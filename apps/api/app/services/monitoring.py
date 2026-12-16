@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from functools import partial, wraps
 from hashlib import sha256
+from http.client import HTTPException
 import hmac
 import json
 import logging
@@ -2768,14 +2769,19 @@ def _load_core_monitoring_symbol_handoff(
             observation_only_symbols=(),
         )
     base_url = str(settings.market_context_base_url).rstrip("/")
-    # Core owns the daily read model. Exec only consumes the cached handoff here;
-    # forcing a rebuild on every workset refresh turns a priority hint into a
-    # cross-service DB polling loop.
-    request = Request(f"{base_url}/execution/runtime/monitored-symbols?refresh=false")
+    # This projection never starts a dashboard build or calls back into Exec.
+    request = Request(f"{base_url}/execution/runtime/monitoring-priority")
     if settings.market_context_bearer_token:
         request.add_header("Authorization", f"Bearer {settings.market_context_bearer_token}")
+    started_at = time.monotonic()
     try:
         with urlopen(request, timeout=min(float(settings.market_context_timeout_seconds), 3.0)) as response:
+            if getattr(response, "status", None) == 204:
+                # No current KST publication. Discard any prior-session ordering.
+                _CORE_DESIRED_MONITORING_SYMBOL_CACHE.pop(base_url, None)
+                return CoreMonitoringSymbolHandoff(
+                    desired_symbols=tuple(env_symbols), observation_only_symbols=(),
+                )
             payload = json.loads(response.read().decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("Core monitored-symbol response must be a JSON object")
@@ -2788,13 +2794,16 @@ def _load_core_monitoring_symbol_handoff(
         core_symbols = _parse_symbol_priority(
             ",".join(str(symbol) for symbol in desired_symbols)
         )
-    except (HTTPError, URLError, TimeoutError, ValueError, OSError) as exc:
+    except (HTTPException, ValueError, OSError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         cached = _cached_core_desired_monitoring_symbols(settings=settings, cache_key=base_url)
         _log_core_desired_monitoring_symbol_failure(
             settings=settings,
             cache_key=base_url,
             error=exc,
             fallback_symbols=cached,
+            started_at=started_at,
         )
         return CoreMonitoringSymbolHandoff(
             desired_symbols=tuple(env_symbols or cached),
@@ -2950,6 +2959,7 @@ def _log_core_desired_monitoring_symbol_failure(
     cache_key: str,
     error: Exception,
     fallback_symbols: list[str],
+    started_at: float,
 ) -> None:
     now = time.monotonic()
     warning_interval = max(float(settings.market_context_cache_ttl_seconds), 30.0)
@@ -2957,14 +2967,14 @@ def _log_core_desired_monitoring_symbol_failure(
     if last_warning_at is not None and now - last_warning_at < warning_interval:
         return
     _CORE_DESIRED_MONITORING_SYMBOL_WARNING_AT[cache_key] = now
+    # Production JSON logging retains the message but discards LogRecord extras.
+    cause = error.reason if isinstance(error, URLError) and isinstance(error.reason, Exception) else error
     logger.warning(
-        "core_desired_monitoring_symbols_unavailable",
-        extra={
-            "core_base_url": cache_key,
-            "error_type": error.__class__.__name__,
-            "fallback_symbol_count": len(fallback_symbols),
-            "fallback_cache_hit": bool(fallback_symbols),
-        },
+        "core_desired_monitoring_symbols_unavailable error=%s status=%s elapsed_ms=%d fallback_count=%d",
+        type(cause).__name__,
+        error.code if isinstance(error, HTTPError) else "none",
+        (now - started_at) * 1000,
+        len(fallback_symbols),
     )
 
 

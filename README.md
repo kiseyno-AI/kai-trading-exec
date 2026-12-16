@@ -395,6 +395,13 @@ Only successful broker reconciliation advances position freshness. A workset
 conflict leaves that timestamp intact, so the next cycle must reload the
 workset but need not repeat an in-date account read.
 
+Exec reads `GET /execution/runtime/monitoring-priority` with the existing
+Core bearer configuration. It reads only the current KST day's published
+cache. Deploy the Core reader first. HTTP 204 clears previous ranks while
+local watches continue. A failed or truncated read may reuse recent ordering
+hints within the configured TTL, never passive observation evidence.
+Failure logs include error type, HTTP status, duration and fallback count.
+
 Core may additionally request passive KRX quote observation through the explicit
 `realtime_subscription.observation_only_symbols` handoff. Exec accepts that list
 only from a complete, same-market-date read model within the configured evidence
@@ -700,6 +707,16 @@ The shared market-regime guardrail **downsizes** risk-off and caution buys using
 High-volatility chase vetoes are enabled by default. Fresh ATR and five-day return context can reject extended buys; confirmed pullbacks continue through pullback and live-market-quality checks.
 
 Core market context is advisory ordering context. If Core is temporarily unavailable, Exec retains the last successful priority list for its configured TTL, while the Exec-local plan remains the durable monitoring source of truth. Within the domestic queue, triggered work is considered first and fresh, provider-bound trigger-time turnover plus full-cost reward/risk evidence outranks missing or failing evidence; Core's desired order remains the final advisory tie-breaker. US symbols keep their existing relative order. In live mode, an untouched KRX WAIT is not discarded solely because a trading day or configured watch age elapsed: it remains monitored until Core revokes or supersedes it, exposure makes it ineligible, or a structural terminal outcome occurs. Every current-session market, quote, account, and risk input is still recomputed before submission, so preserving the price watch does not preserve yesterday's dynamic permission. The monitoring scheduler also supersedes older duplicate routes before allocating its rotating symbol budget. This prevents stale, low-quality, or duplicate watches from permanently starving newer actionable symbols.
+
+### NXT eligibility requests
+
+The background catalogue worker is disabled unless a configured NXT route
+can use the list. A domestic quote or order checks its session, enabled
+routes, side and routing preference before resolving eligibility. Regular
+KRX-only evaluation therefore requires no NXT HTTP calls. If the source
+denies access with HTTP 403, automatic attempts wait the catalogue TTL
+(default one hour). Transient failures retain their 60-second backoff.
+Neither the worker nor a failed request grants order permission.
 
 ### Account drawdown stop and automatic recovery
 
