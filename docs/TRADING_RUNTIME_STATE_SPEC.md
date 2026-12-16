@@ -33,7 +33,7 @@ It is not persisted and it is not itself an admission authority.
 | Operator pause | Blocked | Active | Active | Explicit operator resume |
 | Kill switch | Blocked | Active | Blocked | Compare-and-swap reset using the current kill-switch event ID; runtime remains paused until explicit resume |
 | Hourly KRX risk-off | Blocked for legacy live KRX new/increasing buys; does not apply to proven Core-v4 buys | Active; candidates and trigger geometry are preserved | Active | Configured distinct healthy observations, observation interval, and cooldown within one KRX session; a risk-off whose latest risk is from an earlier KRX session is released by the first validated healthy observation of the current session |
-| Core buy-authority fence | Blocked for the bound live KIS/KRX scope | Active | Active | One fresh authoritative allow, with non-regressing per-market evidence and advancement of every trusted blocking market in provider time or bound breadth material with a later trusted Core evaluation; durable projection completes before ACK release |
+| Core buy-authority fence | Per listing market within the bound live KIS/KRX scope, route-wide for legacy observations | Active | Active | A fresh allow requires advancing provider time or changed bound breadth with a later trusted evaluation after a trusted block. Projection must complete before ACK release. |
 | Account-drawdown latch | Blocked for the exact account/currency lane | Active | Active | Cooldown plus distinct healthy account snapshots; release requires a fresh candidate and never revives the rejected order |
 | Process shutdown fence | Blocked in the draining process | Draining | No new submission | New process generation after startup; no durable pause is written |
 
@@ -48,10 +48,12 @@ instead of spinning on a past-due buy job.
 For proven Core-v4 buys, Exec's numeric market `risk_off` posture is a sizing
 advisory; the accepted Core observation owns market admission. Size/notional,
 whole-share, zero-quantity, stock-strength, sector, account, quote and order
-guards remain active. Either newer cached KOSPI or KOSDAQ provider timestamp
-temporarily supersedes the corresponding Core evidence until Core observes it.
-Changed bound integer breadth counts also supersede Core evidence at the same
-provider timestamp. Next-open jobs and final checks size against the cumulative
+guards remain active. With `observed_only_per_market_v1`, the latest completed
+ACK must include the item's unambiguous listing in `allowed_markets`, even
+when the aggregate fence is active. Only that market's newer cached timestamp
+or changed bound counts at the same timestamp can supersede its evidence.
+Legacy observations still compare both markets.
+Next-open jobs and final checks size against the cumulative
 Core target minus fills/open commitments, preserving the chosen subset without
 reducing it twice. An exhausted market allowance remains retryable.
 The final serialized broker boundary rechecks authority with fresh wall-clock

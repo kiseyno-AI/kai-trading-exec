@@ -59,9 +59,9 @@ def evaluate_market_regime_guardrail(
         warnings.append("sector_context_stale")
         sector = None
         sector_source = f"{sector_source or 'unknown'}:stale_omitted"
-    market = _text(_first_present(payload, ("market", "exchange", "market_name"))) or _text(
-        breadth.get("market") if isinstance(breadth, dict) else None
-    ) or "KRX"
+    market = _text(_first_present(payload, ("market", "exchange", "market_name")))
+    if not market or market.upper() == "KRX":
+        market = _text(breadth.get("market") if isinstance(breadth, dict) else None) or "KRX"
 
     if not enabled:
         audit = _audit_payload(
@@ -334,6 +334,10 @@ def _sector_is_weak(*, settings: Settings, sector: dict[str, object]) -> bool:
 
 
 def _extract_market_breadth(payload: dict[str, object]) -> tuple[dict[str, object] | None, str | None]:
+    # Once a live lookup has run, the selected leg is the only sizing evidence.
+    # A missing target must not revive a frozen decider or enrichment snapshot.
+    if "market_context_status" in payload and not isinstance(payload.get("market_breadth"), dict):
+        return None, None
     for path in (
         ("market_breadth",),
         ("market_regime_context", "market_breadth"),

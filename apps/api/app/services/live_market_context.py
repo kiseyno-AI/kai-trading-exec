@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from app.broker.base import BrokerAccountSnapshot
 from app.api.schemas.buy_authority import market_breadth_material_fingerprint
 from app.core.config import Settings
-from app.services.krx_watch_market_context import validated_krx_intraday_context
+from app.services.krx_watch_market_context import KRX_MARKET_INDEX_CODES, validated_krx_intraday_context
 
 LOGGER = logging.getLogger(__name__)
 
@@ -54,10 +54,6 @@ _MARKET_BREADTH_LIMIT_BUCKET_SEMANTICS = frozenset(
 _KRX_TIMEZONE = ZoneInfo("Asia/Seoul")
 _KRX_REGULAR_SESSION_OPEN = time(9, 0)
 _KRX_REGULAR_SESSION_CLOSE = time(15, 30)
-_MARKET_IDENTIFIER_ALLOWLIST = {
-    "KOSPI": "KOSPI",
-    "KOSDAQ": "KOSDAQ",
-}
 _OPTIONAL_MARKET_CONTEXT_MISSING_FIELDS = frozenset(
     {
         "markets.investor_flow",
@@ -83,11 +79,10 @@ def load_live_market_regime_context(*, settings: Settings, now: datetime | None 
         ):
             ttl = timedelta(seconds=int(settings.market_context_cache_ttl_seconds))
             age = checked_at - loaded_at
-            if (
-                timedelta(0) <= age < ttl
-                and _cached_market_evidence_is_current(context, checked_at=checked_at)
-            ):
-                return dict(context)
+            if timedelta(0) <= age < ttl:
+                current = _current_cached_market_context(context, checked_at=checked_at, require_all=True)
+                if current is not None:
+                    return current
 
     try:
         payload = _fetch_market_snapshot(settings=settings)
@@ -133,11 +128,10 @@ def load_cached_live_market_regime_context(
         ):
             ttl = timedelta(seconds=int(settings.market_context_cache_ttl_seconds))
             age = checked_at - loaded_at
-            if (
-                timedelta(0) <= age < ttl
-                and _cached_market_evidence_is_current(context, checked_at=checked_at)
-            ):
-                return dict(context)
+            if timedelta(0) <= age < ttl:
+                current = _current_cached_market_context(context, checked_at=checked_at, require_all=False)
+                if current is not None:
+                    return current
     return {
         "market_context_status": "unavailable",
         "market_context_stale_reason": "final_boundary_cached_evidence_unavailable",
@@ -666,6 +660,8 @@ def market_regime_context_from_market_snapshot(
         label_market = _normalized_market(raw_market.get("label"))
         if label_market != key_market:
             continue
+        if "index_code" in raw_market and raw_market["index_code"] != KRX_MARKET_INDEX_CODES[key_market]:
+            continue
         observed_at = _authoritative_market_observed_at(
             raw_market,
             fetched_at=fetched,
@@ -1102,7 +1098,7 @@ def _market_breadth_from_snapshot_market(
     raw_intraday = raw_market.get('intraday_context')
     completeness = raw_market.get('breadth_completeness')
     if isinstance(raw_intraday, dict) and isinstance(completeness, dict):
-        # Use the exact conservative count fraction for the optional trend contract.
+        # Use the exact observed count fraction for the optional trend contract.
         validation_breadth = {**breadth, 'up_ratio': str(Decimal(up_count) / Decimal(total))}
         validation_breadth.setdefault('expected_universe', completeness.get('expected_universe'))
         intraday = validated_krx_intraday_context(
@@ -1177,6 +1173,7 @@ def _verified_market_breadth_counts(
     count_proof: dict[str, object] = {}
     if (
         status == "bounded"
+        or completeness.get("risk_count_basis") is not None
         or completeness.get("master_count_relation") is not None
         or completeness.get("verification_basis") is not None
     ):
@@ -1215,17 +1212,16 @@ def _verified_market_breadth_counts(
         unobserved_count = expected_count - observed_count
         unobserved_proof = completeness.get("unobserved_symbol_count")
         risk_count_basis = completeness.get("risk_count_basis")
-        if status == "bounded" and (unobserved_proof is None or risk_count_basis is None):
+        if status == "bounded" and (unobserved_count == 0 or risk_count_basis is None):
             return None
-        if (
-            (
-                unobserved_proof is not None
-                and (
-                    type(unobserved_proof) is not int
-                    or unobserved_proof != unobserved_count
-                )
-            )
-            or (risk_count_basis is not None and risk_count_basis != "unobserved_as_decliners")
+        if risk_count_basis is not None and (
+            risk_count_basis != "observed_only"
+            or unobserved_proof is None
+            or (status == "verified" and unobserved_count != 0)
+        ):
+            return None
+        if unobserved_proof is not None and (
+            type(unobserved_proof) is not int or unobserved_proof != unobserved_count
         ):
             return None
         count_proof = {
@@ -1237,7 +1233,7 @@ def _verified_market_breadth_counts(
             "verification_basis": completeness["verification_basis"],
             "master_count_relation": "upper_bound",
             "expected_universe": dict(expected_universe),
-            "risk_count_basis": "unobserved_as_decliners",
+            "risk_count_basis": "observed_only",
         }
     elif observed_count != expected_count:
         return None
@@ -1248,13 +1244,12 @@ def _verified_market_breadth_counts(
     else:
         up_count = raw_buckets["advancers"]
         down_count = raw_buckets["decliners"]
-    # The master is an upper bound: assign every unobserved member to downside.
-    down_count += expected_count - observed_count
+    # Master coverage is audit evidence. Only observed directions contribute to risk.
     return (
         up_count,
         down_count,
         raw_buckets["unchanged"],
-        expected_count,
+        observed_count,
         raw_buckets,
         semantics,
         count_proof,
@@ -1329,25 +1324,29 @@ def _authoritative_market_observed_at(
     return observed_at
 
 
-def _cached_market_evidence_is_current(
+def _current_cached_market_context(
     context: dict[str, object],
     *,
     checked_at: datetime,
-) -> bool:
+    require_all: bool,
+) -> dict[str, object] | None:
+    """Refresh expired legs on normal reads, retain fresh peers at the no-I/O boundary."""
     regime = context.get("market_regime_context")
-    markets = regime.get("markets") if isinstance(regime, dict) else None
+    if not isinstance(regime, dict):
+        return None
+    markets = regime.get("markets")
     if not isinstance(markets, dict) or not markets:
-        return False
-    for breadth in markets.values():
-        if not isinstance(breadth, dict):
-            return False
-        observed_at = _aware_datetime(breadth.get("observed_at"))
-        if observed_at is None or not _market_observation_is_current(
-            observed_at,
-            checked_at=checked_at,
-        ):
-            return False
-    return True
+        return None
+    current = {
+        market: breadth
+        for market, breadth in markets.items()
+        if isinstance(breadth, dict)
+        and breadth.get("market") == market
+        and live_market_breadth_is_current(breadth, checked_at=checked_at)
+    }
+    if not current or (require_all and len(current) != len(markets)):
+        return None
+    return {**context, "market_regime_context": {**regime, "markets": current}}
 
 
 def _market_observation_is_current(
@@ -1396,6 +1395,8 @@ def _select_market_breadth(
         if isinstance(fallback, dict) and _normalized_market(fallback.get("market")) == target_market:
             return dict(fallback)
         return None
+    if "decider_handoff_context" in base_context:
+        return None
     if len(normalized_markets) == 1:
         return dict(next(iter(normalized_markets.values())))
     fallback = live_context.get("market_breadth")
@@ -1443,7 +1444,8 @@ def _target_markets(context: dict[str, object]) -> set[str]:
 def _normalized_market(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    return _MARKET_IDENTIFIER_ALLOWLIST.get(value.strip().upper())
+    market = value.strip().upper()
+    return market if market in KRX_MARKET_INDEX_CODES else None
 
 
 def _nonnegative_int(value: object) -> int | None:

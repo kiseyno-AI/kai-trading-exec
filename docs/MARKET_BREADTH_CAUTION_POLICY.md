@@ -3,7 +3,10 @@
 ## Execution contract
 
 Proven Core-v4 live KIS/KRX BUY admission follows the accepted exact-scope Core
-observation. For those entries, Exec's breadth classes are sizing advice:
+observation. Under `observed_only_per_market_v1`, the latest completed ACK
+must allow the item's listing market. Its own index and observed breadth
+drive sizing. Stock strength cannot override a market block.
+For those entries, Exec's breadth classes are sizing advice.
 `risk_off` retains its existing `0.15` factor and notional cap, while caution
 retains `0.33`. Every reduced allowance still floors to whole shares and
 subtracts lifetime fills and open commitments; zero quantity blocks. The
@@ -68,7 +71,9 @@ Core's cumulative target or grant a new BUY.
 Core's optional `krx_market_intraday_v1` history is validated independently:
 same KOSPI/KOSDAQ index, session, source and completed-master membership hash;
 finite values; strictly increasing provider timestamps; current value/change
-and breadth bounds matching the selected live snapshot. Retain at most 12
+and breadth matching the selected live snapshot. History requires
+`risk_count_basis="observed_only"`. Each sample preserves both v1 fields as
+`up_ratio_upper=up_ratio=advancers/observed_symbol_count`. Retain at most 12
 observations from 1,200 seconds. Unknown, stale, missing or required-leg partial
 evidence cannot prove recovery. Partial snapshots caused only by optional
 FX/investor-flow omissions remain usable when index and breadth are verified.
@@ -103,10 +108,9 @@ Restore the market fraction only when all conditions hold:
 
 - At least three distinct index observations spanning 600–1,200 seconds.
 - Current index day change is nonnegative and its value exceeds the anchor.
-- Current breadth lower bound exceeds anchor upper bound by at least `0.01`
-  (one percentage point). Lower is `advancers/master`; upper is
-  `(advancers+unobserved)/master`. This interval dominance permits bounded
-  observations while preventing missing names from manufacturing improvement.
+- The observed advancing share rises by at least `0.01` (one percentage point)
+  from the anchor to the current observation. Each sample excludes unknown
+  members from its numerator and denominator.
 - The stock's day return `(current midpoint / certified previous close - 1) * 100`
   is positive and exceeds the current index `change_percent`, which uses the
   same previous-session-close/day-return window. The separate ten-minute trend
@@ -135,7 +139,7 @@ evidence between monitoring and either check blocks an oversized request.
 `market_regime_guardrail.krx_market_recovery` preserves the rule outcome, reason,
 source, market, current quote/index times and prices, certified close/snapshot
 identity, index/breadth trend anchor, observation count/window, exact stock/index
-day returns and conservative breadth change.
+day returns and observed breadth change.
 The existing monitoring and durable cap audits retain it with the Core revision
 and quantities.
 
@@ -203,7 +207,7 @@ and are never averaged raw.
 Let `c` be the existing caution allowance (default `0.33`). Market allowance
 `M=c`, becoming `1` only for the existing verified market-only recovery:
 at least three index observations spanning 600–1,200 seconds, nonnegative index
-day return, index improvement and interval-dominant breadth improvement of at
+day return, index improvement and observed breadth improvement of at
 least `0.01`. This component does not require enabling the older recovery flag.
 
 Stock qualifies only when all three normalized measures meet `minimum_z`.

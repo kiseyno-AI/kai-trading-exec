@@ -62,6 +62,7 @@ def market_context(*, at=NOW, value='218'):
             'expected_universe': {'membership_sha256': 'a' * 64},
             'intraday_context': {
                 'schema_version': 'krx_market_intraday_v1', 'source': 'kis_index_intraday_bar',
+                'risk_count_basis': 'observed_only',
                 'market': 'KOSPI', 'index_code': '0001', 'status': 'ready',
                 'session_date': session_date, 'observed_at': at.isoformat(),
                 'membership_sha256': 'a' * 64, 'observations': observations,

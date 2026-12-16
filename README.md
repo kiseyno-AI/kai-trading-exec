@@ -192,7 +192,7 @@ The [2026-11-08 audit checkpoint](https://github.com/kiseyno-AI/kai-trading-exec
 | --- | --- | --- |
 | Plan intake | Versioned Core v4 identity, exact entry-to-target/stop links, one account route, and a material fingerprint | Reject or quarantine; never infer another strategy's exit or accept an ACK for stale material |
 | Core revocation | Exact v4 item bindings and an allowed reason, including current live-market risk-off or unavailable market evidence | Revoke every pre-submission family member; if exposure may exist, fence the buy and preserve protective exits for manual review |
-| Core OPEN authority | Current `current_live_market_buy_authority_v1` evidence for both KOSPI and KOSDAQ, bound to the exact KIS/KRX/KRW runtime/account scope | Persist the scoped fence and ledger first, project it durably, and never authorize OPEN dispatch while `fence_active` or `projection_pending` is true |
+| Core OPEN authority | Current `current_live_market_buy_authority_v1` evidence for KOSPI and KOSDAQ, bound to the exact KIS/KRX/KRW runtime/account scope | Wait for durable projection and a matching ACK allowing the item's listing market. Legacy observations retain a route-wide fence. |
 | Agent decision | Exact plan/item/symbol binding, finite values, current durable input, and valid target/stop geometry | Discard the stale response and request a fresh decision |
 | Trigger | Same-route provider timestamp, executable side price, session proof, turnover/liquidity, and full-cost reward/risk | Keep monitoring or reject; never trade on cached provenance |
 | Broker submission | Fresh quote, runtime controls, account latch, cash/exposure, and idempotent execution scope rechecked | Fail closed before the broker call |
@@ -241,12 +241,10 @@ rejects a buy whose plan date is still in the future.
 Core sends the strict observation contract to
 `POST /runtime/core-buy-authority/observations` before any OPEN v4 buy. The
 source must be the deterministic `current_live_market_buy_authority_v1` read
-model, not agent prose, confidence, or risk-flag counts. It covers KOSPI and
-KOSDAQ as one route-wide decision and is required even when the Core candidate
-set is empty; unavailable or stale required evidence must arrive as an explicit
-`block_new_buy`, never as inferred healthy state. The canonical material
-fingerprint and `observation_id` bind the exact KIS/KRX/KRW runtime and account
-scope.
+model. Even with no candidates, Core reports both KOSPI and KOSDAQ and marks
+unavailable or stale market evidence `block_new_buy`. The material fingerprint
+and `observation_id` bind the exact KIS/KRX/KRW runtime, account scope and
+optional `market_policy`.
 
 When a block or recovery changes eligible Core-v4 KRX items, Exec first commits
 the scoped observation ledger and fence state, then projects that state onto
@@ -256,8 +254,12 @@ An exact duplicate never advances the healthy streak. Stale observations,
 regressed source watermarks, and an observation ID reused for conflicting
 material fail closed. The fence does not touch unrelated US or crypto accounts.
 
-An OPEN ACK is usable only when its observation and material identities match
-and it reports both `fence_active=false` and `projection_pending=false`.
+An OPEN ACK must match the latest observation, material and scope, report
+`applied` or `duplicate`, and have `projection_pending=false`. With
+`observed_only_per_market_v1`, the item's unambiguous listing market must be
+in `allowed_markets`. The other market can keep `fence_active=true`.
+Legacy packets without `market_policy` still require `fence_active=false`.
+See the [authority contract](docs/API.md#post-runtimecore-buy-authorityobservations).
 A healthy Core observation clears only its scoped market-authority fence.
 Account-drawdown latches use the separate account-recovery observer contract.
 Neither recovery resumes a paused or kill-switched runtime, bypasses hourly
@@ -700,7 +702,7 @@ The shared market-regime guardrail **downsizes** risk-off and caution buys using
 
 `KAI_EXEC_WATCH_BUY_LIVE_BREADTH_CAUTION_DOWNSIZE_ALLOWED=true` opts only live KIS Core-sized watches into fresh breadth caution/below-normal reductions. The existing caution multiplier (default `0.33`) and notional ceiling cap the cumulative Core target; lifetime fills and open BUY reservations consume that reduced allowance. Core's target, revision, prices and stops remain unchanged. Risk-off, missing/stale/untrusted breadth, explicit sector rejection and all final broker/account/liquidity checks remain blocking. This setting defaults off and does not enable automation. See [the caution policy and comparison protocol](docs/MARKET_BREADTH_CAUTION_POLICY.md).
 
-`KAI_EXEC_WATCH_BUY_KRX_MARKET_RECOVERY_ENABLED=true` additionally permits that scoped policy to restore the market fraction to `1.0` when three verified index observations over ten minutes prove improving, nonnegative KOSPI/KOSDAQ movement and interval-dominant breadth improvement, while the stock's day return exceeds its own index. It defaults off and applies only while the stock-strength rule below is disabled. Actual bid/ask midpoints use a certified previous-KRX-session close from the accepted Core snapshot. Core builds market history independently; Exec derives stock strength at the first trigger using the existing market/sector read once. Untouched watches add no Core requests. Missing history or baseline retains the original caution fraction. Sector/account caps still apply and both final broker checks recompute the evidence without provider calls under locks. The [exact recovery rule and limits](docs/MARKET_BREADTH_CAUTION_POLICY.md#optional-krx-market-recovery) define eligibility.
+`KAI_EXEC_WATCH_BUY_KRX_MARKET_RECOVERY_ENABLED=true` additionally permits that scoped policy to restore the market fraction to `1.0` when three verified index observations over ten minutes show an improving, nonnegative return on the stock's own index and an increase of at least one percentage point in its observed advancing share, while the stock's day return exceeds its own index. It defaults off and applies only while the stock-strength rule below is disabled. Actual bid/ask midpoints use a certified previous-KRX-session close from the accepted Core snapshot. Core builds market history independently. Exec derives stock strength at the first trigger using the existing market/sector read once. Untouched watches add no Core requests. Missing history or baseline retains the original caution fraction. Sector/account caps still apply and both final broker checks recompute the evidence without provider calls under locks. The [exact recovery rule and limits](docs/MARKET_BREADTH_CAUTION_POLICY.md#optional-krx-market-recovery) define eligibility.
 
 `KAI_EXEC_WATCH_BUY_KRX_STOCK_STRENGTH_ENABLED=true` optionally replaces that full-restoration rule for live KIS Core-sized KRX intraday caution/below-normal BUY watches. It defaults off and requires the scoped breadth-caution setting. The market weight defaults to `0.50`, the minimum normalized stock strength to `0.50`, and the daily volatility floor to `0.01`. Qualified market and stock evidence blend on a common allowance scale; missing, invalid or weak stock evidence keeps the base caution fraction, with no fallback to old full restoration. Signal entries use five-session relative strength and a 20-session trend; short-term entries require day-relative strength, at least 30 elapsed session minutes and a verified stock trend near ten minutes. Core optionally collects bounded historical evidence before open without an LLM. Exec reuses existing quote arrivals in a bounded memory cache, adds no HTTP requests for untouched watches, and warms short-term evidence again after restart. Whole-share rounding, cumulative fills/open reservations and every existing cap still apply: with base `0.33`, weak market and maximum stock strength allow `0.665`, so a Core target of two permits at most one share and a target of one permits zero. This is an uncalibrated heuristic. See [the rule, configuration and audit contract](docs/MARKET_BREADTH_CAUTION_POLICY.md#optional-krx-stock-strength-allowance).
 

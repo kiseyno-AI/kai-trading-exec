@@ -39,6 +39,7 @@ from app.services.execution_account_route import classify_kis_account_route
 from app.services.live_market_context import (
     live_market_breadth_is_current,
     load_live_market_regime_context,
+    market_regime_target_market,
     merge_live_market_regime_context,
 )
 from app.services.market_regime_guardrails import (
@@ -1233,6 +1234,9 @@ def evaluate_live_market_buy_authority_gate(
             None,
         )
 
+    from app.services.core_buy_authority import is_core_managed_live_krx_buy
+
+    core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
     live_status = str(live_payload.get("market_context_status") or "").strip().lower()
     breadth = live_payload.get("market_breadth")
     stale_reason = live_payload.get("market_context_stale_reason")
@@ -1240,6 +1244,7 @@ def evaluate_live_market_buy_authority_gate(
         live_status not in {"ready", "partial"}
         or stale_reason not in (None, "")
         or not isinstance(breadth, dict)
+        or (core_managed and market_regime_target_market(item.risk_context) != breadth.get("market"))
         or not live_market_breadth_is_current(
             breadth,
             checked_at=evaluated_at,
@@ -1286,9 +1291,6 @@ def evaluate_live_market_buy_authority_gate(
             },
             "fresh live market breadth is unavailable for trigger-time buy",
         )
-    from app.services.core_buy_authority import is_core_managed_live_krx_buy
-
-    core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
     if guardrail.rejected or (guardrail.posture == "risk_off" and not core_managed):
         reason = (
             "fresh live market breadth is risk_off for trigger-time buy"
