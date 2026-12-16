@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import ssl
 import threading
@@ -49,6 +50,7 @@ from app.broker.error_safety import (
 )
 from app.services.execution_semantics import is_canonical_krx_short_code
 
+LOGGER = logging.getLogger(__name__)
 KIS_PROVIDER = "kis"
 KIS_DOMESTIC_EXCHANGES = frozenset({"KRX", "KOSPI", "KOSDAQ", "NXT", "SOR"})
 KIS_US_EXCHANGES = frozenset({"NASD", "NYSE", "AMEX"})
@@ -188,9 +190,29 @@ class UrllibJsonHttpClient:
                     timeout_seconds=timeout_seconds,
                 )
             except BrokerAdapterError as exc:
+                # KIS also uses HTTP 500 for business and credential failures.
+                # Retry only a bare server failure on the domestic balance GET.
+                http_error = exc.__cause__
+                retry_balance = False
+                if request.selector.partition("?")[0] == KIS_BALANCE_PATH and isinstance(http_error, HTTPError):
+                    retry_balance = (
+                        attempt == 0
+                        and exc.classification == BrokerErrorClassification.TRANSIENT
+                        and http_error.code in {500, 502, 503, 504}
+                        and exc.code is None
+                        and not exc.response_payload
+                        and not any(key.lower() == "retry-after" for key in http_error.headers)
+                    )
+                    code = exc.code or exc.response_payload.get("error_code") or exc.response_payload.get("code")
+                    LOGGER.warning(
+                        "kis_domestic_balance_http_error status=%d code=%s attempt=%d",
+                        http_error.code,
+                        code if isinstance(code, str) and re.fullmatch(r"[A-Z]{3,5}[0-9]{3,6}", code) else "unavailable",
+                        attempt + 1,
+                    )
                 should_retry = (
                     exc.retryable
-                    and exc.classification == BrokerErrorClassification.NETWORK
+                    and (exc.classification == BrokerErrorClassification.NETWORK or retry_balance)
                     and attempt < self._get_network_retry_attempts
                 )
                 if not should_retry:

@@ -378,6 +378,22 @@ committed plan, order, fill, sizing, authority, or broker-session change
 invalidates the affected cache immediately. Core supplies only cached symbol
 priority; Exec does not force Core to rebuild that read model on every refresh.
 
+Each domestic KIS reconciliation uses one paginated account snapshot for both
+KRX holdings discovery and tracked positions. Only a complete holdings response
+can establish absence for the routed symbols. A later reconciliation reads
+fresh broker data. The balance GET can retry a bare HTTP 500/502/503/504 once
+within the configured GET budget and shared rate limit. A provider error body
+or Retry-After header prevents this retry. The log records the HTTP status,
+attempt and a format-checked provider code when available. Order requests are
+never replayed by this path.
+
+The workset generation is sampled after reconciliation. If a change supersedes
+a load, Exec discards its price context and rebuilds the workset up to twice
+without replaying the broker reconciliation. Three superseded loads leave the
+cache empty and stop that evaluation. Daily discovery remains scheduled.
+Only a stable publication following successful reconciliation advances the
+position freshness timestamp.
+
 Core may additionally request passive KRX quote observation through the explicit
 `realtime_subscription.observation_only_symbols` handoff. Exec accepts that list
 only from a complete, same-market-date read model within the configured evidence
