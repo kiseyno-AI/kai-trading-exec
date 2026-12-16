@@ -125,6 +125,11 @@ The event is `core_quantity_revision_binding_repaired`. Monitoring cannot delete
 or replace that server-owned marker. Repair maintenance uses a fresh transaction,
 defers caller-owned work, and skips already-proven bindings before row locking.
 
+Before quarantining a failed contract check, Exec locks the plan items and
+reads the current quantity, audit binding and other unchanged item fields
+together. A second check must still fail to quarantine the entry. A valid
+revision does not reactivate revoked entries or override the market fence.
+
 Legacy BUY quarantine reads a committed position snapshot only to choose between
 `contract_quarantined` and `manual_review_required`. Both revoke entry jobs and
 preserve protective SELL items. This classification must not request position

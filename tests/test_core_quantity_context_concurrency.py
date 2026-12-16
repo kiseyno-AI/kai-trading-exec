@@ -275,3 +275,64 @@ def test_noop_quantity_proof_repair_releases_parent_and_item_locks(quantity_cont
         assert item.risk_context[core_quantity.REVISION_BINDING_KEY] == proof
         assert item.quantity_policy["target_quantity"] == 0
         assert verify.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+
+
+@pytest.mark.parametrize("entrypoint", ["reconcile", "fence"])
+@pytest.mark.parametrize("change", ["zero", "revoked", "tampered"])
+def test_quantity_revision_during_contract_read(
+    quantity_context_database, monkeypatch, entrypoint, change,
+):
+    app, client = quantity_context_database
+    now = datetime(2026, 9, 10, 2, tzinfo=UTC)
+    monkeypatch.setattr(core_quantity, "utc_now", lambda: now)
+    original = core_plan()
+    original["items"][0].update(intent="intraday_watch_buy", trigger_price="70000")
+    _refresh_material_fingerprint(original)
+    accepted = client.post("/v4/execution-plans", json=original).json()
+    item_id = accepted["item_acks"][0]["execution_plan_item_id"]
+
+    def revise(revision, target):
+        request = revision_request(accepted, original, target=target, revision=revision)
+        result = client.post("/v4/execution-plans/quantities", json={"items": [request]})
+        assert result.json()["updated_count"] == 1, result.json()
+
+    revise(2, 6)
+    with app.state.db_session_factory() as reader:
+        # The sweep has loaded quantity, but its deferred risk proof is still unread.
+        item = reader.get(ExecutionPlanItem, item_id)
+        assert item.quantity_policy["revision"] == 2
+        revise(3, 0)
+        if change == "revoked":
+            response = client.post(
+                "/v4/execution-plans/revocations",
+                json=_revocation_payload(original, accepted["item_acks"]),
+            )
+            assert response.json()["contract_ack"]["status"] == "revoked"
+        elif change == "tampered":
+            with app.state.db_session_factory() as writer:
+                writer.get(ExecutionPlanItem, item_id).limit_price = Decimal("1")
+                writer.commit()
+        invalid = change == "tampered"
+        if entrypoint == "reconcile":
+            assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
+                db=reader, runtime_mode="mock", settings=app.state.settings,
+            ) == int(invalid)
+        else:
+            assert core_handoff_v4.fence_unproven_legacy_core_buy_authority(
+                db=reader, execution_plan_item_id=item_id, settings=app.state.settings,
+            ) is invalid
+        if change == "revoked" and entrypoint == "reconcile":
+            # Already revoked rows are deliberately absent from the sweep.
+            reader.refresh(item)
+        assert item.quantity_policy["revision"] == 3
+        assert (core_handoff_v4.persisted_core_plan_contract_ack(item.plan) is None) is invalid
+        expected = {"zero": "watch_monitoring_pending", "revoked": "revoked", "tampered": "contract_quarantined"}
+        assert item.status == expected[change]
+        assert core_quantity.executable_core_quantity(db=reader, item=item, now=now) == 0
+
+    with app.state.db_session_factory() as verify:
+        assert verify.get(ExecutionPlanItem, item_id).status == expected[change]
+        assert verify.scalar(select(func.count()).select_from(ExecutionPlanItemAudit).where(
+            ExecutionPlanItemAudit.event_type == "legacy_core_authority_quarantined",
+        )) == int(invalid)
+        assert verify.scalar(select(func.count()).select_from(BrokerOrder)) == 0

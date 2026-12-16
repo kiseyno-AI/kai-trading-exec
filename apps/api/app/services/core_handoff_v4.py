@@ -10,9 +10,9 @@ import hmac
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, selectinload, undefer
 
 from app.api.schemas.execution import (
     CORE_V4_UNFULFILLED_BUY_EXECUTABLE_FIELDS,
@@ -1112,12 +1112,20 @@ def fence_unproven_legacy_core_buy_authority(
     if persisted_core_plan_contract_ack(plan) is not None:
         return False
 
+    # A sweep can read quantity before a concurrent revision and its deferred
+    # proof afterwards. Re-read the pair under lock without discarding caller edits.
+    for item in plan.items:
+        state = inspect(item)
+        db.expire(item, state.unmodified.intersection(state.mapper.column_attrs.keys()))
     locked_items = db.scalars(
         select(ExecutionPlanItem)
         .where(ExecutionPlanItem.execution_plan_id == plan.id)
         .order_by(ExecutionPlanItem.plan_item_index.asc())
+        .options(undefer(ExecutionPlanItem.risk_context))
         .with_for_update()
     ).all()
+    if persisted_core_plan_contract_ack(plan) is not None:
+        return False
     locked_item_ids = {item.id for item in locked_items}
     all_jobs = db.scalars(
         select(ExecutionJob)
