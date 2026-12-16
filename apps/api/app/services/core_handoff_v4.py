@@ -1329,6 +1329,7 @@ def reconcile_unproven_legacy_core_buy_authority(
 ) -> int:
     """Quarantine persisted pre-v4 Core entries before the due-job query."""
     from app.services.core_quantity import (
+        is_core_sized,
         repair_core_quantity_revision_bindings,
         utc_now,
     )
@@ -1342,7 +1343,8 @@ def reconcile_unproven_legacy_core_buy_authority(
     )
     repair_candidates = []
     # Maintenance owns its transaction; defer it rather than consume caller work.
-    if not db.in_transaction():
+    owns_sweep = not db.in_transaction()
+    if owns_sweep:
         repair_candidates = db.scalars(
             select(ExecutionPlan)
             .where(
@@ -1369,7 +1371,11 @@ def reconcile_unproven_legacy_core_buy_authority(
         settings=settings,
     )
     candidate_rows = db.execute(
-        select(ExecutionPlanItem.id, ExecutionPlanItem.execution_plan_id)
+        select(
+            ExecutionPlanItem.id,
+            ExecutionPlanItem.execution_plan_id,
+            ExecutionPlanItem.quantity_policy["type"].as_string().label("quantity_type"),
+        )
         .join(ExecutionPlanItem.plan)
         .where(
             ExecutionPlan.mode == runtime_mode,
@@ -1387,8 +1393,33 @@ def reconcile_unproven_legacy_core_buy_authority(
     ).all()
     if not candidate_rows:
         return recovered
-    item_ids = [row.id for row in candidate_rows]
     plan_ids = {row.execution_plan_id for row in candidate_rows}
+    sized_ids = {row.execution_plan_id for row in candidate_rows if row.quantity_type == "core_sized"}
+    if owns_sweep and sized_ids:
+        # A fully proven Core-sized plan needs no legacy watch normalization.
+        # Verify each family once without blocking a concurrent market projection.
+        # This proof is local to this sweep. Job claim, submission and the
+        # next sweep each recheck it in case a writer changes it after the read.
+        # Mixed or unproven families still go through the locked checks below.
+        families = db.scalars(
+            select(ExecutionPlan)
+            .where(ExecutionPlan.id.in_(sized_ids))
+            .options(
+                undefer(ExecutionPlan.raw_payload),
+                selectinload(ExecutionPlan.items).undefer(ExecutionPlanItem.risk_context),
+            )
+            .execution_options(populate_existing=True)
+        )
+        for family in families:
+            if (
+                all(is_core_sized(item.quantity_policy) for item in family.items if item.side == "buy")
+                and persisted_core_plan_contract_ack(family) is not None
+            ):
+                plan_ids.discard(family.id)
+        db.rollback()
+        if not plan_ids:
+            return recovered
+    item_ids = [row.id for row in candidate_rows if row.execution_plan_id in plan_ids]
     normalized = 0
     plans = db.scalars(
         select(ExecutionPlan)
@@ -1415,6 +1446,10 @@ def reconcile_unproven_legacy_core_buy_authority(
             settings=settings,
         ):
             fenced += 1
+    # Changes commit at their repair/quarantine boundary. Don't carry any
+    # remaining inspection locks through the unrelated due-job queries.
+    if owns_sweep and db.in_transaction():
+        db.rollback()
     return fenced
 
 

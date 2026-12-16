@@ -5,7 +5,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, object_session, selectinload
 
@@ -346,6 +346,18 @@ def _latch_rule_entry_closure(*, db: Session, item: ExecutionPlanItem, now: date
     return changed
 
 
+def _rule_entry_candidate(*, active_buy=None):
+    # SQL may reorder WHERE terms. Only inspect large historical JSON documents
+    # after the row qualifies, first by sizing and then by strategy.
+    open_entry = ExecutionPlanItem.risk_context[RULE_ENTRY_CLOSED_KEY]['schema_version'].as_string().is_(None)
+    if active_buy is not None:
+        open_entry = or_(open_entry, active_buy)
+    rule = and_(ExecutionPlan.raw_payload['origin_type'].as_string() == 'rule', open_entry)
+    strategy = ExecutionPlanItem.risk_context['rule_origin']['strategy_id'].as_string()
+    core_sized = ExecutionPlanItem.quantity_policy['type'].as_string() == 'core_sized'
+    return case((core_sized, case((strategy == 'krx_us_rebound', rule))))
+
+
 def maintain_rule_entry_closures(
     *, settings, db: Session, now: datetime, execution_plan_id: str | None = None,
     commit_rule_caller_state: bool = False,
@@ -365,10 +377,7 @@ def maintain_rule_entry_closures(
     ).exists()
     query = select(ExecutionPlanItem.id).join(ExecutionPlanItem.plan).where(
         ExecutionPlan.mode == settings.runtime_mode, ExecutionPlan.source == 'kai-trading-core',
-        ExecutionPlan.raw_payload['origin_type'].as_string() == 'rule',
-        ExecutionPlanItem.side == 'buy', ExecutionPlanItem.quantity_policy['type'].as_string() == 'core_sized',
-        ExecutionPlanItem.risk_context['rule_origin']['strategy_id'].as_string() == 'krx_us_rebound',
-        or_(ExecutionPlanItem.risk_context[RULE_ENTRY_CLOSED_KEY]['schema_version'].as_string().is_(None), active_buy),
+        ExecutionPlanItem.side == 'buy', _rule_entry_candidate(active_buy=active_buy),
     ).order_by(ExecutionPlanItem.id)
     if execution_plan_id is not None:
         query = query.where(ExecutionPlan.id == execution_plan_id)
@@ -437,10 +446,7 @@ def next_rule_entry_maintenance_at(*, settings, db: Session, now: datetime) -> d
     deadlines = []
     items = db.scalars(select(ExecutionPlanItem).join(ExecutionPlanItem.plan).where(
         ExecutionPlan.mode == settings.runtime_mode, ExecutionPlan.source == 'kai-trading-core',
-        ExecutionPlan.raw_payload['origin_type'].as_string() == 'rule',
-        ExecutionPlanItem.side == 'buy', ExecutionPlanItem.quantity_policy['type'].as_string() == 'core_sized',
-        ExecutionPlanItem.risk_context['rule_origin']['strategy_id'].as_string() == 'krx_us_rebound',
-        ExecutionPlanItem.risk_context[RULE_ENTRY_CLOSED_KEY]['schema_version'].as_string().is_(None),
+        ExecutionPlanItem.side == 'buy', _rule_entry_candidate(),
     )).all()
     for item in items:
         proof = persisted_core_plan_contract_ack(item.plan)
@@ -453,9 +459,11 @@ def next_rule_entry_maintenance_at(*, settings, db: Session, now: datetime) -> d
                 deadlines.append(deadline)
     retries = db.scalars(select(ExecutionJob).join(ExecutionJob.plan_item).join(ExecutionPlan).where(
         ExecutionPlan.mode == settings.runtime_mode, ExecutionPlan.source == 'kai-trading-core',
-        ExecutionPlan.raw_payload['origin_type'].as_string() == 'rule',
-        ExecutionPlanItem.risk_context[RULE_ENTRY_CLOSED_KEY]['schema_version'].as_string() == 'rule_entry_closed_v1',
         ExecutionJob.job_type == 'core_quantity_reduction', ExecutionJob.status.in_(['queued', 'retrying', 'running']),
+        case((
+            ExecutionPlanItem.risk_context[RULE_ENTRY_CLOSED_KEY]['schema_version'].as_string() == 'rule_entry_closed_v1',
+            ExecutionPlan.raw_payload['origin_type'].as_string() == 'rule',
+        )),
     )).all()
     for job in retries:
         retry_at = job.scheduled_for

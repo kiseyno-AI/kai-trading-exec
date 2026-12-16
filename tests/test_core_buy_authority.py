@@ -103,12 +103,15 @@ def _command(**kwargs: object) -> CoreBuyAuthorityObservationV1:
 
 def _market_command(*, observed: dict[str, datetime], evaluated_at: datetime,
                     blocked_market: str | None = None,
+                    per_market: bool = False,
                     breadth_fingerprints: dict[str, str] | None = None) -> CoreBuyAuthorityObservationV1:
     payload = _payload(
         action="block_new_buy" if blocked_market else "allow",
         source_observed_at=min(observed.values()), evaluated_at=evaluated_at,
         breadth_fingerprints=breadth_fingerprints,
     )
+    if per_market:
+        payload["market_policy"] = "observed_only_per_market_v1"
     for evidence in payload["market_evidence"]:
         evidence["observed_at"] = observed[evidence["market"]]
         evidence["action"] = "block_new_buy" if evidence["market"] == blocked_market else "allow"
@@ -1523,4 +1526,57 @@ def test_route_wakes_only_on_committed_recovery_even_without_projected_items(wit
         assert post("allow", -2)["status"] == "duplicate"
         assert not post("allow", -1)["fence_active"]
         assert wake.call_count == dispatch.call_count == refresh.call_count == 1
+    engine.dispose()
+
+
+def test_partial_market_recovery_invalidates_each_cache_once_before_wake():
+    from app.main import create_app
+    from fastapi.testclient import TestClient
+
+    settings = _settings()
+    engine, factory = _db(settings)
+    app = create_app(settings=settings, engine=engine, session_factory=factory)
+    client = TestClient(app)
+    runtime = app.state.autonomous_runtime
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    plan, item = _plan_item(status="watch_monitoring_active")
+    item.risk_context = {
+        **item.risk_context,
+        "decider_handoff_context": {"market_regime_context": {"market": "KOSPI"}},
+    }
+    with factory() as db:
+        db.add(plan)
+        db.commit()
+
+    def post(blocked_market, offset):
+        at = now + timedelta(seconds=offset)
+        command = _market_command(
+            observed={"KOSPI": at, "KOSDAQ": at}, evaluated_at=at,
+            blocked_market=blocked_market, per_market=True,
+            breadth_fingerprints={"KOSPI": "a" * 64, "KOSDAQ": "b" * 64},
+        )
+        result = client.post("/runtime/core-buy-authority/observations", json=command.model_dump(mode="json"))
+        assert result.status_code == 200
+        return result.json()
+
+    with patch(
+        "app.api.routes.runtime.apply_core_buy_authority_observation",
+        partial(apply_core_buy_authority_observation, now=now),
+    ):
+        assert post("KOSPI", -2)["allowed_markets"] == ["KOSDAQ"]
+        wakes = []
+        with (
+            patch.object(runtime, "invalidate_dispatch_schedule") as dispatch,
+            patch.object(runtime, "invalidate_monitoring_runtime_snapshot") as refresh,
+            patch.object(
+                runtime, "wake_for_core_buy_recovery",
+                side_effect=lambda: wakes.append((dispatch.call_count, refresh.call_count)),
+            ),
+        ):
+            ack = post("KOSDAQ", -1)
+            assert ack["fence_active"] and ack["allowed_markets"] == ["KOSPI"]
+            assert ack["changed_item_count"] == 1
+            assert post("KOSDAQ", -1)["status"] == "duplicate"
+            assert wakes == [(1, 1)]
+            assert dispatch.call_count == refresh.call_count == 1
     engine.dispose()
