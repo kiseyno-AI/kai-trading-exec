@@ -2174,7 +2174,7 @@ class AutonomousRuntimeCoordinator:
                 effective_at=loaded_at,
                 desired_symbol_priority=desired_symbol_priority,
                 include_kis_us_symbols=self.settings.kis_us_trading_enabled,
-                dormant_core_symbols=dormant_core_symbols if core_handoff.observation_only_symbols else None,
+                dormant_core_symbols=dormant_core_symbols,
             )
             local_symbol_set = set(local_symbols)
             passive_quote_symbols = [

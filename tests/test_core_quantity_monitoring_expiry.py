@@ -193,10 +193,17 @@ def test_zero_does_not_reenter_as_a_passive_quote_or_hide_another_lane_or_exit(w
 
 
 @pytest.mark.parametrize('status', ['partially_filled', 'submission_pending', 'manual_review_required'])
-def test_zero_keeps_outstanding_broker_work_without_evaluating_entry(watches, status):
+@pytest.mark.parametrize('foreign', [False, True])
+def test_zero_keeps_only_local_outstanding_work_without_evaluating_entry(watches, status, foreign):
     settings, app, sessions, _ = watches
-    identity = build_position_identity(settings=settings, provider='kis', exchange='KRX')
+    owner = settings.model_copy(update={'kis_account_number': '87654321'}) if foreign else settings
+    identity = build_position_identity(settings=owner, provider='kis', exchange='KRX')
     with sessions() as db:
+        if foreign:
+            other = _monitored_item(owner, symbol='555555')
+            zero = db.get(ExecutionPlanItem, 'buy-555555')
+            zero.risk_context = other.risk_context
+            zero.quantity_policy = {**zero.quantity_policy, **other.quantity_policy}
         order = BrokerOrder(
             execution_plan_item_id='buy-555555', broker_name='kis', mode='live',
             idempotency_key='zero-with-reservation', symbol='555555', side='buy',
@@ -207,13 +214,15 @@ def test_zero_keeps_outstanding_broker_work_without_evaluating_entry(watches, st
         )
         db.add(order)
         db.commit()
-        assert '555555' in monitoring.list_autonomous_monitoring_symbols(
+        selected = monitoring.list_autonomous_monitoring_symbols(
             settings=settings, db=db, effective_at=NOW, desired_symbol_priority=[],
         )
+        assert ('555555' in selected) == (not foreign)
         assert monitoring._load_monitored_items(
             settings=settings, db=db, symbols=['555555'], effective_at=NOW,
         ) == []
-    assert '555555' in TestClient(app).get('/runtime/monitored-symbol-membership').json()['symbols']
+    membership = TestClient(app).get('/runtime/monitored-symbol-membership').json()['symbols']
+    assert ('555555' in membership) == (not foreign)
 
 
 def test_expired_watch_is_not_evaluated_but_its_open_order_is_reconciled(watches, monkeypatch):
