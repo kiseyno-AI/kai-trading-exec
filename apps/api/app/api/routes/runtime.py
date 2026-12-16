@@ -174,9 +174,12 @@ def runtime_core_buy_authority_observation(
     db: Annotated[Session, Depends(get_db_session)],
 ) -> CoreBuyAuthorityAckV1:
     settings: Settings = get_settings(request)
+    recovery_invalidated = False
 
     def resume_monitoring() -> None:
+        nonlocal recovery_invalidated
         _invalidate_execution_runtime(request, reason="core_buy_authority_recovered")
+        recovery_invalidated = True
         runtime = getattr(request.app.state, "autonomous_runtime", None)
         wake = getattr(runtime, "wake_for_core_buy_recovery", None)
         if callable(wake):
@@ -195,7 +198,8 @@ def runtime_core_buy_authority_observation(
             reason="core_buy_authority_conflict",
         )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if result.changed_item_count > 0 and result.fence_active:
+    # A peer market can remain fenced after the recovery already woke both workers.
+    if result.changed_item_count > 0 and result.fence_active and not recovery_invalidated:
         _invalidate_execution_runtime(
             request,
             reason="core_buy_authority_projection_changed",

@@ -21,7 +21,7 @@ from app.db.session import create_db_engine, create_session_factory
 from app.models.runtime import BrokerOrder, ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit
 from app.services import core_handoff_v4, core_quantity, monitoring
 from test_broker_auth import StubBrokerAdapter
-from test_core_handoff_v4 import _build_test_app, _refresh_material_fingerprint, _revocation_payload
+from test_core_handoff_v4 import _build_test_app, _plan_payload, _refresh_material_fingerprint, _revocation_payload
 from test_core_quantity import core_plan, revision_request
 
 
@@ -360,3 +360,66 @@ def test_quantity_revision_during_contract_read(
             ExecutionPlanItemAudit.event_type == "legacy_core_authority_quarantined",
         )) == int(invalid)
         assert verify.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+
+
+def test_proven_watch_sweep_never_holds_up_market_projection(quantity_context_database):
+    app, client = quantity_context_database
+    original = core_plan()
+    original["items"][0].update(intent="intraday_watch_buy", trigger_price="70000")
+    _refresh_material_fingerprint(original)
+    response = client.post("/v4/execution-plans", json=original)
+    assert response.status_code == 201
+    item_id = response.json()["item_acks"][0]["execution_plan_item_id"]
+    factory = app.state.db_session_factory
+    with factory() as sweep, factory() as projection:
+        assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
+            db=sweep, runtime_mode="mock", settings=app.state.settings,
+        ) == 0
+        # The dispatch session stays open for independent job and rule checks.
+        item = projection.scalar(select(ExecutionPlanItem).where(
+            ExecutionPlanItem.id == item_id,
+        ).with_for_update(nowait=True))
+        assert core_handoff_v4.persisted_core_plan_contract_ack(item.plan) is not None
+        # A later read-only sweep also must not wait on the authority writer.
+        with factory() as next_sweep:
+            assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
+                db=next_sweep, runtime_mode="mock", settings=app.state.settings,
+            ) == 0
+        assert projection.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+
+    # Proof must be evaluated afresh on each sweep, even for a known family.
+    with factory() as writer:
+        writer.get(ExecutionPlanItem, item_id).limit_price = Decimal(1)
+        writer.commit()
+    with factory() as sweep:
+        assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
+            db=sweep, runtime_mode="mock", settings=app.state.settings,
+        ) == 1
+    with factory() as verify:
+        assert verify.get(ExecutionPlanItem, item_id).status == "contract_quarantined"
+        assert verify.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+
+
+def test_legacy_inspection_locks_end_at_the_owned_sweep_boundary(quantity_context_database):
+    app, client = quantity_context_database
+    response = client.post("/v4/execution-plans", json=_plan_payload())
+    assert response.status_code == 201
+    item_id = response.json()["item_acks"][0]["execution_plan_item_id"]
+    factory = app.state.db_session_factory
+    with factory() as sweep, factory() as projection:
+        assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
+            db=sweep, runtime_mode="mock", settings=app.state.settings,
+        ) == 0
+        assert projection.get(ExecutionPlanItem, item_id, with_for_update={"nowait": True})
+        projection.rollback()
+        # A caller-owned transaction must keep its own uncommitted edits.
+        audit = ExecutionPlanItemAudit(execution_plan_item_id=item_id, event_type="pending", source="test")
+        sweep.add(audit)
+        sweep.flush()
+        audit_id = audit.id
+        assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
+            db=sweep, runtime_mode="mock", settings=app.state.settings,
+        ) == 0
+        sweep.refresh(audit)
+        assert audit.event_type == "pending"
+        assert projection.get(ExecutionPlanItemAudit, audit_id) is None

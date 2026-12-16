@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.core.config import Settings
 from app.api.routes import execution as execution_routes
@@ -436,3 +436,18 @@ def test_closed_rule_reconciliation_is_not_hidden_by_older_ineligible_agent_job(
             assert state['open_quantity'] == 6 and state['submission_uncertain'] is True
             assert job.status == 'retrying' and job.last_error == 'rule_cancel_market_session_closed'
     assert env.broker.cancel_calls == [] and env.adapter.order_calls == []
+
+
+def test_rule_maintenance_does_not_parse_unrelated_plan_payloads():
+    """Let SQLite reject any attempt to parse non-rule plan history."""
+    app, engine = _build_test_app()
+    with TestClient(app) as client:
+        assert client.post('/v4/execution-plans', json=core_plan()).status_code == 201
+        with app.state.db_session_factory() as db:
+            # This malformed historical JSON is deliberately unreadable. Neither
+            # rule query should touch it for an ordinary Core-sized entry.
+            db.execute(text("UPDATE execution_plans SET raw_payload = 'unreadable'"))
+            now = datetime(2026, 9, 10, 1, tzinfo=UTC)
+            assert core_quantity.maintain_rule_entry_closures(settings=app.state.settings, db=db, now=now) == 0
+            assert core_quantity.next_rule_entry_maintenance_at(settings=app.state.settings, db=db, now=now) is None
+    engine.dispose()
