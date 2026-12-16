@@ -1774,7 +1774,9 @@ blocked items keep their original audit and timestamp. The scope state holds
 the latest evidence. Identical blocks without new entries acknowledge
 `changed_item_count=0` and keep `fence_active=true`, `projection_pending=false`.
 Changed decisions retain the durable two-phase fence and retry protocol.
-Projection locks only matching current-session child rows.
+Projection locks only matching current-session child rows. Older items
+retain their historical marker. It cannot grant or withhold admission in a
+later session, which always checks the latest durable scope and plan validity.
 
 While a confirmed block is being applied, triggered watches report
 `block_reason=core_buy_authority_blocked`. The monitoring result's `trigger`
@@ -1784,6 +1786,8 @@ and `projection_pending`. A severe market block has reason
 prevents admission. A committed recovery invalidates the monitoring and
 dispatch caches and wakes both loops for a fresh evaluation, even if no
 item changed. Replays and ordinary healthy observations do not wake them.
+A failed wake notification is logged and the periodic loops remain available.
+It cannot reverse a committed recovery or change its ACK.
 
 A single fresh accepted Core `allow` recovers an active fence through the same
 durable fence, item projection and ACK sequence. It has no hourly 900-second

@@ -1472,8 +1472,8 @@ def test_accepted_market_block_is_visible_during_projection_but_recovery_stays_p
     engine.dispose()
 
 
-@pytest.mark.parametrize("with_watch", [True, False])
-def test_route_wakes_only_on_committed_recovery_even_without_projected_items(with_watch):
+@pytest.mark.parametrize("with_watch,wake_error", [(True, False), (False, False), (True, True)])
+def test_route_wakes_only_on_committed_recovery_even_without_projected_items(with_watch, wake_error):
     from app.main import create_app
     from fastapi.testclient import TestClient
 
@@ -1500,6 +1500,8 @@ def test_route_wakes_only_on_committed_recovery_even_without_projected_items(wit
         with factory() as db:
             state = db.scalar(select(CoreBuyAuthorityState))
             assert not state.fence_active and not state.projection_pending
+        if wake_error:
+            raise RuntimeError("worker stopped after commit")
 
     client = TestClient(app)
     runtime = app.state.autonomous_runtime

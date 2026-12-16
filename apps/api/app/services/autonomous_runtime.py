@@ -774,18 +774,32 @@ class AutonomousRuntimeCoordinator:
         # Coalesce notifications during an in-flight cycle. Only interrupt the
         # next quote/interval wait, never the execution cycle itself.
         if not recovery.is_set():
-            async with asyncio.TaskGroup() as group:
-                quote = group.create_task(self._wait_for_monitoring_quote(
-                    schedule, deadline=deadline, allow_urgent=allow_urgent,
-                ))
-                wake = group.create_task(recovery.wait())
-                _, pending = await asyncio.wait(
-                    (quote, wake), return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
-            if not recovery.is_set():
-                return quote.result()
+            try:
+                async with asyncio.TaskGroup() as group:
+                    quote = group.create_task(self._wait_for_monitoring_quote(
+                        schedule, deadline=deadline, allow_urgent=allow_urgent,
+                    ))
+                    wake = group.create_task(recovery.wait())
+                    _, pending = await asyncio.wait(
+                        (quote, wake), return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+            except ExceptionGroup:
+                # A failing quote wake must not kill the regular monitor or spin.
+                LOGGER.warning("monitoring_quote_wait_failed")
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await recovery.wait()
+                except TimeoutError:
+                    pass
+            else:
+                if not quote.cancelled():
+                    result = quote.result()
+                    # Keep an urgent quote first and the recovery queued for
+                    # a full pass immediately after the urgent symbol.
+                    if not recovery.is_set() or (result and result.urgent_symbol):
+                        return result
         recovery.clear()
         return None
 

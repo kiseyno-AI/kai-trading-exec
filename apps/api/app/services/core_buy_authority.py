@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -42,6 +43,7 @@ from app.services.position_identity import build_position_identity
 from app.services.runtime_controls import RUNTIME_CONTROL_ID, ensure_runtime_control_state
 
 
+LOGGER = logging.getLogger(__name__)
 SOURCE = "core_live_market_buy_authority"
 ADJUSTMENT_KEY = "core_buy_authority"
 CORE_V4_BINDING_KEY = "_core_v4_contract_binding"
@@ -656,6 +658,7 @@ def apply_core_buy_authority_observation(
     # but do not change an already projected block for the same session.
     repeat_block = (
         prior_active and not state.projection_pending and state.delivery_status == "accepted"
+        and freshness_failure is None
         and state.last_action == command.action == "block_new_buy"
         and state.market_date == command.market_date == received_at.astimezone(SEOUL).date()
         and prior_context.get("status") == "blocked"
@@ -891,7 +894,10 @@ def _project_scope(
     state.projection_pending = False
     db.commit()
     if mode == "recover" and on_recovered is not None:
-        on_recovered()
+        try:
+            on_recovered()
+        except Exception as exc:  # noqa: BLE001 - notification cannot undo committed recovery
+            LOGGER.warning("core_buy_recovery_notification_failed", extra={"error_type": type(exc).__name__})
     return changed
 
 

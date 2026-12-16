@@ -77,3 +77,34 @@ def test_core_recovery_wakes_serial_worker_from_api_thread(monkeypatch, worker, 
         assert asyncio.all_tasks() == prior
 
     asyncio.run(scenario(), debug=True)
+
+
+@pytest.mark.parametrize("quote_error", [False, True])
+def test_recovery_signal_survives_a_simultaneous_urgent_quote_or_quote_error(monkeypatch, quote_error):
+    async def scenario():
+        coordinator = runtime.AutonomousRuntimeCoordinator(
+            settings=Settings(), session_factory=None, broker_adapter_factory=lambda _: None,
+        )
+        urgent = runtime.MonitoringQuoteWake("005930", frozenset())
+
+        async def quote(*_, **kwargs):
+            coordinator._monitoring_buy_recovery.set()
+            if quote_error:
+                raise RuntimeError("unavailable quote")
+            return urgent
+
+        monkeypatch.setattr(coordinator, "_wait_for_monitoring_quote", quote)
+        schedule = runtime.PeriodicLoopSchedule(
+            delay_seconds=60, cadence_mode="startup", next_wake_at=datetime.now(UTC),
+        )
+        wait = coordinator._wait_for_monitoring_trigger
+        deadline = asyncio.get_running_loop().time() + 60
+        first = await wait(schedule, deadline=deadline, allow_urgent=True)
+        if not quote_error:
+            assert first is urgent
+            assert await wait(schedule, deadline=deadline, allow_urgent=False) is None
+        else:
+            assert first is None
+        assert not coordinator._monitoring_buy_recovery.is_set()
+
+    asyncio.run(scenario())
