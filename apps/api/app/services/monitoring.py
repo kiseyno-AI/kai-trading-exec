@@ -3986,29 +3986,10 @@ def _evaluate_monitoring_cycle(
             action.item.status = "watch_buy_triggered"
             trigger_time_agent_quantity: int | None = None
             trigger_time_agent_stop_price: Decimal | None = None
-            control_state = ensure_runtime_control_state(settings=settings, db=db)
-            entry_block_reason = market_scoped_automated_buy_submission_block_reason(
-                control_state,
-                settings=settings,
-                provider=action.item.provider,
-                asset_class=action.item.asset_class,
-                exchange=_plan_item_exchange(action.item),
-                symbol=action.item.symbol,
-                venue=action.item.venue,
-                risk_context=action.item.risk_context,
-                plan_item=action.item,
-                db=db,
-                now=triggered_at,
+            approval = _watch_buy_runtime_veto(
+                settings=settings, db=db, item=action.item, now=triggered_at,
             )
-            if entry_block_reason is not None:
-                approval = WatchBuyOrderApproval(
-                    quantity=None,
-                    reason=entry_block_reason,
-                    message=(
-                        "automated buy submission is blocked by runtime safety controls"
-                    ),
-                )
-            else:
+            if approval is None:
                 # The persisted decider geometry is already the buy decision.
                 # A price-line touch proceeds directly through deterministic
                 # sizing and live safety fences; it must not invoke another
@@ -14405,6 +14386,45 @@ def _live_sector_account_context(
     )
 
 
+def _watch_buy_runtime_veto(
+    *, settings: Settings, db: Session, item: ExecutionPlanItem, now: datetime,
+) -> WatchBuyOrderApproval | None:
+    details: dict[str, object] = {}
+    reason = market_scoped_automated_buy_submission_block_reason(
+        ensure_runtime_control_state(settings=settings, db=db),
+        settings=settings,
+        provider=item.provider,
+        asset_class=item.asset_class,
+        exchange=_plan_item_exchange(item),
+        symbol=item.symbol,
+        venue=item.venue,
+        risk_context=item.risk_context,
+        plan_item=item,
+        db=db,
+        now=now,
+        authority_details=details,
+    )
+    if reason is None:
+        return None
+    message = {
+        "core_buy_authority_missing": "Exec has not received a Core market decision",
+        "core_buy_authority_unavailable": "Exec could not verify the Core market decision",
+        "core_buy_authority_projection_pending": "Exec is waiting for a confirmed Core market decision",
+        "core_buy_authority_superseded": "Updated market data requires a new Core decision",
+    }.get(reason, "automated buy submission is blocked by runtime safety controls")
+    codes = details.get("reason_codes")
+    if details.get("freshness_failure") or reason == "core_buy_authority_stale":
+        message = "Core market evidence failed freshness checks for new buys"
+    elif reason == "core_buy_authority_blocked":
+        if isinstance(codes, list) and "severe_market_breadth" in codes:
+            message = "Core blocked new buys because market breadth is severely weak"
+        else:
+            message = "Core blocked new buys under the current market assessment"
+    return WatchBuyOrderApproval(
+        quantity=None, reason=reason, message=message, details=details or None,
+    )
+
+
 def _resolve_watch_buy_order(
     *,
     settings: Settings,
@@ -14546,26 +14566,11 @@ def _resolve_watch_buy_order(
         )
         return live_veto
 
-    control_state = ensure_runtime_control_state(settings=settings, db=db)
-    block_reason = market_scoped_automated_buy_submission_block_reason(
-        control_state,
-        settings=settings,
-        provider=item.provider,
-        asset_class=item.asset_class,
-        exchange=_plan_item_exchange(item),
-        symbol=item.symbol,
-        venue=item.venue,
-        risk_context=item.risk_context,
-        plan_item=item,
-        db=db,
-        now=live_veto_recorded_at,
+    runtime_veto = _watch_buy_runtime_veto(
+        settings=settings, db=db, item=item, now=live_veto_recorded_at,
     )
-    if block_reason is not None:
-        return WatchBuyOrderApproval(
-            quantity=None,
-            reason=block_reason,
-            message="automated buy submission is blocked by runtime safety controls",
-        )
+    if runtime_veto is not None:
+        return runtime_veto
 
     stop_price = stop_price_override or _watch_buy_stop_price(item)
     if entry_price is None or stop_price is None:

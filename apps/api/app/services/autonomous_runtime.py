@@ -402,6 +402,8 @@ class AutonomousRuntimeCoordinator:
     monitoring_price_source: object | None = None
     _dispatch_task: asyncio.Task[None] | None = field(default=None, init=False)
     _monitoring_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _monitoring_buy_recovery: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _dispatch_buy_recovery: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _daily_krx_position_discovery_task: asyncio.Task[None] | None = field(default=None, init=False)
     _watch_exec_agent_sizing_task: asyncio.Task[None] | None = field(default=None, init=False)
     _nxt_eligible_sync_task: asyncio.Task[None] | None = field(default=None, init=False)
@@ -598,6 +600,8 @@ class AutonomousRuntimeCoordinator:
     def _finish_stop(self) -> None:
         self._dispatch_task = None
         self._monitoring_task = None
+        self._monitoring_buy_recovery = asyncio.Event()
+        self._dispatch_buy_recovery = asyncio.Event()
         self._daily_krx_position_discovery_task = None
         self._watch_exec_agent_sizing_task = None
         self._nxt_eligible_sync_task = None
@@ -686,12 +690,19 @@ class AutonomousRuntimeCoordinator:
                         deadline = loop.time() + schedule.delay_seconds
                     self._record_worker_schedule(worker_key=worker_key, schedule=schedule)
                     if worker_key == "monitoring":
-                        quote_wake = await self._wait_for_monitoring_quote(
+                        quote_wake = await self._wait_for_monitoring_trigger(
                             schedule, deadline=deadline, allow_urgent=pending_regular_cycle is None,
                         )
                         pending_regular_cycle = (
                             (schedule, deadline) if quote_wake and quote_wake.urgent_symbol else None
                         )
+                    elif worker_key == "dispatch":
+                        try:
+                            async with asyncio.timeout_at(deadline):
+                                await self._dispatch_buy_recovery.wait()
+                        except TimeoutError:
+                            pass
+                        self._dispatch_buy_recovery.clear()
                     else:
                         await asyncio.sleep(schedule.delay_seconds)
                     first_cycle = False
@@ -740,6 +751,57 @@ class AutonomousRuntimeCoordinator:
                     )
         except asyncio.CancelledError:
             return
+
+    def wake_for_core_buy_recovery(self) -> None:
+        """Request ordinary monitoring and dispatch passes from the API thread."""
+        for task, recovery in (
+            (self._monitoring_task, self._monitoring_buy_recovery),
+            (self._dispatch_task, self._dispatch_buy_recovery),
+        ):
+            if task is None or task.done() or self._stopping:
+                continue
+            loop = task.get_loop()
+            try:
+                loop.call_soon_threadsafe(recovery.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+    async def _wait_for_monitoring_trigger(
+        self, schedule: PeriodicLoopSchedule, *, deadline: float, allow_urgent: bool,
+    ) -> MonitoringQuoteWake | None:
+        recovery = self._monitoring_buy_recovery
+        # Coalesce notifications during an in-flight cycle. Only interrupt the
+        # next quote/interval wait, never the execution cycle itself.
+        if not recovery.is_set():
+            try:
+                async with asyncio.TaskGroup() as group:
+                    quote = group.create_task(self._wait_for_monitoring_quote(
+                        schedule, deadline=deadline, allow_urgent=allow_urgent,
+                    ))
+                    wake = group.create_task(recovery.wait())
+                    _, pending = await asyncio.wait(
+                        (quote, wake), return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+            except ExceptionGroup:
+                # A failing quote wake must not kill the regular monitor or spin.
+                LOGGER.warning("monitoring_quote_wait_failed")
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await recovery.wait()
+                except TimeoutError:
+                    pass
+            else:
+                if not quote.cancelled():
+                    result = quote.result()
+                    # Keep an urgent quote first and the recovery queued for
+                    # a full pass immediately after the urgent symbol.
+                    if not recovery.is_set() or (result and result.urgent_symbol):
+                        return result
+        recovery.clear()
+        return None
 
     async def _wait_for_monitoring_quote(
         self, schedule: PeriodicLoopSchedule, *, deadline: float, allow_urgent: bool,

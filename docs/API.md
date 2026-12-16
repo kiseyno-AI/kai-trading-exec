@@ -1767,6 +1767,28 @@ Status codes:
 - `409` only when the scope does not match this runtime (runtime mode, KIS/KRX/KRW route, or account reference) or the ledger already binds this `observation_id` to different material; a material conflict also fences the scope before the error is returned.
 - `422` when the request fails validation, including an `observation_id` or `material_fingerprint` that does not bind the canonical material.
 
+Each new observation still advances the durable evidence ledger and trusted
+market watermarks where applicable. For the same completed block on the same
+KRX date, only late entries missing the block receive a projection. Previously
+blocked items keep their original audit and timestamp. The scope state holds
+the latest evidence. Identical blocks without new entries acknowledge
+`changed_item_count=0` and keep `fence_active=true`, `projection_pending=false`.
+Changed decisions retain the durable two-phase fence and retry protocol.
+Projection locks only matching current-session child rows. Older items
+retain their historical marker. It cannot grant or withhold admission in a
+later session, which always checks the latest durable scope and plan validity.
+
+While a confirmed block is being applied, triggered watches report
+`block_reason=core_buy_authority_blocked`. The monitoring result's `trigger`
+and the persisted event's `details` carry `reason_codes`, `blocked_markets`
+and `projection_pending`. A severe market block has reason
+`severe_market_breadth`. Pending recovery or conflicting delivery still
+prevents admission. A committed recovery invalidates the monitoring and
+dispatch caches and wakes both loops for a fresh evaluation, even if no
+item changed. Replays and ordinary healthy observations do not wake them.
+A failed wake notification is logged and the periodic loops remain available.
+It cannot reverse a committed recovery or change its ACK.
+
 A single fresh accepted Core `allow` recovers an active fence through the same
 durable fence, item projection and ACK sequence. It has no hourly 900-second
 cooldown, 300-second sampling interval or two-sample requirement. Every market's

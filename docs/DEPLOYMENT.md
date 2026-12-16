@@ -98,8 +98,10 @@ API; do not handcraft observation IDs or material fingerprints.
    `core_buy_authority_observations` and `core_buy_authority_states`. An
    interrupted projection must leave `projection_pending=true` and the scoped
    fence active until the same observation ID completes safely.
-   Projection locks only item rows in its joined query; locking parent plans
-   there would invert the parent-first recovery/revocation lock order.
+   Projection locks only matching current-session item rows in ID order.
+   Keep parent plans and unrelated writers out of this lock sequence.
+   Confirm repeated blocks retain their latest market evidence without new
+   per-item writes for already covered entries.
 4. Accept OPEN dispatch readiness only when Core persists a matching ACK whose
    status is `applied` or `duplicate` and whose `fence_active` and
    `projection_pending` values are both `false`. A duplicate must not increase

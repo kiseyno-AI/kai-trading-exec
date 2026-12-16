@@ -241,6 +241,7 @@ def market_scoped_automated_buy_submission_block_reason(
     plan_item: ExecutionPlanItem | None = None,
     db: Session | None = None,
     now: datetime | None = None,
+    authority_details: dict[str, object] | None = None,
 ) -> str | None:
     runtime_reason = automated_order_submission_block_reason(state)
     if runtime_reason is not None:
@@ -284,6 +285,7 @@ def market_scoped_automated_buy_submission_block_reason(
             return "core_buy_authority_unavailable"
         return core_buy_authority_block_reason(
             settings=settings, db=db, plan_item=plan_item, now=now,
+            authority_details=authority_details,
         )
     if state.hourly_risk_off_active:
         return "hourly_plan_risk_off"
