@@ -592,8 +592,9 @@ See [the Alpaca setup and activation runbook](docs/ALPACA_CRYPTO_SETUP.md) befor
 
 Core-sized BUY watches leave price selection, cached monitoring snapshots, and
 Core's monitored-symbol membership when their verified, timezone-aware
-`valid_until` has elapsed. A zero target quantity or a future calculation time
-does not expire a watch. Broker orders, held positions, and protective SELL
+`valid_until` has elapsed. A confirmed zero target also suspends BUY quote
+work while preserving the watch for a later positive Core revision. A future
+calculation time alone does not expire a watch. Broker orders, held positions, and protective SELL
 monitors retain their independent monitoring paths. Historical watch/audit rows
 remain stored, and Core's separate hypothetical WAIT ledger continues to own
 virtual performance analysis.

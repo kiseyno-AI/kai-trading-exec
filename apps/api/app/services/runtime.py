@@ -82,6 +82,8 @@ from app.services.monitoring import (
     _symbols_with_recent_flat_position_truth,
     _symbols_with_unexited_buy_orders,
     _watch_buy_item_is_quote_monitorable,
+    _watch_has_reserved_order,
+    _zero_core_buy_target,
     resolve_monitoring_symbol_cycle_limit,
 )
 from app.services.trigger_time_exec_agent import (
@@ -3013,8 +3015,8 @@ def runtime_monitored_symbols(
                 ExecutionPlanItem.symbol.in_(pending_sell_symbol_query),
             ),
         )
-    monitored_items = db.scalars(
-        select(ExecutionPlanItem)
+    monitored_items = db.execute(
+        select(ExecutionPlanItem, _watch_has_reserved_order(settings))
         .join(ExecutionPlanItem.plan)
         .where(
             ExecutionPlan.mode == settings.runtime_mode,
@@ -3041,7 +3043,7 @@ def runtime_monitored_symbols(
         set(held_position_symbols) if include_held_positions else set()
     )
     pending_sell_symbols: set[str] = set()
-    for item in monitored_items:
+    for item, reserved in monitored_items:
         if (
             include_pending_sell_fallback
             and item.side == "sell"
@@ -3059,8 +3061,9 @@ def runtime_monitored_symbols(
             )
         ):
             continue
-        if item.side == "buy" and not _watch_buy_item_is_quote_monitorable(
-            item, effective_at=effective_at,
+        if item.side == "buy" and not (
+            _watch_buy_item_is_quote_monitorable(item, effective_at=effective_at)
+            or (reserved and _zero_core_buy_target(item.quantity_policy))
         ):
             continue
         exchange = _active_runtime_plan_item_exchange(

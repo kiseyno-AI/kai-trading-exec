@@ -2003,6 +2003,16 @@ def _is_krx_equity_symbol(symbol: object) -> bool:
     return is_canonical_krx_short_code(symbol)
 
 
+def _watch_has_reserved_order(settings: Settings) -> ColumnElement[bool]:
+    # Keep reconciliation in the workset even if Core reduced a live order to zero.
+    return ExecutionPlanItem.broker_orders.any(and_(
+        *_active_kis_order_filters(settings=settings),
+        BrokerOrder.symbol == ExecutionPlanItem.symbol,
+        BrokerOrder.side == "buy",
+        BrokerOrder.status.in_(CAPITAL_RESERVING_ORDER_STATUSES),
+    ))
+
+
 def list_autonomous_monitoring_symbols(
     *,
     settings: Settings,
@@ -2011,6 +2021,7 @@ def list_autonomous_monitoring_symbols(
     effective_at: datetime | None = None,
     desired_symbol_priority: list[str] | None = None,
     include_kis_us_symbols: bool = True,
+    dormant_core_symbols: set[str] | None = None,
 ) -> list[str]:
     resolved_effective_at = _normalize_utc(effective_at or datetime.now(UTC))
     resolved_market_date = current_market_date or resolved_effective_at.astimezone(
@@ -2156,8 +2167,8 @@ def list_autonomous_monitoring_symbols(
             enforce_limit=False,
         )
 
-    active_watch_items = db.scalars(
-        select(ExecutionPlanItem)
+    watch_rows = db.execute(
+        select(ExecutionPlanItem, _watch_has_reserved_order(settings))
         .join(ExecutionPlanItem.plan)
         .where(
             ExecutionPlan.mode == settings.runtime_mode,
@@ -2192,23 +2203,27 @@ def list_autonomous_monitoring_symbols(
         )
         .order_by(ExecutionPlanItem.symbol.asc(), ExecutionPlanItem.id.asc())
     ).all()
-    if effective_at is not None or current_market_date is None:
-        active_watch_items = [
-            item
-            for item in active_watch_items
-            if _monitoring_item_is_effective_at(
-                item=item,
-                effective_at=resolved_effective_at,
-            )
-        ]
-    active_watch_items = [
-        item
-        for item in active_watch_items
+    active_watch_items = []
+    for item, reserved in watch_rows:
+        if (effective_at is not None or current_market_date is None) and not _monitoring_item_is_effective_at(
+            item=item, effective_at=resolved_effective_at,
+        ):
+            continue
+        if _zero_core_buy_target(item.quantity_policy):
+            if classify_kis_account_route(
+                settings=settings, provider=item.provider or "kis",
+                risk_context=item.risk_context, quantity_policy=item.quantity_policy,
+            ) == "active":
+                if reserved:
+                    append_candidates([item.symbol], enforce_limit=False)
+                elif dormant_core_symbols is not None:
+                    dormant_core_symbols.add(item.symbol)
+            continue
         if (
             _watch_buy_item_is_quote_monitorable(item, effective_at=effective_at)
             or _retired_trigger_time_buy_agent_rearmable(item, effective_at=effective_at)
-        )
-    ]
+        ):
+            active_watch_items.append(item)
     active_watch_items = _canonicalize_loaded_active_watch_buys(
         active_watch_items,
         settings=settings,
@@ -7862,7 +7877,12 @@ def _quarantine_invalid_kis_watch_routes(
         if (
             item.side != "buy"
             or item.intent not in WATCH_BUY_INTENTS
-            or not _watch_buy_item_is_quote_monitorable(item)
+            # Dormant plans still participate in lane supersession. Check their
+            # account before comparing them with any other accepted plan.
+            or not (
+                _watch_buy_item_is_quote_monitorable(item)
+                or _zero_core_buy_target(item.quantity_policy)
+            )
         ):
             eligible.append(item)
             continue
@@ -15471,7 +15491,7 @@ def _retired_trigger_time_buy_agent_payload_is_rearmable(
         str(status or "").strip() != AGENT_REJECTED_STATUS
         or str(intent or "").strip() not in WATCH_BUY_INTENTS
         or not isinstance(risk_context, dict)
-        or _core_sized_buy_authority_expired(
+        or _core_sized_buy_quote_inactive(
             quantity_policy=quantity_policy, effective_at=effective_at,
         )
     ):
@@ -17081,11 +17101,21 @@ def _is_watch_buy_item(item: ExecutionPlanItem) -> bool:
     )
 
 
-def _core_sized_buy_authority_expired(
+def _zero_core_buy_target(quantity_policy: object) -> bool:
+    if not isinstance(quantity_policy, dict) or quantity_policy.get("type") != "core_sized":
+        return False
+    target = quantity_policy.get("target_quantity")
+    return type(target) is int and target == 0
+
+
+def _core_sized_buy_quote_inactive(
     *, quantity_policy: object, effective_at: datetime | None = None,
 ) -> bool:
     if not isinstance(quantity_policy, dict) or quantity_policy.get("type") != "core_sized":
         return False
+    # A zero allocation pauses the quote watch without closing its entry family.
+    if _zero_core_buy_target(quantity_policy):
+        return True
     valid_until = _strict_queue_evidence_datetime(quantity_policy.get("valid_until"))
     if valid_until is None:
         return False
@@ -17101,7 +17131,7 @@ def _watch_buy_payload_is_quote_monitorable(
     quantity_policy: object,
     effective_at: datetime | None = None,
 ) -> bool:
-    if _core_sized_buy_authority_expired(
+    if _core_sized_buy_quote_inactive(
         quantity_policy=quantity_policy, effective_at=effective_at,
     ):
         return False
