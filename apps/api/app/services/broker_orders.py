@@ -11080,6 +11080,7 @@ def _evaluate_final_market_regime_boundary(
         if isinstance(selected_breadth, dict)
         else ""
     )
+    core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
     expected_market = (
         exchange
         if exchange in {"KOSPI", "KOSDAQ"}
@@ -11087,8 +11088,8 @@ def _evaluate_final_market_regime_boundary(
     )
     if (
         expected_market not in {"KOSPI", "KOSDAQ"}
-        or
-        not isinstance(selected_breadth, dict)
+        or (core_managed and market_regime_target_market(plan_item.risk_context) != expected_market)
+        or not isinstance(selected_breadth, dict)
         or breadth_market not in {"KOSPI", "KOSDAQ"}
         or breadth_market != expected_market
         or not live_market_breadth_is_current(
@@ -11109,7 +11110,6 @@ def _evaluate_final_market_regime_boundary(
     submitted_quantity = command.quantity
     if submitted_quantity is None or submitted_quantity <= 0:
         return None
-    core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
     scoped_core_watch = (
         (settings.watch_buy_live_breadth_caution_downsize_allowed
          or core_managed)

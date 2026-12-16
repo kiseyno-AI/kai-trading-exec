@@ -11,6 +11,7 @@ from app.services.krx_stock_strength_sizing import (
 )
 
 
+KRX_MARKET_INDEX_CODES = {'KOSPI': '0001', 'KOSDAQ': '1001'}
 _SEOUL = ZoneInfo('Asia/Seoul')
 _SCHEMA = 'krx_market_intraday_v1'
 _SOURCE = 'kis_index_intraday_bar'
@@ -49,8 +50,9 @@ def validated_krx_intraday_context(
     observed = _at(breadth.get('observed_at'))
     universe = breadth.get('expected_universe')
     if (raw.get('source') != _SOURCE or raw.get('market') != market
+        or raw.get('risk_count_basis') != 'observed_only'
         or market not in ('KOSPI', 'KOSDAQ')
-        or raw.get('index_code') != {'KOSPI': '0001', 'KOSDAQ': '1001'}.get(market)
+        or raw.get('index_code') != KRX_MARKET_INDEX_CODES.get(market)
         or raw.get('status') not in ('ready', 'warming')
         or observed is None or checked_at.utcoffset() is None
         or _at(raw.get('observed_at')) != observed
@@ -86,18 +88,14 @@ def validated_krx_intraday_context(
             or not 0 <= (observed - at).total_seconds() <= _WINDOW_SECONDS
             or (previous is not None and at <= previous)
             or value is None or value <= 0 or change is None or change <= -100
-            or ratio is None or upper is None or not 0 <= ratio <= upper <= 1):
+            or ratio is None or upper != ratio or not 0 <= ratio <= 1):
             return None
         previous = at
     final = samples[-1]
     final_ratio, actual_ratio = _number(final.get('up_ratio')), _number(breadth.get('up_ratio'))
-    expected = _number(breadth.get('expected_symbol_count') or breadth.get('market_symbol_count'))
-    unobserved = _number(breadth.get('unobserved_symbol_count', 0))
-    actual_upper = actual_ratio + unobserved / expected if actual_ratio is not None and expected and unobserved is not None else None
     if (previous != observed or _number(final.get('value')) != _number(index_value)
         or _number(final.get('change_percent')) != _number(breadth.get('index_change_percent'))
-        or actual_ratio is None or abs(final_ratio - actual_ratio) > Decimal('0.000000000001')
-        or actual_upper is None or abs(_number(final.get('up_ratio_upper')) - actual_upper) > Decimal('0.000000000001')):
+        or final_ratio is None or actual_ratio is None or abs(final_ratio - actual_ratio) > Decimal('0.000000000001')):
         return None
     window = int((observed - _at(samples[0]['observed_at'])).total_seconds())
     ready = raw['status'] == 'ready' and len(samples) >= 3 and window >= _MIN_WINDOW_SECONDS
@@ -219,7 +217,7 @@ def with_krx_stock_relative_context(
         'stock_return_percent': str(stock_return), 'index_return_percent': str(index_return),
         'relative_return_percent': str(stock_return - index_return),
         'current_index_change_percent': current_index['change_percent'],
-        'breadth_up_ratio_delta': str(_number(current_index['up_ratio']) - _number(start_index['up_ratio_upper'])),
+        'breadth_up_ratio_delta': str(_number(current_index['up_ratio']) - _number(start_index['up_ratio'])),
         'index_value_delta': str(_number(current_index['value']) - _number(start_index['value'])),
     }
     return result
@@ -289,7 +287,7 @@ def krx_stock_strength_allowance_evidence(
     if (validated.get('status') == 'ready' and len(samples) >= 3
         and _number(last.get('change_percent')) is not None and _number(last['change_percent']) >= 0
         and _number(last.get('value')) > _number(first.get('value'))
-        and _number(last.get('up_ratio')) - _number(first.get('up_ratio_upper')) >= Decimal('0.01')):
+        and _number(last.get('up_ratio')) - _number(first.get('up_ratio')) >= Decimal('0.01')):
         market = Decimal(1)
     combined = blend_caution_allowance(base=base, market=market, stock=allowance, market_weight=market_weight)
     return {**result, 'market_allowance': str(market), 'combined_allowance': str(combined)}

@@ -1759,11 +1759,28 @@ Snapshot of the Alpaca US-equity monitoring coordinator state. It mirrors `GET /
 
 ### `POST /runtime/core-buy-authority/observations`
 
-Core's scoped OPEN buy-authority observation (`CoreBuyAuthorityObservationV1`, answered with `CoreBuyAuthorityAckV1`). Exec commits the scoped observation ledger and fence first, then projects it onto eligible Core-v4 KRX items. A new OPEN v4 buy may be dispatched only after an ACK that reports both `fence_active=false` and `projection_pending=false`.
+Core sends `CoreBuyAuthorityObservationV1` with evidence for KOSPI and KOSDAQ.
+Exec commits the scoped ledger and fence before projecting the decision onto
+eligible Core-v4 KRX items. Dispatch requires a `CoreBuyAuthorityAckV1` matching
+the latest observation ID, material fingerprint and scope, with status
+`applied` or `duplicate` and `projection_pending=false`.
+
+- The optional `market_policy="observed_only_per_market_v1"` is bound into the
+  observation's material fingerprint. For this policy the ACK must explicitly
+  list `allowed_markets`. A BUY requires its listing market in that list and
+  fresh authoritative `allow` evidence with a bound breadth fingerprint for
+  that market. Missing or conflicting listing identities block the BUY.
+- The observation's top-level `action` and the ACK's `fence_active` summarize
+  the route. For example, `action="block_new_buy"`, `fence_active=true` and
+  `allowed_markets=["KOSDAQ"]` allow only KOSDAQ through this gate. An empty
+  list blocks both. Only a list containing both markets agrees with
+  `fence_active=false`. A missing, inconsistent or pending ACK grants nothing.
+- Without `market_policy`, the original route-wide contract applies. Dispatch
+  requires an aggregate `allow`, `fence_active=false` and no market list.
 
 Status codes:
 
-- `200` with an ACK whose `status` is `applied`, `duplicate`, or `rejected_stale`. A stale `allow` observation (too old for the configured window, non-advancing blocking-market evidence, or a regressed market watermark) is **not** an HTTP error: it returns `200` with `status: "rejected_stale"` and `fence_active: true`; `projection_pending` reflects whether durable projection has completed. New OPEN v4 buys stay blocked until a fresh healthy observation clears the fence. Consumers must read `status` and the fence fields, not only the HTTP code.
+- `200` carries the ACK. A stale observation can return `status: "rejected_stale"`. This ACK never authorizes dispatch, even if it describes a previously accepted state.
 - `409` only when the scope does not match this runtime (runtime mode, KIS/KRX/KRW route, or account reference) or the ledger already binds this `observation_id` to different material; a material conflict also fences the scope before the error is returned.
 - `422` when the request fails validation, including an `observation_id` or `material_fingerprint` that does not bind the canonical material.
 
@@ -1789,15 +1806,13 @@ item changed. Replays and ordinary healthy observations do not wake them.
 A failed wake notification is logged and the periodic loops remain available.
 It cannot reverse a committed recovery or change its ACK.
 
-A single fresh accepted Core `allow` recovers an active fence through the same
-durable fence, item projection and ACK sequence. It has no hourly 900-second
-cooldown, 300-second sampling interval or two-sample requirement. Every market's
-provider timestamp must be non-regressing, and each market whose trusted
-evidence caused the block must advance in provider time or supply changed
-valid breadth material at the same timestamp with a later trusted Core
-evaluation. An unchanged healthy peer may remain
-at its own fresh timestamp; neither the oldest route source nor block receipt
-time is a recovery delay. Replaying an old allow or changing only its evaluation
+A single fresh accepted Core `allow` can recover a blocked market through
+the same durable projection and ACK sequence. There is no hourly cooldown or
+two-sample requirement. A market's provider timestamp must be non-regressing.
+Recovery from trusted blocking evidence requires a newer provider timestamp
+or changed valid breadth at the same timestamp with a later trusted Core
+evaluation. Under the per-market policy the other market may remain blocked.
+Replaying an old allow or changing only its evaluation
 time cannot clear a newer block. Future, stale or wrong-date block evidence
 cannot advance trusted recovery watermarks. Terminal items remain terminal.
 The `hourly_plan_judgment_recovery_*` settings control only the legacy hourly
@@ -1806,11 +1821,11 @@ fence. Changing them does not delay or alter Core observation recovery.
 Each market's optional `breadth_fingerprint` binds its normalized integer
 `up_count`, `down_count`, `flat_count`, `market_symbol_count`, market identity
 and aware provider timestamp. Exec persists accepted evidence in existing state context, with
-validated lookup of the exact observation ledger for older states. If either
-current cached KOSPI or KOSDAQ provider timestamp exceeds that market's accepted
-Core timestamp, new buys wait with transient `core_buy_authority_superseded`
-until a subsequent Core observation covers the new evidence. Changed cached
-breadth fingerprints also supersede an allow at identical provider timestamps.
+validated lookup of the exact observation ledger for older states. A newer
+cached provider timestamp or changed breadth fingerprint at the same timestamp
+causes a transient `core_buy_authority_superseded` until Core covers that
+evidence. With the per-market policy this comparison uses only the item's
+listing market. Legacy observations retain the route-wide comparison.
 If current validated cached breadth has a fingerprint, an older packet without
 one cannot admit an order until Core supplies bound material. Such packets
 remain intake-compatible. The item projection
@@ -1824,8 +1839,9 @@ an order. Trigger/job and final broker checks still require usable current
 market/sector and quote proof; missing or malformed local proof produces no order,
 and valid refreshed proof permits a later eligible attempt.
 
-Core's severe market admission predicate remains 30% advancing, 60% declining
-and advance/decline below 0.50. Exec's 35%/0.70 `risk_off` classification is a
+Core blocks the affected market when its advancing share is at most 30%,
+its declining share is at least 60%, or its advance/decline ratio is at
+most 0.50. Exec's 35%/0.70 `risk_off` classification is a
 sizing advisory for proven Core-managed live KRX buys, retaining its existing
 0.15 sizing factor, notional cap, whole-share floor, sector and account guards.
 It cannot independently veto a current Core allow. Zero executable quantity
@@ -1864,10 +1880,11 @@ Exec reads Core's authenticated `GET /market/snapshot` for current KRX breadth.
 The target listing market also uses the accepted
 `risk_context.decider_handoff_context.market_regime_context.market` and its
 attached breadth identity. These hints use the same KOSPI/KOSDAQ normalizer as
-top-level context; `KRX` is a venue. Conflicting listing identities prevent
-selection even when only one market has fresh data. Original context remains
-unchanged, and the selected live breadth must still satisfy every proof and
-freshness check at the trigger and final broker boundaries.
+top-level context. `KRX` identifies the venue. Core-managed live KRX buys use
+only their listing market for trigger checks, stock-strength sizing and final
+broker checks. A fresh peer cannot substitute for missing or conflicting
+identity or for stale evidence on the target market. A stale peer alone does
+not invalidate a fresh target.
 
 Core can mark its overall snapshot `stale` solely because daily FX uses a prior
 published date (`stale_reason: koreaexim_date_fallback_applied`), including when
@@ -1891,11 +1908,15 @@ independently checked. A completion after the provider observation is allowed
 only when it is no later than the current fetch time. Existing exact/disjoint
 proofs keep their previous timestamp-validation behavior.
 
-For this protocol, `raw_buckets` preserve provider counts. Risk evaluation uses
-`market_symbol_count=E`, unchanged observed advancing and flat counts, and
-`down_count=observed_decliners+(E-O)`. The converted context exposes
+For `risk_count_basis="observed_only"`, each market uses
+`market_symbol_count=O=advancers+decliners+unchanged` and `down_count=decliners`.
+The advancing and declining shares use `O` as their denominator. The
+advance/decline ratio uses only observed advances and declines. The remaining
+`E-O` members contribute only to coverage reporting. For 40 advances, 45
+declines, 5 flat and 10 unknown, the declining share is `45/90=50%`.
+
+`raw_buckets` preserve provider counts. The converted context exposes
 `observed_symbol_count`, `unobserved_symbol_count`, `coverage_ratio`,
-`breadth_completeness_status` and `risk_count_basis="unobserved_as_decliners"`.
-`unobserved_symbol_count` and `risk_count_basis` are required on new `bounded` inputs;
-older `verified` upper-bound proofs may omit them. Thus every unobserved member
-is treated as declining without changing market-risk or freshness thresholds.
+`breadth_completeness_status` and `risk_count_basis`. Bounded inputs require
+the unobserved count and basis. Older fully verified upper-bound proofs may
+omit them. Explicit `unobserved_as_decliners` evidence is rejected.

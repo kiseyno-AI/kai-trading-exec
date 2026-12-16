@@ -58,6 +58,8 @@ def core_buy_authority_material_fingerprint(payload: dict[str, Any]) -> str:
     material = dict(payload)
     material.pop("observation_id", None)
     material.pop("material_fingerprint", None)
+    if material.get("market_policy") is None:
+        material.pop("market_policy", None)
     if isinstance(material.get("market_evidence"), list):
         material["market_evidence"] = [
             {key: value for key, value in item.items()
@@ -164,6 +166,7 @@ class CoreBuyAuthorityObservationV1(BaseModel):
     source: Literal["current_market_snapshot_cache"]
     observation_id: str = Field(min_length=1, max_length=128)
     material_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    market_policy: Literal["observed_only_per_market_v1"] | None = None
     scope: CoreBuyAuthorityScopeV1
     market_date: date
     evaluated_at: datetime
@@ -266,6 +269,7 @@ class CoreBuyAuthorityAckV1(BaseModel):
     observation_id: str
     material_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     scope_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    allowed_markets: list[Literal["KOSPI", "KOSDAQ"]] | None = None
     fence_active: bool
     projection_pending: bool
     healthy_observation_count: int = Field(ge=0)

@@ -91,9 +91,8 @@ API; do not handcraft observation IDs or material fingerprints.
 2. In mock or paper, let Core run one OPEN authority cycle. Core must persist its
    authority state and pending outbox transactionally, then call Exec
    `POST /runtime/core-buy-authority/observations` before any v4 buy dispatch.
-   A candidate-empty cycle is valid only when both KOSPI and KOSDAQ evidence is
-   fresh and authoritative; unavailable evidence must produce an explicit
-   blocking observation.
+   Even a candidate-empty cycle reports both markets. Verify that unavailable
+   evidence produces an explicit block for the affected market.
 3. Confirm the exact observation and scope appear in
    `core_buy_authority_observations` and `core_buy_authority_states`. An
    interrupted projection must leave `projection_pending=true` and the scoped
@@ -102,11 +101,12 @@ API; do not handcraft observation IDs or material fingerprints.
    Keep parent plans and unrelated writers out of this lock sequence.
    Confirm repeated blocks retain their latest market evidence without new
    per-item writes for already covered entries.
-4. Accept OPEN dispatch readiness only when Core persists a matching ACK whose
-   status is `applied` or `duplicate` and whose `fence_active` and
-   `projection_pending` values are both `false`. A duplicate must not increase
-   healthy-observation progress. A stale source watermark, conflicting reuse of
-   an observation ID, transport failure, or ACK mismatch remains fail-closed.
+4. Check the latest matching ACK for `applied` or `duplicate` and
+   `projection_pending=false`. With `observed_only_per_market_v1`, test a
+   mixed decision. Confirm `fence_active=true` and only the healthy market in
+   `allowed_markets`. Verify that unknown and conflicting listings stay blocked.
+   Legacy observations still require `fence_active=false` for dispatch.
+   A stale or mismatched ACK and transport failure never grant permission.
 5. Confirm the projection affects only eligible Core-v4 KIS/KRX/KRW items for
    the exact runtime/account scope. It must not release or block unrelated KIS
    US, Alpaca, Upbit, crypto, or other-account lanes.

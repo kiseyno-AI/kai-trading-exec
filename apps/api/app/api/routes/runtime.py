@@ -166,6 +166,7 @@ def runtime_plan_judgment_action(
 @router.post(
     "/core-buy-authority/observations",
     response_model=CoreBuyAuthorityAckV1,
+    response_model_exclude_unset=True,
 )
 def runtime_core_buy_authority_observation(
     request: Request,

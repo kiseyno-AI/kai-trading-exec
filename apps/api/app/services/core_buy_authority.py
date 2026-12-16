@@ -400,21 +400,84 @@ def _new_state(
     )
 
 
+def _market_blocks(
+    *, settings: Settings, command: CoreBuyAuthorityObservationV1, now: datetime,
+    watermarks: dict[str, datetime], blocking_watermarks: dict[str, datetime],
+    breadth_hashes: dict[str, str], blocking_hashes: dict[str, str],
+    trusted_evaluated_at: datetime | None, previously_allowed: set[str],
+) -> dict[str, str]:
+    """Evaluate each leg against its own last known sample, including after an outage."""
+    evaluated = _parse_trusted_evaluated_at(settings=settings, value=command.evaluated_at, now=now)
+    reasons: dict[str, str] = {}
+    for leg in command.market_evidence:
+        market = leg.market
+        observed = _utc(leg.observed_at) if leg.observed_at else None
+        previous = watermarks.get(market)
+        if leg.action != "allow":
+            reasons[market] = leg.reason_code
+        elif evaluated is None or not observed or not _trusted_market_evidence(
+            settings=settings, evidence=leg, now=now,
+        ):
+            reasons[market] = "source_observation_stale"
+        elif not leg.breadth_fingerprint:
+            reasons[market] = "market_breadth_fingerprint_missing"
+        elif previous and observed < previous:
+            reasons[market] = "source_observation_regressed"
+        elif previous == observed and market not in previously_allowed:
+            last_hash = (blocking_hashes if blocking_watermarks.get(market) == observed
+                         else breadth_hashes).get(market)
+            if not last_hash or leg.breadth_fingerprint == last_hash or (
+                trusted_evaluated_at is not None and evaluated <= trusted_evaluated_at
+            ):
+                reasons[market] = "source_observation_precedes_latest_block"
+    return reasons
+
+
+def _listing(item: ExecutionPlanItem) -> str | None:
+    from app.services.live_market_context import market_regime_target_market
+
+    return market_regime_target_market(item.risk_context)
+
+
+def _listing_block(market: str | None, blocks: dict[str, str]) -> str | None:
+    if market is None:
+        return "market_identity_unavailable"
+    return blocks.get(market)
+
+
 def _ack(
     *,
+    settings: Settings,
+    now: datetime,
     status: str,
     command: CoreBuyAuthorityObservationV1,
     state: CoreBuyAuthorityState,
     changed_item_count: int,
 ) -> CoreBuyAuthorityAckV1:
+    allowed = []
+    context = state.context or {}
+    if (
+        status != "rejected_stale" and command.market_policy and state.last_observation_id == command.observation_id
+        and state.delivery_status == "accepted" and not state.projection_pending
+        and context.get("market_policy") == command.market_policy
+        and isinstance(context.get("market_blocks"), dict)
+    ):
+        allowed = [
+            leg.market for leg in command.market_evidence
+            if leg.market not in context["market_blocks"] and leg.action == "allow"
+            and leg.breadth_fingerprint
+            and _trusted_market_evidence(settings=settings, evidence=leg, now=now)
+        ]
     return CoreBuyAuthorityAckV1.model_validate(
         {
+            **({"allowed_markets": allowed} if command.market_policy else {}),
             "schema_version": ACK_SCHEMA_VERSION,
             "status": status,
             "observation_id": command.observation_id,
             "material_fingerprint": command.material_fingerprint,
             "scope_fingerprint": state.scope_fingerprint,
-            "fence_active": state.fence_active,
+            "fence_active": state.fence_active or status == "rejected_stale"
+            or bool(command.market_policy and len(allowed) < 2),
             "projection_pending": state.projection_pending,
             "healthy_observation_count": state.healthy_observation_count,
             "changed_item_count": changed_item_count,
@@ -458,6 +521,12 @@ def apply_core_buy_authority_observation(
         scope_fingerprint=scope_fingerprint,
         lock=True,
     )
+    # A rolling downgrade must not re-enable the old two-market allow path.
+    if (state is not None and (state.context or {}).get("market_policy")
+            and not command.market_policy and command.action == "allow"):
+        _validate_material(command)
+        return _ack(settings=settings, now=received_at, status="rejected_stale",
+                    command=command, state=state, changed_item_count=0)
     existing = db.get(CoreBuyAuthorityObservation, command.observation_id)
     if existing is not None:
         if (
@@ -469,7 +538,9 @@ def apply_core_buy_authority_observation(
         ):
             if state is None:
                 raise RuntimeError("authority observation exists without its scope state")
-            temporal_failure = _temporal_freshness_failure(
+            # Replayed split ACKs recheck each leg. A stale peer cannot revoke
+            # the other market or replace a newer durable observation.
+            temporal_failure = None if command.market_policy else _temporal_freshness_failure(
                 settings=settings,
                 command=command,
                 now=received_at,
@@ -511,16 +582,28 @@ def apply_core_buy_authority_observation(
                         "authority scope state disappeared after stale duplicate"
                     )
                 return _ack(
+                    settings=settings, now=received_at,
                     status="rejected_stale",
                     command=command,
                     state=state,
                     changed_item_count=changed,
                 )
+            if (command.market_policy and state.last_observation_id == command.observation_id
+                    and state.delivery_status == "accepted" and any(
+                        leg.market not in (state.context or {}).get("market_blocks", {})
+                        and not _trusted_market_evidence(settings=settings, evidence=leg, now=received_at)
+                        for leg in command.market_evidence
+                    )):
+                state.projection_pending = True
+                state.fence_active = True
+                db.commit()
             if state.projection_pending:
                 context = state.context if isinstance(state.context, dict) else {}
                 context_status = str(context.get("status") or "")
                 projection_mode = (
-                    "recover"
+                    "markets"
+                    if command.market_policy and state.delivery_status == "accepted"
+                    else "recover"
                     if context_status == "recovery_ready"
                     else "observe"
                     if context_status == "observing"
@@ -545,6 +628,7 @@ def apply_core_buy_authority_observation(
                         "authority scope state disappeared after projection retry"
                     )
                 return _ack(
+                    settings=settings, now=received_at,
                     status=(
                         "rejected_stale"
                         if state.delivery_status == "rejected_stale"
@@ -555,6 +639,7 @@ def apply_core_buy_authority_observation(
                     changed_item_count=changed,
                 )
             return _ack(
+                settings=settings, now=received_at,
                 status="duplicate",
                 command=command,
                 state=state,
@@ -641,7 +726,7 @@ def apply_core_buy_authority_observation(
         db.add(state)
         db.flush()
 
-    freshness_failure = _freshness_failure(
+    freshness_failure = None if command.market_policy else _freshness_failure(
         settings=settings,
         db=db,
         command=command,
@@ -681,6 +766,43 @@ def apply_core_buy_authority_observation(
         command=command,
         now=received_at,
     )
+    market_context = {}
+    blocks = {}
+    if command.market_policy:
+        # A leg without a provider time (e.g. an outage) still has a durable
+        # decision time. Do not let a delayed packet supersede that decision.
+        if trusted_evaluated_at and _utc(command.evaluated_at) < trusted_evaluated_at:
+            return _ack(settings=settings, now=received_at, status="rejected_stale",
+                        command=command, state=state, changed_item_count=0)
+        previously_allowed: set[str] = set()
+        if not state_was_new and state.delivery_status == "accepted":
+            if prior_context.get("market_policy") and isinstance(prior_context.get("market_blocks"), dict):
+                previously_allowed = set[str](command.required_markets).difference(prior_context["market_blocks"])
+            elif not state.fence_active:
+                previously_allowed = set[str](command.required_markets)
+        blocks = _market_blocks(
+            settings=settings, command=command, now=received_at,
+            watermarks=watermarks, blocking_watermarks=blocking_watermarks,
+            breadth_hashes=breadth_hashes, blocking_hashes=blocking_hashes,
+            trusted_evaluated_at=trusted_evaluated_at, previously_allowed=previously_allowed,
+        )
+        # Carry interrupted projections forward without requiring another
+        # provider tick for proof already accepted in phase one.
+        if state.projection_pending:
+            previously_allowed.difference_update(prior_context.get("recovering_markets", []))
+        recovering = [
+            m for m in command.required_markets
+            if not state_was_new and m not in blocks and m not in previously_allowed
+        ]
+        market_context = {
+            "market_policy": command.market_policy,
+            "market_blocks": blocks,
+            "recovering_markets": recovering,
+        }
+    elif prior_context.get("market_policy"):
+        # A legacy block still stops both markets, including across restarts.
+        market_context = {"market_policy": prior_context["market_policy"],
+                          "market_blocks": {m: "legacy_market_block" for m in command.required_markets}}
     state.last_observation_id = command.observation_id
     state.last_material_fingerprint = command.material_fingerprint
     state.last_action = command.action
@@ -689,40 +811,59 @@ def apply_core_buy_authority_observation(
     state.delivery_status = "accepted" if freshness_failure is None else "rejected_stale"
     # Only probe for late intake here. Persist the new replay watermark before
     # taking any child lock, even if that lock later times out.
-    state.projection_pending = not repeat_block or bool(_projection_items(
-        db=db, settings=settings, now=received_at, mode="late", lock=False,
-    ))
-
-    if command.action != "allow" or freshness_failure is not None:
-        state.fence_active = True
-        if not repeat_block:
-            state.epoch += 1
-        state.healthy_observation_count = 0
-        state.last_healthy_source_observed_at = None
-        state.last_blocked_at = received_at
-        if trusted_block_source is not None and (
-            state.last_block_source_observed_at is None
-            or trusted_block_source > _utc(state.last_block_source_observed_at)
-        ):
-            state.last_block_source_observed_at = trusted_block_source
-        # Blocking is always fail-closed, including malformed/future source
-        # time.  It must never advance the trusted healthy watermark used to
-        # decide whether later recovery evidence regressed.
-        projection_mode = "block"
-    elif not prior_active:
-        state.fence_active = False
-        state.healthy_observation_count = 1
-        state.source_observed_at = command.source_observed_at
-        state.last_healthy_source_observed_at = command.source_observed_at
-        state.projection_pending = False
-        projection_mode = "none"
+    if command.market_policy:
+        projection_mode = "markets"
+        state.projection_pending = bool(recovering or _projection_items(
+            db=db, settings=settings, now=received_at, mode="markets", lock=False, blocks=blocks,
+        ))
+        state.fence_active = bool(blocks or state.projection_pending)
+        state.healthy_observation_count = int(not blocks)
+        state.source_observed_at = None if blocks else command.source_observed_at
+        state.last_healthy_source_observed_at = state.source_observed_at
+        if blocks:
+            if blocks != prior_context.get("market_blocks"):
+                state.epoch += 1
+            state.last_blocked_at = received_at
+            if trusted_block_source and (
+                state.last_block_source_observed_at is None
+                or trusted_block_source > _utc(state.last_block_source_observed_at)
+            ):
+                state.last_block_source_observed_at = trusted_block_source
     else:
-        # Freshness already requires evidence newer than the durable block.
-        state.healthy_observation_count = 1
-        state.source_observed_at = command.source_observed_at
-        state.last_healthy_source_observed_at = command.source_observed_at
-        state.fence_active = True
-        projection_mode = "recover"
+        state.projection_pending = not repeat_block or bool(_projection_items(
+            db=db, settings=settings, now=received_at, mode="late", lock=False,
+        ))
+
+        if command.action != "allow" or freshness_failure is not None:
+            state.fence_active = True
+            if not repeat_block:
+                state.epoch += 1
+            state.healthy_observation_count = 0
+            state.last_healthy_source_observed_at = None
+            state.last_blocked_at = received_at
+            if trusted_block_source is not None and (
+                state.last_block_source_observed_at is None
+                or trusted_block_source > _utc(state.last_block_source_observed_at)
+            ):
+                state.last_block_source_observed_at = trusted_block_source
+            # Blocking is always fail-closed, including malformed/future source
+            # time.  It must never advance the trusted healthy watermark used to
+            # decide whether later recovery evidence regressed.
+            projection_mode = "block"
+        elif not prior_active:
+            state.fence_active = False
+            state.healthy_observation_count = 1
+            state.source_observed_at = command.source_observed_at
+            state.last_healthy_source_observed_at = command.source_observed_at
+            state.projection_pending = False
+            projection_mode = "none"
+        else:
+            # Freshness already requires evidence newer than the durable block.
+            state.healthy_observation_count = 1
+            state.source_observed_at = command.source_observed_at
+            state.last_healthy_source_observed_at = command.source_observed_at
+            state.fence_active = True
+            projection_mode = "recover"
 
     if freshness_failure is None:
         for evidence in command.market_evidence:
@@ -737,7 +878,12 @@ def apply_core_buy_authority_observation(
                     blocking_watermarks[evidence.market] = max(
                         blocking_watermarks.get(evidence.market, value), value,
                     )
-        if command.action == "allow":
+        if command.market_policy:
+            for market in command.required_markets:
+                if market not in blocks:
+                    blocking_watermarks.pop(market, None)
+                    blocking_hashes.pop(market, None)
+        elif command.action == "allow":
             blocking_watermarks = {}
             blocking_hashes = {}
         current_evaluated_at = _parse_trusted_evaluated_at(
@@ -746,7 +892,9 @@ def apply_core_buy_authority_observation(
         if current_evaluated_at is not None:
             trusted_evaluated_at = max(trusted_evaluated_at or current_evaluated_at, current_evaluated_at)
     state.context = {
+        **market_context,
         "status": (
+            ("blocked" if blocks else "healthy") if command.market_policy else
             "blocked"
             if projection_mode == "block"
             else "healthy"
@@ -809,6 +957,7 @@ def apply_core_buy_authority_observation(
         raise RuntimeError("authority scope state disappeared after projection")
     status = "rejected_stale" if freshness_failure is not None else "applied"
     response = _ack(
+        settings=settings, now=received_at,
         status=status,
         command=command,
         state=state,
@@ -853,12 +1002,51 @@ def _project_scope(
         # plan items or clear its pending bit.
         return 0
     context = state.context if isinstance(state.context, dict) else {}
+    if mode == "markets":
+        # A retried phase two may run long after acceptance. Never resume
+        # expired markets or wake their monitoring loops using old proof.
+        expired = {
+            leg.market: "source_observation_stale" for leg in command.market_evidence
+            if leg.market not in context["market_blocks"]
+            and not _trusted_market_evidence(settings=settings, evidence=leg, now=now)
+        }
+        if expired:
+            context = {
+                **context, "status": "blocked",
+                "market_blocks": {**context["market_blocks"], **expired},
+                "recovering_markets": [m for m in context["recovering_markets"] if m not in expired],
+            }
+            state.context = context
+            state.healthy_observation_count = 0
+            state.last_healthy_source_observed_at = state.source_observed_at = None
+            state.last_blocked_at = now
     late_only = mode == "block" and state.delivery_status == "accepted" and context.get("late_items_only")
     matching = _projection_items(
         db=db, settings=settings, now=now, mode="late" if late_only else mode,
+        blocks=context.get("market_blocks") if mode == "markets" else None,
     )
     changed = 0
-    if mode == "block":
+    if mode == "markets":
+        blocks = context["market_blocks"]
+        for item in matching:
+            market = _listing(item)
+            reason = _listing_block(market, blocks)
+            # The audit describes the individual decision. Keep the original
+            # envelope identity and ledger payload intact for replay checks.
+            scoped = command.model_copy(update={
+                "action": "block_new_buy" if reason else "allow",
+                "reason_codes": [reason or next(e.reason_code for e in command.market_evidence if e.market == market)],
+            })
+            if reason:
+                updated = _project_block(item=item, command=scoped, now=now)
+            else:
+                updated = _restore_blocked_item(item=item, state=state, now=now)
+            if updated:
+                changed += 1
+                _audit(db=db, item=item, command=scoped, now=now,
+                       event_type="core_buy_authority_blocked" if reason else "core_buy_authority_recovered")
+        state.fence_active = bool(blocks)
+    elif mode == "block":
         for item in matching:
             if _project_block(item=item, command=command, now=now):
                 changed += 1
@@ -893,7 +1081,9 @@ def _project_scope(
         }
     state.projection_pending = False
     db.commit()
-    if mode == "recover" and on_recovered is not None:
+    if on_recovered is not None and (
+        mode == "recover" or (mode == "markets" and context.get("recovering_markets"))
+    ):
         try:
             on_recovered()
         except Exception as exc:  # noqa: BLE001 - notification cannot undo committed recovery
@@ -903,6 +1093,7 @@ def _project_scope(
 
 def _projection_items(
     *, db: Session, settings: Settings, now: datetime, mode: str, lock: bool = True,
+    blocks: dict[str, str] | None = None,
 ) -> list[ExecutionPlanItem]:
     # Resolve the session before touching large historical JSON payloads.
     plan_ids = db.scalars(select(ExecutionPlan.id).where(
@@ -921,7 +1112,7 @@ def _projection_items(
     active = ExecutionPlanItem.status.in_(RISK_OFF_EXPIRABLE_STATUSES)
     if mode == "late":
         candidate = and_(active, blocked.is_not(True))
-    elif mode == "block":
+    elif mode in {"block", "markets"}:
         candidate = or_(active, marker)
     elif mode == "observe":
         candidate = marker
@@ -942,13 +1133,27 @@ def _projection_items(
         .order_by(ExecutionPlanItem.id)
     )
     query = query.execution_options(populate_existing=True)
-    matching = [item for item in db.scalars(query) if _item_matches_scope(settings=settings, item=item)]
+    def needs_projection(item: ExecutionPlanItem) -> bool:
+        if not _item_matches_scope(settings=settings, item=item):
+            return False
+        if blocks is None:
+            return True
+        reason = _listing_block(_listing(item), blocks)
+        prior = (item.risk_context or {}).get(ADJUSTMENT_KEY)
+        marked = (isinstance(prior, dict) and prior.get("source") == SOURCE
+                  and prior.get("schema_version") == "core_buy_authority_projection_v1"
+                  and prior.get("action") == "block_new_buy")
+        if reason:
+            return not marked or not isinstance(prior, dict) or prior.get("reason_codes") != [reason]
+        return marked and item.status != "watch_expired"
+
+    matching = [item for item in db.scalars(query) if needs_projection(item)]
     if not lock or not matching:
         return matching
     locked = query.where(
         ExecutionPlanItem.id.in_([item.id for item in matching]),
     ).with_for_update(of=ExecutionPlanItem)
-    return [item for item in db.scalars(locked) if _item_matches_scope(settings=settings, item=item)]
+    return [item for item in db.scalars(locked) if needs_projection(item)]
 
 
 def _item_matches_scope(*, settings: Settings, item: ExecutionPlanItem) -> bool:
@@ -1205,41 +1410,61 @@ def core_buy_authority_block_reason(
     if state is None:
         return "core_buy_authority_missing"
     context = state.context if isinstance(state.context, dict) else {}
-    if state.fence_active and state.delivery_status == "accepted" and state.last_action == "block_new_buy":
-        if authority_details is not None:
-            authority_details.update(
-                reason_codes=context.get("reason_codes") or [],
-                blocked_markets=[
-                    e["market"] for e in context.get("market_evidence", [])
-                    if isinstance(e, dict) and e.get("action") == "block_new_buy"
-                    and e.get("market") in {"KOSPI", "KOSDAQ"}
-                ],
-                projection_pending=state.projection_pending,
-            )
-        return "core_buy_authority_blocked"
-    if authority_details is not None and state.delivery_status == "rejected_stale":
-        authority_details["freshness_failure"] = context.get("freshness_failure")
-    if state.projection_pending or state.delivery_status in {"conflict", "pending"}:
-        return "core_buy_authority_projection_pending"
-    if state.fence_active or state.last_action != "allow":
-        return "core_buy_authority_blocked"
-    source_observed_at = state.source_observed_at
-    if source_observed_at is None:
-        return "core_buy_authority_unavailable"
-    source_utc = _utc(source_observed_at)
-    if (
-        source_utc
-        < observed_at
-        - timedelta(seconds=settings.core_buy_authority_max_observation_age_seconds)
-        or source_utc
-        > observed_at
-        + timedelta(seconds=settings.core_buy_authority_max_future_skew_seconds)
-        or state.market_date != observed_at.astimezone(SEOUL).date()
-    ):
-        return "core_buy_authority_stale"
-    evidence, _ = _state_market_evidence(settings=settings, db=db, state=state)
-    if len(evidence) != 2 or any(e.action != "allow" or e.observed_at is None for e in evidence):
-        return "core_buy_authority_unavailable"
+    if context.get("market_policy") and state.delivery_status == "accepted":
+        market = _listing(plan_item)
+        blocks = context.get("market_blocks")
+        if not isinstance(blocks, dict):
+            return "core_buy_authority_unavailable"
+        reason = _listing_block(market, blocks)
+        if reason:
+            if authority_details is not None:
+                authority_details.update(reason_codes=[reason], blocked_markets=[market] if market else [],
+                                         projection_pending=state.projection_pending)
+            return "core_buy_authority_blocked"
+        if state.projection_pending and market in context.get("recovering_markets", []):
+            return "core_buy_authority_projection_pending"
+        rows, _ = _state_market_evidence(settings=settings, db=db, state=state)
+        evidence = [leg for leg in rows if leg.market == market]
+        if len(evidence) != 1 or evidence[0].action != "allow" or not evidence[0].breadth_fingerprint:
+            return "core_buy_authority_unavailable"
+        if not _trusted_market_evidence(settings=settings, evidence=evidence[0], now=observed_at):
+            return "core_buy_authority_stale"
+    else:
+        if state.fence_active and state.delivery_status == "accepted" and state.last_action == "block_new_buy":
+            if authority_details is not None:
+                authority_details.update(
+                    reason_codes=context.get("reason_codes") or [],
+                    blocked_markets=[
+                        e["market"] for e in context.get("market_evidence", [])
+                        if isinstance(e, dict) and e.get("action") == "block_new_buy"
+                        and e.get("market") in {"KOSPI", "KOSDAQ"}
+                    ],
+                    projection_pending=state.projection_pending,
+                )
+            return "core_buy_authority_blocked"
+        if authority_details is not None and state.delivery_status == "rejected_stale":
+            authority_details["freshness_failure"] = context.get("freshness_failure")
+        if state.projection_pending or state.delivery_status in {"conflict", "pending"}:
+            return "core_buy_authority_projection_pending"
+        if state.fence_active or state.last_action != "allow":
+            return "core_buy_authority_blocked"
+        source_observed_at = state.source_observed_at
+        if source_observed_at is None:
+            return "core_buy_authority_unavailable"
+        source_utc = _utc(source_observed_at)
+        if (
+            source_utc
+            < observed_at
+            - timedelta(seconds=settings.core_buy_authority_max_observation_age_seconds)
+            or source_utc
+            > observed_at
+            + timedelta(seconds=settings.core_buy_authority_max_future_skew_seconds)
+            or state.market_date != observed_at.astimezone(SEOUL).date()
+        ):
+            return "core_buy_authority_stale"
+        evidence, _ = _state_market_evidence(settings=settings, db=db, state=state)
+        if len(evidence) != 2 or any(e.action != "allow" or e.observed_at is None for e in evidence):
+            return "core_buy_authority_unavailable"
     from app.services.live_market_context import load_cached_live_market_regime_context
 
     cached = load_cached_live_market_regime_context(settings=settings, now=observed_at)
@@ -1300,15 +1525,23 @@ def project_plan_item_for_core_buy_authority(
         scope_fingerprint=hashlib.sha256(scope_material).hexdigest(),
         lock=True,
     )
-    if state is None or not state.fence_active:
+    if state is None:
         return False
     context = state.context if isinstance(state.context, dict) else {}
+    reasons = context.get("reason_codes") or ["active_core_buy_authority_fence"]
+    if context.get("market_policy") and state.delivery_status == "accepted":
+        reason = _listing_block(_listing(plan_item), context["market_blocks"])
+        if not reason:
+            return False
+        reasons = [reason]
+    elif not state.fence_active:
+        return False
     marker = (plan_item.risk_context or {}).get(ADJUSTMENT_KEY)
     if (
         isinstance(marker, dict)
         and marker.get("source") == SOURCE
         and marker.get("action") == "block_new_buy"
-        and marker.get("reason_codes") == context.get("reason_codes")
+        and marker.get("reason_codes") == reasons
     ):
         return False
     command_payload = {
@@ -1330,7 +1563,7 @@ def project_plan_item_for_core_buy_authority(
         "action": "block_new_buy",
         "authoritative": False,
         "source_status": "unavailable",
-        "reason_codes": context.get("reason_codes") or ["active_core_buy_authority_fence"],
+        "reason_codes": reasons,
         "required_markets": ["KOSPI", "KOSDAQ"],
         "market_evidence": [
             {

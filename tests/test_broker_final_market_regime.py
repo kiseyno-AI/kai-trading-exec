@@ -136,7 +136,7 @@ def test_caution_watch_opt_in_preserves_legacy_next_open_policy(monkeypatch, ena
     ) is None
 
 
-@pytest.mark.parametrize("identity", ["top", "nested", "conflicting", "unknown"])
+@pytest.mark.parametrize("identity", ["top", "nested", "conflicting", "unknown", "quantity_only"])
 @pytest.mark.parametrize("fx_case", ["none", "stale", "cached", "severe"])
 def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadth(monkeypatch, identity, fx_case) -> None:
     observed_at = "2026-11-05T00:59:30+00:00"
@@ -159,7 +159,7 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
             "breadth_completeness": {
                 "status": "bounded", "expected_symbol_count": 935,
                 "observed_symbol_count": 905, "unobserved_symbol_count": 30,
-                "coverage_ratio": 0.967914, "risk_count_basis": "unobserved_as_decliners",
+                "coverage_ratio": 0.967914, "risk_count_basis": "observed_only",
                 "limit_bucket_semantics": "included_in_direction_counts",
                 "verification_basis": "kis_directional_buckets_with_same_date_completed_master_upper_bound",
                 "master_count_relation": "upper_bound",
@@ -187,6 +187,10 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
     if identity != "unknown":
         payload["markets"]["kosdaq"] = deepcopy(payload["markets"]["kospi"])
         payload["markets"]["kosdaq"]["label"] = "KOSDAQ"
+        # Give the peer the opposite posture, keeping both markets valid.
+        peer = payload["markets"]["kospi" if identity == "nested" else "kosdaq"]
+        peer["advancers"] = peer["breadth_raw_buckets"]["advancers"] = 650 if fx_case == "severe" else 200
+        peer["decliners"] = peer["breadth_raw_buckets"]["decliners"] = 230 if fx_case == "severe" else 680
     converted = market_regime_context_from_market_snapshot(payload, fetched_at=CHECKED_AT)
     monkeypatch.setattr(broker_orders, "load_cached_live_market_regime_context", lambda **_kwargs: converted)
 
@@ -204,7 +208,11 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
         lambda **kwargs: {**kwargs["account_context"], "sector_mapping_complete": True},
     )
     item = _plan_item()
-    if identity != "top":
+    if identity == "quantity_only":
+        monkeypatch.setattr(broker_orders, "is_core_managed_live_krx_buy", lambda **_: True)
+        item.risk_context = {"market": "KRX"}
+        item.quantity_policy = {"market_regime_context": {"market": "KOSPI"}}
+    elif identity != "top":
         item.risk_context = {
             "market": "KOSPI" if identity == "conflicting" else "KRX",
             "decider_handoff_context": {"market_regime_context": {
@@ -220,7 +228,7 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
         **common, evaluated_at=CHECKED_AT,
     )
     assert item.risk_context == original_risk
-    if identity in {"conflicting", "unknown"}:
+    if identity in {"conflicting", "unknown", "quantity_only"}:
         assert result[0] == "market_regime_final_evidence_unavailable"
         assert result[1] == "final broker boundary cannot prove current breadth for the target KRX market"
         return
@@ -228,6 +236,9 @@ def test_final_broker_boundary_accepts_bounded_normal_and_rejects_expired_breadt
         assert result[0] == "market_regime_final_boundary_changed"
         assert result[2]["reason_code"] == "market_breadth_risk_off"
         assert result[2]["posture"] == "risk_off"
+        assert result[2]["audit"]["market"] == ("KOSDAQ" if identity == "nested" else "KOSPI")
+        assert result[2]["audit"]["breadth"]["market_symbol_count"] == 905
+        assert result[2]["audit"]["breadth"]["down_count"] == 680
     else:
         assert result is None
     expired = broker_orders._evaluate_final_market_regime_boundary(

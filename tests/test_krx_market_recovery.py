@@ -28,10 +28,11 @@ def stock_baseline(**overrides):
 
 def recovery_market_snapshot(*, observed_at=NOW, unobserved=0, optional_fx_missing=False):
     anchor = NOW - timedelta(minutes=10)
+    observed_count = 941 - unobserved
     samples = [
         {'observed_at': (anchor + timedelta(minutes=minutes)).isoformat(),
-         'value': value, 'change_percent': change, 'up_ratio': advances / 941,
-         'up_ratio_upper': (advances + unobserved) / 941}
+         'value': value, 'change_percent': change, 'up_ratio': advances / observed_count,
+         'up_ratio_upper': advances / observed_count}
         for minutes, value, change, advances in (
             (0, 2700.0, 0.0, 400), (5, 2705.0, 0.2, 420), (10, 2710.0, 0.4, 442),
         ) if anchor + timedelta(minutes=minutes) <= observed_at
@@ -39,15 +40,15 @@ def recovery_market_snapshot(*, observed_at=NOW, unobserved=0, optional_fx_missi
     row = _ready_market(
         'KOSPI', observed_at.isoformat(), index_code='0001',
         value=samples[-1]['value'], change_percent=samples[-1]['change_percent'],
-        advancers=round(samples[-1]['up_ratio'] * 941), unchanged=50,
-        decliners=941 - round(samples[-1]['up_ratio'] * 941) - 50 - unobserved,
+        advancers=round(samples[-1]['up_ratio'] * observed_count), unchanged=50,
+        decliners=observed_count - round(samples[-1]['up_ratio'] * observed_count) - 50,
     )
     if unobserved:
         row['breadth_completeness'].update({
             'status': 'bounded', 'expected_symbol_count': 941,
             'observed_symbol_count': 941 - unobserved, 'unobserved_symbol_count': unobserved,
             'coverage_ratio': round((941 - unobserved) / 941, 6),
-            'risk_count_basis': 'unobserved_as_decliners', 'master_count_relation': 'upper_bound',
+            'risk_count_basis': 'observed_only', 'master_count_relation': 'upper_bound',
             'verification_basis': 'kis_directional_buckets_with_same_date_completed_master_upper_bound',
         })
         row['breadth_completeness']['expected_universe'].update({
@@ -56,6 +57,7 @@ def recovery_market_snapshot(*, observed_at=NOW, unobserved=0, optional_fx_missi
     row['index_leg']['observation_payload_match'] = True
     row['intraday_context'] = {
         'schema_version': 'krx_market_intraday_v1', 'source': 'kis_index_intraday_bar',
+        'risk_count_basis': 'observed_only',
         'market': 'KOSPI', 'index_code': '0001', 'session_date': '2026-09-10',
         'observed_at': observed_at.isoformat(),
         'status': 'ready' if len(samples) >= 3 else 'warming',
@@ -174,7 +176,7 @@ def test_incomplete_or_deteriorating_evidence_retains_caution_fraction(tmp_path,
     elif case == 'index_declining':
         trend['observations'][-1]['value'] = 2690.0
     elif case == 'breadth_flat':
-        trend['observations'][0]['up_ratio_upper'] = trend['observations'][-1]['up_ratio']
+        trend['observations'][0]['up_ratio'] = trend['observations'][0]['up_ratio_upper'] = trend['observations'][-1]['up_ratio']
     elif case == 'baseline_snapshot_mismatch':
         baseline['snapshot_id'] = 'other-snapshot'
     elif case == 'baseline_missing':
@@ -225,13 +227,17 @@ def test_incomplete_or_deteriorating_evidence_retains_caution_fraction(tmp_path,
 
 
 @pytest.mark.parametrize('case', ['duplicate', 'out_of_order', 'prior_session', 'future', 'other_market',
-                                 'other_index', 'membership_changed', 'missing_value', 'nonfinite'])
+                                 'other_index', 'membership_changed', 'missing_value', 'nonfinite',
+                                 'old_basis', 'missing_basis', 'inferred_advancers'])
 def test_snapshot_adapter_omits_invalid_recovery_history_without_losing_breadth(case):
     from app.services.krx_watch_market_context import validated_krx_intraday_context
 
     context = recovery_market_context()
     breadth = context['market_breadth']
     trend = deepcopy(breadth['intraday_context'])
+    breadth = {**breadth, 'expected_universe': {'membership_sha256': '0' * 64},
+               'up_ratio': str(Decimal(442) / 941)}
+    assert validated_krx_intraday_context(trend, breadth=breadth, index_value=2710.0, checked_at=NOW) is not None
     if case == 'duplicate':
         trend['observations'][1]['observed_at'] = trend['observations'][0]['observed_at']
     elif case == 'out_of_order':
@@ -244,13 +250,18 @@ def test_snapshot_adapter_omits_invalid_recovery_history_without_losing_breadth(
         trend['market'] = 'KOSDAQ'
     elif case == 'other_index':
         trend['index_code'] = '1001'
+    elif case == 'old_basis':
+        trend['risk_count_basis'] = 'unobserved_as_decliners'
+    elif case == 'missing_basis':
+        trend.pop('risk_count_basis')
+    elif case == 'inferred_advancers':
+        trend['observations'][0]['up_ratio_upper'] += 0.03
     elif case == 'membership_changed':
         trend['membership_sha256'] = 'a' * 64
     elif case == 'missing_value':
         trend['observations'][0].pop('value')
     else:
         trend['observations'][0]['value'] = float('nan')
-    breadth = {**breadth, 'expected_universe': {'membership_sha256': '0' * 64}}
     assert validated_krx_intraday_context(trend, breadth=breadth, index_value=2710.0, checked_at=NOW) is None
     assert breadth['up_count'] == 442
 
@@ -290,8 +301,8 @@ def test_recovery_does_not_relax_risk_off_or_sector_rejection(tmp_path, guard):
         assert decision.multiplier == Decimal('0.5')
 
 
-@pytest.mark.parametrize(('unobserved', 'expected'), [(25, Decimal('1')), (35, Decimal('0.33'))])
-def test_bounded_breadth_requires_interval_dominance(tmp_path, unobserved, expected):
+@pytest.mark.parametrize('unobserved', [25, 35])
+def test_bounded_recovery_compares_only_observed_breadth(tmp_path, unobserved):
     settings = Settings(
         database_url=f'sqlite:///{tmp_path / "bounds.db"}',
         runtime_mode='live', automation_enabled=True,
@@ -304,7 +315,9 @@ def test_bounded_breadth_requires_interval_dominance(tmp_path, unobserved, expec
         settings=settings, context=context, market_date=NOW.date(), original_quantity=7,
         original_notional=Decimal('700'), reference_price=Decimal('100'), krx_core_watch=True, now=NOW,
     )
-    assert decision.multiplier == expected
+    assert decision.posture == 'caution'
+    assert decision.multiplier == Decimal('1')
+    assert decision.audit['krx_market_recovery']['status'] == 'restored'
 
 
 def test_recovery_flag_defaults_off_and_does_not_enable_automation():
