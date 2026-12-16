@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -2305,6 +2306,41 @@ def test_stop_drains_daily_krx_position_discovery(
             await coordinator.stop()
 
     asyncio.run(scenario())
+
+
+def test_daily_discovery_survives_exhausted_snapshot_reloads(monkeypatch) -> None:
+    settings = Settings(database_url="sqlite:///:memory:", runtime_mode="live")
+    engine = create_db_engine(settings)
+    coordinator = AutonomousRuntimeCoordinator(
+        settings=settings,
+        session_factory=create_session_factory(engine),
+        broker_adapter_factory=lambda settings: Mock(),
+    )
+    coordinator._monitoring_state.last_success_at = datetime.now(UTC)
+    monkeypatch.setattr(coordinator, "_krx_calendar_refresh_due", lambda now: False)
+    monkeypatch.setattr(autonomous_runtime, "_is_regular_market_session", lambda **_: True)
+    reconcile = Mock()
+    monkeypatch.setattr(autonomous_runtime, "_sync_positions_for_monitoring_routes", reconcile)
+    sleeps: list[float] = []
+
+    def load(loaded_at):
+        if not sleeps:
+            coordinator.invalidate_monitoring_runtime_snapshot(reason="plan_revision")
+        return MonitoringRuntimeSnapshot(loaded_at, [], {}, [], [])
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        coordinator._stopping = len(sleeps) == 2
+
+    monkeypatch.setattr(coordinator, "_load_monitoring_runtime_snapshot", load)
+    monkeypatch.setattr(autonomous_runtime.asyncio, "sleep", sleep)
+    try:
+        asyncio.run(coordinator._run_daily_krx_position_discovery_loop())
+        assert sleeps == [30, 30]
+        reconcile.assert_called_once()
+        assert coordinator._monitoring_snapshot_last_reconciled_at is not None
+    finally:
+        engine.dispose()
 
 
 def test_daily_position_discovery_skips_authoritative_krx_holiday(
@@ -4678,6 +4714,83 @@ def test_monitoring_snapshot_invalidation_forces_one_reload_inside_ttl(monkeypat
     assert first.symbols == ["005930", "000660"]
     assert second is first
     assert refresh_count == 1
+
+
+@pytest.mark.parametrize("when", ["balance", "snapshot", "continuous"])
+def test_live_monitoring_reloads_superseded_work_without_repeating_balance(
+    monkeypatch, when: str,
+) -> None:
+    settings = Settings(database_url="sqlite:///:memory:", runtime_mode="live")
+    engine = create_db_engine(settings)
+    coordinator = AutonomousRuntimeCoordinator(
+        settings=settings,
+        session_factory=create_session_factory(engine),
+        broker_adapter_factory=lambda settings: Mock(),
+    )
+    now = datetime(2026, 12, 16, 1, 20, tzinfo=UTC)
+    balances = loads = 0
+
+    def reconcile(**kwargs):
+        nonlocal balances
+        balances += 1
+        if when == "balance":
+            coordinator.invalidate_monitoring_runtime_snapshot(reason="plan_revision")
+
+    def load(loaded_at):
+        nonlocal loads
+        loads += 1
+        stale = (when == "continuous" and loaded_at == now) or (when == "snapshot" and loads == 1)
+        if stale:
+            coordinator.invalidate_monitoring_runtime_snapshot(reason="core_buy_authority_projection_changed")
+        return MonitoringRuntimeSnapshot(
+            loaded_at=loaded_at, symbols=["005930"] if stale else [],
+            positions_by_symbol={}, items=[], filled_today_symbols=[],
+        )
+
+    monkeypatch.setattr(autonomous_runtime, "_sync_positions_for_monitoring_routes", reconcile)
+    monkeypatch.setattr(coordinator, "_load_monitoring_runtime_snapshot", load)
+    monkeypatch.setattr(coordinator, "_reconcile_monitoring_orders_if_due", lambda **kwargs: False)
+    try:
+        if when == "continuous":
+            with pytest.raises(RuntimeError, match="invalidated"):
+                coordinator._monitoring_cycle_sync(now)
+            assert coordinator._monitoring_runtime_snapshot is None
+            assert 1 < loads <= 3
+            result = coordinator._monitoring_cycle_sync(now + timedelta(seconds=1))
+            assert result["monitored_symbols"] == []
+            assert coordinator._monitoring_snapshot_last_reconciled_at == now
+        else:
+            result = coordinator._monitoring_cycle_sync(now)
+            assert result["monitored_symbols"] == []
+            snapshot = result["runtime_snapshot"]
+            assert isinstance(snapshot, dict) and snapshot["symbols"] == []
+            assert coordinator._monitoring_snapshot_last_reconciled_at == now
+            assert loads == (1 if when == "balance" else 2)
+        assert balances == 1
+    finally:
+        engine.dispose()
+
+
+def test_revocation_during_snapshot_logging_does_not_return_retired_symbols(monkeypatch) -> None:
+    coordinator = AutonomousRuntimeCoordinator(
+        settings=Settings(database_url="sqlite:///:memory:", runtime_mode="paper"),
+        session_factory=Mock(),
+        broker_adapter_factory=lambda settings: Mock(),
+    )
+    revoked = False
+
+    def log(message, *args, **kwargs):
+        nonlocal revoked
+        if not revoked and message.startswith("monitoring_runtime_snapshot_"):
+            revoked = True
+            coordinator.invalidate_monitoring_runtime_snapshot(reason="plan_revoked")
+
+    def load(loaded_at):
+        return MonitoringRuntimeSnapshot(loaded_at, [] if revoked else ["005930"], {}, [], [])
+
+    monkeypatch.setattr(autonomous_runtime.LOGGER, "info", log)
+    monkeypatch.setattr(coordinator, "_load_monitoring_runtime_snapshot", load)
+    assert coordinator._ensure_monitoring_runtime_snapshot(datetime.now(UTC)).symbols == []
 
 
 def test_monitoring_snapshot_refreshes_publish_in_db_observation_order(

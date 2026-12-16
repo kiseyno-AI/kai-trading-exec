@@ -2904,10 +2904,22 @@ def sync_execution_positions_from_broker_snapshot(
     symbols: set[str] | None = None,
     exchange: str = "KRX",
     discover_holdings_only: bool = False,
+    include_krx_holdings: bool = False,
     commit: bool = True,
     authenticated_access_token: str | None = None,
 ) -> dict[str, object]:
     normalized_symbols = _normalize_symbols(symbols)
+    normalized_provider = str(adapter.provider or "").strip().lower()
+    if include_krx_holdings and (
+        normalized_provider != "kis"
+        or exchange != "KRX"
+        or normalized_symbols is None
+        or discover_holdings_only
+    ):
+        raise ValueError("combined KRX discovery requires explicit KIS KRX targets")
+    # KIS domestic balances are account-wide. Use a single observation for both
+    # discovered holdings and proof of absence for explicitly routed symbols.
+    request_symbols = None if include_krx_holdings else normalized_symbols
     if authenticated_access_token is None:
         if not commit:
             raise ValueError(
@@ -2925,10 +2937,9 @@ def sync_execution_positions_from_broker_snapshot(
         access_token = authenticated_access_token
     snapshot = adapter.get_account_snapshot(
         access_token,
-        symbols=sorted(normalized_symbols) if normalized_symbols is not None else None,
+        symbols=sorted(request_symbols) if request_symbols is not None else None,
         exchange=exchange,
     )
-    normalized_provider = str(adapter.provider or "").strip().lower()
     if not snapshot.holdings_complete:
         partial_exposure = _supersede_kis_krx_flat_proof_from_partial_exposure(
             settings=settings,
@@ -2936,7 +2947,7 @@ def sync_execution_positions_from_broker_snapshot(
             snapshot=snapshot,
             normalized_provider=normalized_provider,
             requested_exchange=exchange,
-            symbols=normalized_symbols,
+            symbols=request_symbols,
         )
         if partial_exposure["superseded_count"]:
             if commit:
@@ -3007,7 +3018,9 @@ def sync_execution_positions_from_broker_snapshot(
             raise ValueError("holdings-only discovery requires symbols=None")
         tracked_symbols = {holding.symbol for holding in routed_holdings}
     elif normalized_symbols is not None:
-        tracked_symbols = normalized_symbols
+        tracked_symbols = set(normalized_symbols)
+        if include_krx_holdings:
+            tracked_symbols.update(holding.symbol for holding in routed_holdings)
     else:
         local_symbols = {
             position.symbol

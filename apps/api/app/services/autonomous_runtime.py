@@ -94,6 +94,7 @@ MONITORING_LOOP_WORKER_NAME = "monitoring_dispatch_loop"
 WATCH_EXEC_AGENT_SIZING_WORKER_NAME = "watch_exec_agent_sizing_loop"
 NXT_ELIGIBLE_SYNC_WORKER_NAME = "nxt_eligible_sync_loop"
 MAX_STATUS_DETAIL_ITEMS = 20
+MONITORING_SNAPSHOT_LOAD_ATTEMPTS = 3
 KRX_TIMEZONE = ZoneInfo("Asia/Seoul")
 US_EASTERN_TIMEZONE = ZoneInfo("America/New_York")
 US_EQUITY_EXCHANGES = frozenset(
@@ -372,6 +373,10 @@ class MonitoringRuntimeSnapshot:
                 else None
             ),
         }
+
+
+class _MonitoringSnapshotSuperseded(RuntimeError):
+    """No stable monitoring workset was available within the reload budget."""
 
 
 @dataclass(frozen=True)
@@ -1744,29 +1749,17 @@ class AutonomousRuntimeCoordinator:
     def _ensure_monitoring_runtime_snapshot(self, now: datetime) -> MonitoringRuntimeSnapshot:
         with self._lock:
             snapshot = self._monitoring_runtime_snapshot
-        refresh_reason: str | None = None
-        if snapshot is None:
-            refresh_reason = "monitoring_snapshot_missing"
-        else:
-            max_age_seconds = max(
-                int(self.settings.exec_agent_max_account_snapshot_age_seconds),
-                1,
-            )
-            age_seconds = (
-                _coerce_utc_datetime(now) - _coerce_utc_datetime(snapshot.loaded_at)
-            ).total_seconds()
-            if age_seconds >= max_age_seconds:
-                refresh_reason = "monitoring_snapshot_ttl_expired"
-        if refresh_reason is not None:
-            self._refresh_monitoring_runtime_snapshot(
-                loaded_at=now,
-                reason=refresh_reason,
-                reconcile_broker=False,
-            )
-        with self._lock:
-            snapshot = self._monitoring_runtime_snapshot
-        assert snapshot is not None
-        return snapshot
+            if snapshot is not None:
+                age_seconds = (
+                    _coerce_utc_datetime(now) - _coerce_utc_datetime(snapshot.loaded_at)
+                ).total_seconds()
+                if age_seconds < max(int(self.settings.exec_agent_max_account_snapshot_age_seconds), 1):
+                    return snapshot
+        return self._refresh_monitoring_runtime_snapshot(
+            loaded_at=now,
+            reason="monitoring_snapshot_missing" if snapshot is None else "monitoring_snapshot_ttl_expired",
+            reconcile_broker=False,
+        )
 
     def invalidate_monitoring_runtime_snapshot(self, *, reason: str) -> None:
         with self._lock:
@@ -1812,8 +1805,6 @@ class AutonomousRuntimeCoordinator:
         reason: str,
         reconcile_broker: bool,
     ) -> MonitoringRuntimeSnapshot:
-        with self._lock:
-            refresh_generation = self._monitoring_snapshot_generation
         broker_reconciliation_succeeded = False
         if reconcile_broker and self.settings.runtime_mode == "live":
             adapter = self._broker_adapter_for_cycle()
@@ -1836,32 +1827,38 @@ class AutonomousRuntimeCoordinator:
                     )
                 else:
                     broker_reconciliation_succeeded = True
-        snapshot = self._load_monitoring_runtime_snapshot(loaded_at)
-        with self._lock:
-            if self._monitoring_snapshot_generation != refresh_generation:
-                self.invalidate_monitoring_price_runtime_context(
-                    reason="monitoring_snapshot_refresh_superseded"
-                )
-                raise RuntimeError(
-                    "monitoring snapshot was invalidated while it was being refreshed"
-                )
-            self._monitoring_runtime_snapshot = snapshot
-            self._monitoring_next_no_price_db_check_at = None
-            if broker_reconciliation_succeeded:
-                self._monitoring_snapshot_last_reconciled_at = loaded_at
-        LOGGER.info(
-            "monitoring_runtime_snapshot_refreshed",
-            extra={
-                "reason": reason,
-                "runtime_mode": self.settings.runtime_mode,
-                "symbol_count": len(snapshot.symbols),
-                "item_count": len(snapshot.items),
-                "position_count": len(snapshot.positions_by_symbol),
-                "reconcile_broker": reconcile_broker,
-                "broker_reconciliation_succeeded": broker_reconciliation_succeeded,
-            },
-        )
-        return snapshot
+        # A revision during broker I/O is already visible to the first read.
+        # Only replay snapshot assembly, never the committed reconciliation.
+        for attempt in range(MONITORING_SNAPSHOT_LOAD_ATTEMPTS):
+            with self._lock:
+                refresh_generation = self._monitoring_snapshot_generation
+            snapshot = self._load_monitoring_runtime_snapshot(loaded_at)
+            LOGGER.info(
+                "monitoring_runtime_snapshot_loaded",
+                extra={
+                    "reason": reason,
+                    "runtime_mode": self.settings.runtime_mode,
+                    "symbol_count": len(snapshot.symbols),
+                    "item_count": len(snapshot.items),
+                    "position_count": len(snapshot.positions_by_symbol),
+                    "reconcile_broker": reconcile_broker,
+                    "broker_reconciliation_succeeded": broker_reconciliation_succeeded,
+                },
+            )
+            with self._lock:
+                # A superseded load has already cleared the workset. The next
+                # cycle must rebuild it, but the balance commit remains valid.
+                if broker_reconciliation_succeeded:
+                    self._monitoring_snapshot_last_reconciled_at = loaded_at
+                if self._monitoring_snapshot_generation == refresh_generation:
+                    self._monitoring_runtime_snapshot = snapshot
+                    self._monitoring_next_no_price_db_check_at = None
+                    return snapshot
+            self.invalidate_monitoring_price_runtime_context(
+                reason="monitoring_snapshot_refresh_superseded"
+            )
+            LOGGER.info("monitoring_snapshot_refresh_superseded attempt=%d", attempt + 1)
+        raise _MonitoringSnapshotSuperseded("monitoring snapshot repeatedly invalidated during refresh")
 
     def _reconcile_and_refresh_monitoring_snapshot_if_due(self, now: datetime) -> bool:
         with self._monitoring_reconciliation_mutex:
@@ -1898,10 +1895,13 @@ class AutonomousRuntimeCoordinator:
                 self._monitoring_state.last_success_at is not None
                 and not self._broker_positions_reconciled_on_market_date(now)
             ):
-                await self._run_in_thread(
-                    self._reconcile_and_refresh_monitoring_snapshot_if_due,
-                    now,
-                )
+                try:
+                    await self._run_in_thread(
+                        self._reconcile_and_refresh_monitoring_snapshot_if_due,
+                        now,
+                    )
+                except _MonitoringSnapshotSuperseded:
+                    LOGGER.warning("daily_position_discovery_snapshot_superseded")
             if self._stopping:
                 return
             await asyncio.sleep(30)

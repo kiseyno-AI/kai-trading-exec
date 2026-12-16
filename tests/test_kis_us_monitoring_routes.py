@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import cast
 
 import pytest
 from sqlalchemy import select
@@ -10,6 +11,8 @@ from app.api.schemas.execution import MonitoringPriceRequest
 from app.broker.base import (
     BrokerAccountHolding,
     BrokerAccountSnapshot,
+    BrokerAdapter,
+    BrokerAdapterError,
     BrokerConfig,
     BrokerReconnectHandle,
     BrokerTokenGrant,
@@ -220,12 +223,16 @@ def test_kis_monitoring_loader_ignores_foreign_provider_stop_without_mutating_it
     engine.dispose()
 
 
-def test_kis_krx_discovery_zeroes_preexisting_broker_absent_holding() -> None:
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_kis_krx_discovery_and_absence_use_one_complete_read_per_refresh(mode) -> None:
     settings, engine, db = _session()
+    settings = settings.model_copy(
+        update={"runtime_mode": mode, "execution_position_account_scope": "test-route"}
+    )
     identity = build_position_identity(settings=settings, provider="kis", exchange="KRX")
     db.add(
         ExecutionPosition(
-            mode="paper",
+            mode=mode,
             provider=identity.provider,
             account_scope=identity.account_scope,
             exchange=identity.exchange,
@@ -235,10 +242,22 @@ def test_kis_krx_discovery_zeroes_preexisting_broker_absent_holding() -> None:
             updated_from="reconciliation",
         )
     )
+    newer = ExecutionPosition(
+        mode=mode,
+        provider=identity.provider,
+        account_scope=identity.account_scope,
+        exchange=identity.exchange,
+        symbol="005380",
+        quantity=4,
+        last_reconciled_at=datetime(2026, 8, 19, 1, 1, tzinfo=UTC),
+    )
+    legacy = ExecutionPosition(mode=mode, symbol="035420", quantity=2)
+    db.add_all([newer, legacy])
     db.commit()
 
     class FlatSnapshotBroker:
         provider = "kis"
+        complete = True
 
         def __init__(self) -> None:
             self.snapshot_calls: list[tuple[list[str] | None, str]] = []
@@ -246,7 +265,7 @@ def test_kis_krx_discovery_zeroes_preexisting_broker_absent_holding() -> None:
         def describe(self) -> BrokerConfig:
             return BrokerConfig(
                 provider="kis",
-                mode="paper",
+                mode=mode,
                 configured=True,
                 api_base_url="https://stub.kis.local",
             )
@@ -274,6 +293,7 @@ def test_kis_krx_discovery_zeroes_preexisting_broker_absent_holding() -> None:
                 available_cash=Decimal("1000000"),
                 observed_at=datetime(2026, 8, 19, 1, 0, tzinfo=UTC),
                 source="stub:account_snapshot",
+                holdings_complete=self.complete,
                 holdings=(
                     [
                         BrokerAccountHolding(
@@ -282,25 +302,23 @@ def test_kis_krx_discovery_zeroes_preexisting_broker_absent_holding() -> None:
                             average_price=Decimal("120000"),
                         )
                     ]
-                    if symbols is None
+                    if self.complete and symbols is None
                     else []
                 ),
             )
 
     broker = FlatSnapshotBroker()
+    adapter = cast(BrokerAdapter, broker)
 
     monitoring._sync_positions_for_monitoring_routes(
         settings=settings,
         db=db,
-        adapter=broker,
+        adapter=adapter,
         symbols=None,
         discover_krx_holdings=True,
     )
 
-    assert broker.snapshot_calls == [
-        (None, "KRX"),
-        (["005930"], "KRX"),
-    ]
+    assert broker.snapshot_calls == [(None, "KRX")]
     existing = db.scalar(
         select(ExecutionPosition).where(ExecutionPosition.symbol == "005930")
     )
@@ -310,6 +328,24 @@ def test_kis_krx_discovery_zeroes_preexisting_broker_absent_holding() -> None:
         select(ExecutionPosition).where(ExecutionPosition.symbol == "000660")
     )
     assert discovered is not None
+    assert discovered.quantity == 3
+    assert discovered.last_reconciled_at == existing.last_reconciled_at
+    db.refresh(newer)
+    db.refresh(legacy)
+    assert newer.quantity == 4
+    assert legacy.quantity == 2 and legacy.account_scope is None
+
+    broker.complete = False
+    with pytest.raises(BrokerAdapterError, match="holdings coverage is incomplete"):
+        monitoring._sync_positions_for_monitoring_routes(
+            settings=settings,
+            db=db,
+            adapter=adapter,
+            symbols=None,
+            discover_krx_holdings=True,
+        )
+    assert broker.snapshot_calls == [(None, "KRX"), (None, "KRX")]
+    db.refresh(discovered)
     assert discovered.quantity == 3
     db.close()
     engine.dispose()

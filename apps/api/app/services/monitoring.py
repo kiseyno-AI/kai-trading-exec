@@ -13642,7 +13642,7 @@ def _sync_positions_for_monitoring_routes(
         )
 
     discovery_exchanges = set()
-    if discover_krx_holdings:
+    if discover_krx_holdings and not tracked_symbols:
         discovery_exchanges.add("KRX")
     if discover_us_holdings:
         discovery_exchanges.update(("NASD", "NYSE", "AMEX"))
@@ -13720,6 +13720,9 @@ def _sync_positions_for_monitoring_routes(
             exchange = "KRX"
         symbols_by_exchange.setdefault(exchange, set()).add(symbol)
 
+    if discover_krx_holdings:
+        # Still discover domestic holdings when every tracked position is overseas.
+        symbols_by_exchange.setdefault("KRX", set())
     for exchange, routed_symbols in sorted(symbols_by_exchange.items()):
         sync_execution_positions_from_broker_snapshot(
             settings=settings,
@@ -13727,6 +13730,7 @@ def _sync_positions_for_monitoring_routes(
             adapter=adapter,
             symbols=routed_symbols,
             exchange=exchange,
+            include_krx_holdings=discover_krx_holdings and exchange == "KRX",
         )
 
 

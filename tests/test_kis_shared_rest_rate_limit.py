@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 import time
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -221,8 +223,8 @@ def test_exec_sends_nothing_when_shared_budget_is_unsafe(monkeypatch, tmp_path: 
     assert sent == []
 
 
-def test_network_get_retries_enter_the_shared_budget_again(monkeypatch, tmp_path: Path):
-    from urllib.error import URLError
+@pytest.mark.parametrize("failure", ["network", "balance_500"])
+def test_get_retries_enter_the_shared_budget_again(monkeypatch, tmp_path: Path, failure):
     starts = []
 
     class Response:
@@ -235,6 +237,8 @@ def test_network_get_retries_enter_the_shared_budget_again(monkeypatch, tmp_path
     def fake_open(*_args, **_kwargs):
         starts.append(time.monotonic())
         if len(starts) == 1:
+            if failure == "balance_500":
+                raise HTTPError("test", 500, "server error", {}, BytesIO(b""))
             raise URLError('temporary fake network failure')
         return Response()
 
@@ -244,11 +248,51 @@ def test_network_get_retries_enter_the_shared_budget_again(monkeypatch, tmp_path
         kis_token_cache_directory=str(tmp_path), kis_min_request_interval_seconds=0,
         kis_get_network_retry_attempts=1, kis_get_network_retry_backoff_seconds=0,
     ))
+    path = kis_module.KIS_BALANCE_PATH if failure == "balance_500" else "/quote"
     assert adapter.http_client.get_json(
-        url='https://broker.invalid/quote', headers={}, params={}, timeout_seconds=1,
+        url=f'https://broker.invalid{path}', headers={}, params={"page": "2"}, timeout_seconds=1,
     ).status_code == 200
     assert len(starts) == 2
     assert starts[1] - starts[0] >= .09
+
+
+@pytest.mark.parametrize(("path", "status", "body", "headers", "budget", "expected"), [
+    (kis_module.KIS_BALANCE_PATH, 500, b"", {}, 0, 1),
+    (kis_module.KIS_BALANCE_PATH, 503, b"", {}, 3, 2),
+    (kis_module.KIS_BALANCE_PATH, 500, b"", None, 1, 2),
+    (kis_module.KIS_BALANCE_PATH, 503, b"", {"Retry-After": "10"}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 429, b"", {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 401, b"", {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 500, b'{"msg_cd":"EGW02007"}', {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 500, b'{"msg_cd":"EGW00201"}', {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 500, b'{"msg_cd":"EGW00123"}', {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 500, b'{"code":"EGW00201"}', {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 500, b'{"error_code":"EGW00201"}', {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 500, b'{"msg1":"Rate limit exceeded"}', {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 500, b'{"error":"auth"}', {}, 1, 1),
+    (kis_module.KIS_BALANCE_PATH, 500, b'{"code":"private-value"}', {}, 1, 1),
+    (kis_module.KIS_CURRENT_PRICE_PATH, 500, b"", {}, 1, 1),
+])
+def test_balance_retry_is_bounded_and_does_not_retry_business_errors(
+    monkeypatch, caplog, path, status, body, headers, budget, expected,
+):
+    calls = []
+
+    def fail(request, **kwargs):
+        calls.append(request.get_method())
+        raise HTTPError("test", status, "sensitive text", headers, BytesIO(body))
+
+    monkeypatch.setattr(kis_module, "urlopen", fail)
+    client = kis_module.UrllibJsonHttpClient(get_network_retry_attempts=budget)
+    with pytest.raises(kis_module.BrokerAdapterError):
+        client.get_json(
+            url=f"https://broker.invalid{path}", headers={}, params={"account": "private-value"},
+            timeout_seconds=1,
+        )
+    assert calls == ["GET"] * expected
+    if b"EGW00201" in body:
+        assert "EGW00201" in caplog.text and "500" in caplog.text
+    assert "private-value" not in caplog.text and "sensitive text" not in caplog.text
 
 
 @pytest.mark.parametrize('previous_admission', [False, True])
