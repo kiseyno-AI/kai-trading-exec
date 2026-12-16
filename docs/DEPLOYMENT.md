@@ -101,7 +101,10 @@ API; do not handcraft observation IDs or material fingerprints.
    Keep parent plans and unrelated writers out of this lock sequence.
    Confirm repeated blocks retain their latest market evidence without new
    per-item writes for already covered entries.
-4. Check the latest matching ACK for `applied` or `duplicate` and
+4. Upgrade Exec before enabling the new policy on Core. A legacy receiver
+   may reject the policy with HTTP 422. A missing market list in a response to
+   the new policy also prevents new entries.
+   Check the latest matching ACK for `applied` or `duplicate` and
    `projection_pending=false`. With `observed_only_per_market_v1`, test a
    mixed decision. Confirm `fence_active=true` and only the healthy market in
    `allowed_markets`. Verify that unknown and conflicting listings stay blocked.

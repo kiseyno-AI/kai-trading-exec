@@ -232,3 +232,70 @@ def test_allow_without_a_breadth_hash_only_fails_for_that_leg(runtime):
     assert ack.allowed_markets == ["KOSDAQ"]
     assert reason(env, pi) == "core_buy_authority_blocked"
     assert reason(env, dq) is None
+
+
+@pytest.mark.parametrize("key", ["market_blocks", "recovering_markets"])
+def test_interrupted_projection_with_incomplete_context_fences_both_until_new_proof(runtime, key):
+    env, pi, dq = runtime
+    apply(env, packet())
+    release = packet(allow=("KOSPI", "KOSDAQ"), second=2)
+    with (
+        patch("app.services.core_buy_authority._project_scope", side_effect=RuntimeError("busy")),
+        pytest.raises(RuntimeError, match="busy"),
+    ):
+        apply(env, release)
+    state = env["db"].scalar(select(CoreBuyAuthorityState))
+    state.context = {k: v for k, v in state.context.items() if k != key}
+    env["db"].commit()
+    assert reason(env, pi, 2) is not None
+    ack = apply(env, release, on_recovered=lambda: pytest.fail("unsafe recovery"))
+    assert not ack.projection_pending and ack.fence_active and ack.allowed_markets == []
+    assert reason(env, dq, 2) == "core_buy_authority_blocked"
+    assert apply(env, packet(second=3)).allowed_markets == ["KOSDAQ"]
+
+
+def test_replayed_expired_leg_advances_block_epoch_once(runtime):
+    env, pi, dq = runtime
+    both = packet(allow=("KOSPI", "KOSDAQ"), second=46, kospi_time=START)
+    apply(env, both)
+    state = env["db"].scalar(select(CoreBuyAuthorityState))
+    epoch = state.epoch
+    for _ in range(2):
+        ack = apply_core_buy_authority_observation(
+            **env, command=both, now=START + timedelta(seconds=65),
+        )
+        assert ack.fence_active and ack.allowed_markets == ["KOSDAQ"]
+        assert state.epoch == epoch + 1
+        assert reason(env, dq, 65) is None
+        assert reason(env, pi, 65) == "core_buy_authority_blocked"
+
+
+def test_http_contract_keeps_legacy_shape_and_restores_after_legacy_block():
+    from functools import partial
+
+    from app.main import create_app
+    from fastapi.testclient import TestClient
+
+    settings = _settings()
+    engine, factory = _db(settings)
+    client = TestClient(create_app(settings=settings, engine=engine, session_factory=factory))
+
+    def post(command):
+        with patch("app.api.routes.runtime.apply_core_buy_authority_observation",
+                   partial(apply_core_buy_authority_observation, now=command.evaluated_at)):
+            response = client.post("/runtime/core-buy-authority/observations", json=command.model_dump(mode="json"))
+        assert response.status_code == 200
+        return response.json()
+
+    legacy = post(_command(action="block_new_buy", source_observed_at=START, evaluated_at=START))
+    assert "allowed_markets" not in legacy and legacy["accepted_source_observed_at"] is None
+    assert legacy["schema_version"] == "core_exec_buy_authority_ack_v1"
+    assert post(packet(second=1))["allowed_markets"] == ["KOSDAQ"]
+    for second, action in [(2, "allow"), (3, "block_new_buy")]:
+        at = START + timedelta(seconds=second)
+        ack = post(_command(action=action, source_observed_at=at, evaluated_at=at))
+        assert ack["fence_active"] and "allowed_markets" not in ack
+        assert ack["status"] == ("rejected_stale" if action == "allow" else "applied")
+    fresh = post(packet(second=4, allow=("KOSPI", "KOSDAQ")))
+    assert fresh["allowed_markets"] == ["KOSPI", "KOSDAQ"] and not fresh["fence_active"]
+    engine.dispose()

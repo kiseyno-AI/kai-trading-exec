@@ -1777,6 +1777,13 @@ the latest observation ID, material fingerprint and scope, with status
   `fence_active=false`. A missing, inconsistent or pending ACK grants nothing.
 - Without `market_policy`, the original route-wide contract applies. Dispatch
   requires an aggregate `allow`, `fence_active=false` and no market list.
+  The legacy response omits `allowed_markets` and retains the other fields,
+  including `accepted_source_observed_at` when null. Once the split policy
+  is active, a legacy allow returns `rejected_stale` and a legacy block stops
+  both markets until fresh market-specific evidence arrives.
+- Each ACK describes a point-in-time decision. Never reuse it across newer
+  observations. The configured provider age limit applies independently
+  to each market and Exec checks freshness again before entry.
 
 Status codes:
 
