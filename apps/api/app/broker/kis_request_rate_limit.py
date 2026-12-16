@@ -19,6 +19,10 @@ import time
 from typing import NamedTuple
 
 
+# A separate domestic ledger limit (EGW00215) applies within the REST budget.
+LEDGER_INTERVAL_NS = 1_000_000_000
+
+
 class KISRequestRateLimitError(RuntimeError):
     """The shared request budget cannot be proved safe; send nothing."""
 
@@ -127,11 +131,11 @@ class KISRequestRateLimiter:
             raise KISRequestRateLimitError('Shared KIS REST admission timed out')
         return remaining
 
-    def wait(self, *, timeout_seconds: float = 10.0) -> None:
+    def wait(self, *, timeout_seconds: float = 10.0, ledger_read: bool = False) -> None:
         deadline = self.deadline_after(timeout_seconds)
         while True:
             self.remaining_seconds(deadline)
-            admission = self.try_acquire_lease(deadline_ns=deadline)
+            admission = self.try_acquire_lease(deadline_ns=deadline, ledger_read=ledger_read)
             remaining = self.remaining_seconds(deadline)
             if admission.delay_seconds == 0 and admission.is_current():
                 self.remaining_seconds(deadline)
@@ -143,7 +147,9 @@ class KISRequestRateLimiter:
         """Return zero on admission, or a delay to recheck without holding a lock."""
         return self.try_acquire_lease().delay_seconds
 
-    def try_acquire_lease(self, *, deadline_ns: int | None = None) -> KISRequestAdmission:
+    def try_acquire_lease(
+        self, *, deadline_ns: int | None = None, ledger_read: bool = False,
+    ) -> KISRequestAdmission:
         """A caller must recheck this immutable lease immediately before sending."""
         self.remaining_seconds(deadline_ns)
         directory_descriptor: int | None = None
@@ -193,6 +199,7 @@ class KISRequestRateLimiter:
                 raise ValueError('request budget state must be an object')
             now = time.monotonic_ns()
             self.remaining_seconds(deadline_ns)
+            ledger_until = 0
             if state is not None:
                 checksum = state.pop('checksum', None)
                 encoded = json.dumps(state, sort_keys=True, separators=(',', ':')).encode()
@@ -209,7 +216,14 @@ class KISRequestRateLimiter:
                 if state['boot_id'] == boot:
                     if state['last_started_ns'] > now:
                         raise ValueError('request budget monotonic clock regressed')
+                    # Older writers cannot identify their last request. Treat
+                    # it as a possible ledger read through a rolling upgrade.
+                    ledger_until = state.get('ledger_valid_until_ns', state['valid_until_ns'])
+                    if type(ledger_until) is not int or not 0 <= ledger_until <= state['valid_until_ns']:
+                        raise ValueError('invalid ledger admission timestamp')
                     remaining = state['valid_until_ns'] + max(self.interval_ns, state['interval_ns']) - now
+                    if ledger_read and ledger_until:
+                        remaining = max(remaining, ledger_until + LEDGER_INTERVAL_NS - now)
                     if remaining > 0:
                         return KISRequestAdmission(remaining / 1_000_000_000)
             restarted = state is not None and state['boot_id'] != boot
@@ -221,6 +235,7 @@ class KISRequestRateLimiter:
                     'schema_version': 1, 'scope': self.scope, 'boot_id': boot,
                     'last_started_ns': now, 'valid_until_ns': valid_until,
                     'interval_ns': self.interval_ns,
+                    'ledger_valid_until_ns': valid_until if ledger_read or restarted else ledger_until,
                 }
                 encoded = json.dumps(record, sort_keys=True, separators=(',', ':')).encode()
                 record['checksum'] = hashlib.sha256(encoded).hexdigest()

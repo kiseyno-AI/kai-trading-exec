@@ -5,6 +5,21 @@ environment. Separate clients, event loops, processes, order requests, hash-key
 requests, authentication requests and GET retries enter the same budget at the
 actual HTTP transport. Existing caller pacing remains in addition to this gate.
 
+All domestic trading GETs under `/uapi/domestic-stock/v1/trading/` also share a
+one-second minimum between ledger admissions across Core and Exec. The
+broker can reject a balance request with `EGW00215` even when the generic
+REST budget has capacity. This floor is an internal precaution. The ledger
+timestamp and the general grant are checked and written under the same lock.
+Quotes, token calls and order POSTs preserve the ledger timestamp without
+waiting on it. Pagination and read retries must obtain fresh grants.
+
+The optional checksummed `ledger_valid_until_ns` field uses the same boot
+clock as the other timestamps. During a coordinated upgrade a legacy record
+counts as a possible recent ledger read. Upgrade both writers together, as
+older writers cannot preserve or enforce the extra interval. A rollback to
+either older writer removes the ledger protection. Keep the file in place
+through upgrade and rollback.
+
 The internal default ceilings are **10 admissions/second for real** and
 **1 admission/second for demo**. These conservative limits are our policy,
 not a claim about the provider's maximum allowance. The official
@@ -53,8 +68,11 @@ HTTP syscall or network arrival; there is no hard real-time arrival SLA.
 The conservative internal ceilings leave provider headroom and do not justify
 bypassing the deadline or admission checks.
 
-Admission waiting is bounded: Exec supplies each HTTP request's timeout to the
-shared gate; Core's asynchronous gate allows at most 10 seconds by default.
+Exec normally supplies each HTTP request's timeout to the shared gate.
+Domestic ledger GETs allow at least five seconds for admission so Core's
+balance, asset, and buying-power reads can complete alongside reconciliation.
+The HTTP timeout is unchanged. Core allows ten seconds for admission by
+default. Waiters compete for available grants without FIFO guarantees.
 Contention, a future eligible slot, expired grants and storage work all consume
 that same admission deadline. Sleeps stop at the remaining budget. Deadline
 exhaustion sends no HTTP request and is a retryable rate-limit failure (Exec

@@ -52,6 +52,8 @@ from app.services.execution_semantics import is_canonical_krx_short_code
 
 LOGGER = logging.getLogger(__name__)
 KIS_PROVIDER = "kis"
+# Leave room for Core's three sizing reads plus an in-flight ledger grant.
+KIS_LEDGER_ADMISSION_MIN_TIMEOUT_SECONDS = 5.0
 KIS_DOMESTIC_EXCHANGES = frozenset({"KRX", "KOSPI", "KOSDAQ", "NXT", "SOR"})
 KIS_US_EXCHANGES = frozenset({"NASD", "NYSE", "AMEX"})
 KIS_LEGACY_US_HOLDINGS_QUERY_SCOPE = "kis_us_all_holdings_only_v1"
@@ -247,8 +249,18 @@ class UrllibJsonHttpClient:
     ) -> JsonHttpResponse:
         self._wait_for_request_slot()
         if self._shared_rate_limiter is not None:
+            ledger_read = (
+                request.get_method() == "GET"
+                and request.selector.startswith("/uapi/domestic-stock/v1/trading/")
+            )
+            admission_timeout = timeout_seconds
+            if ledger_read and not isinstance(timeout_seconds, bool) and timeout_seconds > 0:
+                admission_timeout = max(timeout_seconds, KIS_LEDGER_ADMISSION_MIN_TIMEOUT_SECONDS)
             try:
-                self._shared_rate_limiter.wait(timeout_seconds=timeout_seconds)
+                self._shared_rate_limiter.wait(
+                    timeout_seconds=admission_timeout,
+                    ledger_read=ledger_read,
+                )
             except KISRequestRateLimitError as exc:
                 raise BrokerAdapterError(
                     "Shared KIS REST request budget is unavailable",
