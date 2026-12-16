@@ -5,6 +5,20 @@ environment. Separate clients, event loops, processes, order requests, hash-key
 requests, authentication requests and GET retries enter the same budget at the
 actual HTTP transport. Existing caller pacing remains in addition to this gate.
 
+Domestic trading GETs under `/uapi/domestic-stock/v1/trading/` also share a
+one-second minimum between ledger admissions across Core and Exec. The
+broker can reject a balance request with `EGW00215` even when the generic
+REST budget has capacity. This floor is an internal precaution. The ledger
+timestamp and the general grant are checked and written under the same lock.
+Quotes, token calls and order POSTs preserve the ledger timestamp without
+waiting on it. Pagination and read retries must obtain fresh grants.
+
+The optional checksummed `ledger_valid_until_ns` field uses the same boot
+clock as the other timestamps. During a coordinated upgrade a legacy record
+counts as a possible recent ledger read. Upgrade both writers together, as
+older writers cannot preserve or enforce the extra interval. Keep the file
+in place through upgrade and rollback.
+
 The internal default ceilings are **10 admissions/second for real** and
 **1 admission/second for demo**. These conservative limits are our policy,
 not a claim about the provider's maximum allowance. The official
