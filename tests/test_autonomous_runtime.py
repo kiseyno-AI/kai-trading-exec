@@ -2088,6 +2088,42 @@ def test_stop_drains_monitoring_cycle_that_outlived_scheduler_timeout() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("flags", "enabled"),
+    [
+        ({}, False),
+        ({"allow_nxt_pre_orders": True, "nxt_eligible_sync_enabled": False}, False),
+        ({"allow_nxt_pre_orders": True}, True),
+        ({"allow_nxt_main_orders": True}, False),
+        ({"allow_nxt_main_orders": True, "nxt_order_route_preference": "sor"}, True),
+        ({"allow_nxt_after_orders": True, "allow_after_hours_sell_orders": False}, False),
+        ({"allow_nxt_after_orders": True}, True),
+    ],
+)
+def test_nxt_sync_only_runs_with_a_configured_route(flags, enabled) -> None:
+    async def scenario() -> None:
+        coordinator = AutonomousRuntimeCoordinator(
+            settings=Settings(
+                database_url="sqlite:///:memory:",
+                autonomous_runtime_enabled=True,
+                domestic_order_session_routing_enabled=True,
+                **flags,
+            ),
+            session_factory=None,  # type: ignore[arg-type]
+            broker_adapter_factory=lambda settings: None,  # type: ignore[arg-type,return-value]
+        )
+        await coordinator.start()
+        try:
+            worker = coordinator.snapshot()["nxt_eligible_sync"]
+            assert isinstance(worker, dict)
+            assert worker["status"] == ("idle" if enabled else "disabled")
+            assert (coordinator._nxt_eligible_sync_task is not None) is enabled
+        finally:
+            await coordinator.stop()
+
+    asyncio.run(scenario())
+
+
 def test_autonomous_runtime_start_is_idempotent() -> None:
     async def scenario() -> None:
         settings = Settings(

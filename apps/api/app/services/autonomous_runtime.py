@@ -29,6 +29,7 @@ from app.services.broker_auth import ensure_authenticated_broker_session
 from app.services.domestic_order_router import (
     domestic_market_session,
     domestic_session_has_enabled_route,
+    nxt_catalogue_sync_enabled,
 )
 from app.services.execution_jobs import dispatch_due_execution_jobs
 from app.services.execution_account_route import classify_kis_account_route
@@ -488,7 +489,7 @@ class AutonomousRuntimeCoordinator:
             poll_interval_seconds=self.settings.nxt_eligible_source_ttl_seconds,
             status=(
                 "disabled"
-                if not self.settings.autonomous_runtime_enabled or not self.settings.nxt_eligible_sync_enabled
+                if not self.settings.autonomous_runtime_enabled or not nxt_catalogue_sync_enabled(self.settings)
                 else "idle"
             ),
         )
@@ -539,7 +540,7 @@ class AutonomousRuntimeCoordinator:
                         cycle=self._run_watch_exec_agent_sizing_cycle,
                     )
                 )
-            if self.settings.nxt_eligible_sync_enabled:
+            if self._nxt_eligible_sync_state.status != "disabled":
                 self._nxt_eligible_sync_task = asyncio.create_task(
                     self._run_periodic_loop(
                         worker_key="nxt_eligible_sync",
@@ -1258,7 +1259,7 @@ class AutonomousRuntimeCoordinator:
         return payload
 
     def _nxt_eligible_sync_cycle_sync(self, started_at: datetime) -> dict[str, object]:
-        payload = refresh_nxt_eligible_symbols(settings=self.settings, now=started_at, force=True)
+        payload = refresh_nxt_eligible_symbols(settings=self.settings, now=started_at)
         self._store_cycle_payload(worker_key="nxt_eligible_sync", payload=payload)
         return payload
 

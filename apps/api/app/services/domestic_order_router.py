@@ -38,12 +38,18 @@ def resolve_domestic_order_route(
     local_now = _localize(now)
     metadata = metadata or {}
     session = domestic_market_session(local_now)
-    nxt_eligible = _is_nxt_eligible(settings=settings, symbol=symbol, metadata=metadata)
     route_preference = settings.nxt_order_route_preference.strip().lower()
     protective = purpose in {"protective_stop", "stop_sell"}
 
+    # A cold catalogue can require network I/O. Check session and policy first.
+    def nxt_eligible() -> bool:
+        explicit = metadata.get("nxt_eligible")
+        if isinstance(explicit, bool):
+            return explicit
+        return is_nxt_eligible_symbol(settings=settings, symbol=symbol)
+
     if session == "krx_regular":
-        if _prefer_nxt(route_preference) and nxt_eligible and settings.allow_nxt_main_orders:
+        if settings.allow_nxt_main_orders and _prefer_nxt(route_preference) and nxt_eligible():
             return _submit(
                 local_now=local_now,
                 exchange="NXT" if route_preference == "nxt" else "SOR",
@@ -78,7 +84,7 @@ def resolve_domestic_order_route(
         )
 
     if session == "nxt_pre":
-        if nxt_eligible and settings.allow_nxt_pre_orders:
+        if settings.allow_nxt_pre_orders and nxt_eligible():
             return _submit(
                 local_now=local_now,
                 exchange="NXT",
@@ -97,7 +103,7 @@ def resolve_domestic_order_route(
         )
 
     if session == "krx_preopen_close":
-        if _prefer_nxt(route_preference) and nxt_eligible and settings.allow_nxt_pre_orders:
+        if settings.allow_nxt_pre_orders and _prefer_nxt(route_preference) and nxt_eligible():
             return _submit(
                 local_now=local_now,
                 exchange="NXT",
@@ -127,7 +133,7 @@ def resolve_domestic_order_route(
         )
 
     if session in {"nxt_after_acceptance", "nxt_after", "nxt_after_late"}:
-        if nxt_eligible and settings.allow_nxt_after_orders and _after_hours_side_allowed(settings, side):
+        if settings.allow_nxt_after_orders and _after_hours_side_allowed(settings, side) and nxt_eligible():
             return _submit(
                 local_now=local_now,
                 exchange="NXT",
@@ -157,7 +163,7 @@ def resolve_domestic_order_route(
         )
 
     if session == "krx_after_single_price":
-        if nxt_eligible and settings.allow_nxt_after_orders and _after_hours_side_allowed(settings, side):
+        if settings.allow_nxt_after_orders and _after_hours_side_allowed(settings, side) and nxt_eligible():
             return _submit(
                 local_now=local_now,
                 exchange="NXT",
@@ -215,6 +221,18 @@ def domestic_market_session(now: datetime) -> str:
     if time(18, 0) <= local_time < time(20, 0):
         return "nxt_after_late"
     return "closed"
+
+
+def nxt_catalogue_sync_enabled(settings: Settings) -> bool:
+    """Only warm the catalogue when some route can use its membership."""
+    return settings.nxt_eligible_sync_enabled and (
+        settings.allow_nxt_pre_orders
+        or (settings.allow_nxt_main_orders and _prefer_nxt(settings.nxt_order_route_preference.strip().lower()))
+        or (
+            settings.allow_nxt_after_orders
+            and (settings.allow_after_hours_buy_orders or settings.allow_after_hours_sell_orders)
+        )
+    )
 
 
 def domestic_session_has_enabled_route(*, settings: Settings, session: str) -> bool:
@@ -340,15 +358,3 @@ def _prefer_nxt(route_preference: str) -> bool:
 
 def _after_hours_side_allowed(settings: Settings, side: str) -> bool:
     return settings.allow_after_hours_sell_orders if side == "sell" else settings.allow_after_hours_buy_orders
-
-
-def _is_nxt_eligible(
-    *,
-    settings: Settings,
-    symbol: str,
-    metadata: dict[str, object],
-) -> bool:
-    raw_metadata = metadata.get("nxt_eligible")
-    if isinstance(raw_metadata, bool):
-        return raw_metadata
-    return is_nxt_eligible_symbol(settings=settings, symbol=symbol)
