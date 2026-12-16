@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -27,6 +28,7 @@ from app.services.core_buy_authority import (
     _project_scope,
     apply_core_buy_authority_observation,
     core_buy_authority_block_reason,
+    project_plan_item_for_core_buy_authority,
 )
 from app.services.execution_account_route import bind_kis_account_route
 from app.services.monitoring import expire_prior_market_date_unfilled_watch_buys
@@ -1387,3 +1389,136 @@ def test_http_contract_stale_is_200_rejected_stale_and_only_conflicts_are_409() 
     response = other.post("/runtime/core-buy-authority/observations", json=stale.model_dump(mode="json"))
     assert response.status_code == 409  # scope (account) does not match this runtime
     other_engine.dispose()
+
+
+def test_same_block_updates_watermarks_without_rewriting_existing_watches():
+    from app.models.runtime import ExecutionPlanItemAudit
+
+    settings = _settings()
+    engine, factory = _db(settings)
+    start = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    plan, item = _plan_item(status="watch_monitoring_active")
+    with factory() as db:
+        db.add(plan)
+        db.commit()
+
+        def receive(offset, *, action="block_new_buy", reason="severe_market_breadth"):
+            now = start + timedelta(seconds=offset)
+            return apply_core_buy_authority_observation(
+                settings=settings, db=db, now=now,
+                command=_command(
+                    action=action, source_observed_at=now, evaluated_at=now,
+                    reason_codes=[reason], breadth_fingerprints={
+                        market: f"{offset:064x}" for market in ("KOSPI", "KOSDAQ")
+                    },
+                ),
+            )
+
+        first = receive(0)
+        marker = item.risk_context["core_buy_authority"].copy()
+        second = receive(1)
+        assert first.changed_item_count == 1
+        assert second.changed_item_count == 0
+        assert second.fence_active and not second.projection_pending
+        assert first.observation_id != second.observation_id
+        db.refresh(item)
+        assert not project_plan_item_for_core_buy_authority(
+            settings=settings, db=db, plan_item=item, now=start + timedelta(seconds=1),
+        )
+        assert item.risk_context["core_buy_authority"] == marker
+        state = db.scalar(select(CoreBuyAuthorityState))
+        assert state.context["status"] == "blocked"
+        assert state.last_observation_id == second.observation_id
+        assert state.context["blocking_market_breadth_fingerprints"]["KOSPI"] == f"{1:064x}"
+        assert db.get(CoreBuyAuthorityObservation, second.observation_id).ack_payload["changed_item_count"] == 0
+        assert len(db.scalars(select(ExecutionPlanItemAudit)).all()) == 1
+
+        late, extra = _plan_item(status="watch_monitoring_pending")
+        late.external_plan_id = "late"
+        db.add(late)
+        db.commit()
+        assert receive(2).changed_item_count == 1
+        assert extra.risk_context["core_buy_authority"]["action"] == "block_new_buy"
+        assert receive(3, reason="snapshot_index_leg_not_ready").changed_item_count == 2
+        assert receive(4, reason="snapshot_index_leg_not_ready").changed_item_count == 0
+        assert receive(4, action="allow", reason="normal").status == "rejected_stale"
+        assert receive(5, action="allow", reason="normal").fence_active is False
+        assert core_buy_authority_block_reason(
+            settings=settings, db=db, plan_item=item, now=start + timedelta(seconds=5),
+        ) is None
+    engine.dispose()
+
+
+def test_accepted_market_block_is_visible_during_projection_but_recovery_stays_pending():
+    settings = _settings()
+    engine, factory = _db(settings)
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    plan, item = _plan_item(status="watch_monitoring_active")
+    with factory() as db:
+        db.add(plan)
+        db.commit()
+        for action, expected in (("block_new_buy", "core_buy_authority_blocked"),
+                                 ("allow", "core_buy_authority_projection_pending")):
+            command = _command(action=action, source_observed_at=now, evaluated_at=now)
+            with (
+                patch("app.services.core_buy_authority._project_scope", side_effect=RuntimeError("busy")),
+                pytest.raises(RuntimeError, match="busy"),
+            ):
+                apply_core_buy_authority_observation(settings=settings, db=db, command=command, now=now)
+            assert core_buy_authority_block_reason(settings=settings, db=db, plan_item=item, now=now) == expected
+            retry = apply_core_buy_authority_observation(settings=settings, db=db, command=command, now=now)
+            assert not retry.projection_pending
+            now += timedelta(seconds=1)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("with_watch", [True, False])
+def test_route_wakes_only_on_committed_recovery_even_without_projected_items(with_watch):
+    from app.main import create_app
+    from fastapi.testclient import TestClient
+
+    settings = _settings()
+    engine, factory = _db(settings)
+    app = create_app(settings=settings, engine=engine, session_factory=factory)
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    market_date = now.date()
+    if with_watch:
+        plan, _ = _plan_item(status="watch_monitoring_active")
+        plan.market_date = market_date
+        with factory() as db:
+            db.add(plan)
+            db.commit()
+
+    def post(action, offset):
+        at = now + timedelta(seconds=offset)
+        command = _command(action=action, source_observed_at=at, evaluated_at=at, market_date=market_date)
+        result = client.post("/runtime/core-buy-authority/observations", json=command.model_dump(mode="json"))
+        assert result.status_code == 200
+        return result.json()
+
+    def check_committed():
+        with factory() as db:
+            state = db.scalar(select(CoreBuyAuthorityState))
+            assert not state.fence_active and not state.projection_pending
+
+    client = TestClient(app)
+    runtime = app.state.autonomous_runtime
+    with (
+        patch("app.api.routes.runtime.apply_core_buy_authority_observation",
+              partial(apply_core_buy_authority_observation, now=now)),
+        patch.object(runtime, "invalidate_dispatch_schedule") as dispatch,
+        patch.object(runtime, "invalidate_monitoring_runtime_snapshot") as refresh,
+        patch.object(runtime, "wake_for_core_buy_recovery", side_effect=check_committed) as wake,
+    ):
+        assert post("block_new_buy", -4)["fence_active"]
+        assert post("block_new_buy", -3)["changed_item_count"] == 0
+        assert dispatch.call_count == refresh.call_count == int(with_watch)
+        assert post("allow", -3)["status"] == "rejected_stale"
+        wake.assert_not_called()
+        dispatch.reset_mock()
+        refresh.reset_mock()
+        assert not post("allow", -2)["fence_active"]
+        assert post("allow", -2)["status"] == "duplicate"
+        assert not post("allow", -1)["fence_active"]
+        assert wake.call_count == dispatch.call_count == refresh.call_count == 1
+    engine.dispose()

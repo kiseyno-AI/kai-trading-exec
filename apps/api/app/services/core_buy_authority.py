@@ -3,12 +3,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy import and_, or_, select, text, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session, undefer
 
 from app.api.schemas.buy_authority import (
@@ -129,9 +129,10 @@ def _load_state(
         select(CoreBuyAuthorityState)
         .where(CoreBuyAuthorityState.scope_fingerprint == scope_fingerprint)
         .options(undefer(CoreBuyAuthorityState.context))
+        .execution_options(populate_existing=True)
     )
     if lock:
-        query = query.with_for_update().execution_options(populate_existing=True)
+        query = query.with_for_update()
     return db.scalar(query)
 
 
@@ -442,6 +443,7 @@ def apply_core_buy_authority_observation(
     db: Session,
     command: CoreBuyAuthorityObservationV1,
     now: datetime | None = None,
+    on_recovered: Callable[[], None] | None = None,
 ) -> CoreBuyAuthorityAckV1:
     received_at = _utc(now or datetime.now(UTC))
     scope_fingerprint, account_scope = _scope_identity(
@@ -527,6 +529,7 @@ def apply_core_buy_authority_observation(
                     db=db,
                     state_scope_fingerprint=scope_fingerprint,
                     mode=projection_mode,
+                    on_recovered=on_recovered,
                     command=command,
                     now=received_at,
                 )
@@ -649,6 +652,17 @@ def apply_core_buy_authority_observation(
     )
     prior_evidence, prior_evaluated_at = _state_market_evidence(settings=settings, db=db, state=state)
     prior_context = state.context if isinstance(state.context, dict) else {}
+    # Market time and breadth change every tick. They advance replay protection,
+    # but do not change an already projected block for the same session.
+    repeat_block = (
+        prior_active and not state.projection_pending and state.delivery_status == "accepted"
+        and state.last_action == command.action == "block_new_buy"
+        and state.market_date == command.market_date == received_at.astimezone(SEOUL).date()
+        and prior_context.get("status") == "blocked"
+        and prior_context.get("reason_codes") == list(command.reason_codes)
+        and [(e.market, e.action, e.reason_code) for e in prior_evidence]
+        == [(e.market, e.action, e.reason_code) for e in command.market_evidence]
+    )
     breadth_hashes = dict(prior_context.get("market_breadth_fingerprints") or {
         e.market: e.breadth_fingerprint for e in prior_evidence if e.breadth_fingerprint is not None
     })
@@ -670,11 +684,16 @@ def apply_core_buy_authority_observation(
     state.market_date = command.market_date
     state.last_received_at = received_at
     state.delivery_status = "accepted" if freshness_failure is None else "rejected_stale"
-    state.projection_pending = True
+    # Only probe for late intake here. Persist the new replay watermark before
+    # taking any child lock, even if that lock later times out.
+    state.projection_pending = not repeat_block or bool(_projection_items(
+        db=db, settings=settings, now=received_at, mode="late", lock=False,
+    ))
 
     if command.action != "allow" or freshness_failure is not None:
         state.fence_active = True
-        state.epoch += 1
+        if not repeat_block:
+            state.epoch += 1
         state.healthy_observation_count = 0
         state.last_healthy_source_observed_at = None
         state.last_blocked_at = received_at
@@ -747,6 +766,7 @@ def apply_core_buy_authority_observation(
         "reason_codes": list(command.reason_codes),
         "freshness_failure": freshness_failure,
         "received_at": received_at.isoformat(),
+        "late_items_only": repeat_block,
         "required_healthy_observations": 1,
         "cooldown_seconds": 0,
         "min_observation_interval_seconds": 0,
@@ -763,15 +783,17 @@ def apply_core_buy_authority_observation(
         payload=redact_account_references(command.model_dump(mode="json")),
     )
     db.add(ledger)
+    needs_projection = state.projection_pending
     db.commit()
 
     changed = 0
-    if projection_mode != "none":
+    if needs_projection:
         changed = _project_scope(
             settings=settings,
             db=db,
             state_scope_fingerprint=scope_fingerprint,
             mode=projection_mode,
+            on_recovered=on_recovered,
             command=command,
             now=received_at,
         )
@@ -804,6 +826,7 @@ def _project_scope(
     mode: str,
     command: CoreBuyAuthorityObservationV1,
     now: datetime,
+    on_recovered: Callable[[], None] | None = None,
 ) -> int:
     _lock_global_control(settings=settings, db=db)
     state = _load_state(
@@ -826,44 +849,11 @@ def _project_scope(
         # newer state owns projection; a delayed request must not mutate its
         # plan items or clear its pending bit.
         return 0
-    if db.get_bind().dialect.name == "postgresql":
-        db.execute(text("LOCK TABLE execution_plan_items IN EXCLUSIVE MODE"))
-    authority_projection = ExecutionPlanItem.risk_context[ADJUSTMENT_KEY]
-    authority_marker = (
-        authority_projection["source"].as_string() == SOURCE
+    context = state.context if isinstance(state.context, dict) else {}
+    late_only = mode == "block" and state.delivery_status == "accepted" and context.get("late_items_only")
+    matching = _projection_items(
+        db=db, settings=settings, now=now, mode="late" if late_only else mode,
     )
-    if mode == "block":
-        projection_candidate = or_(
-            ExecutionPlanItem.status.in_(RISK_OFF_EXPIRABLE_STATUSES),
-            authority_marker,
-        )
-    elif mode == "observe":
-        projection_candidate = authority_marker
-    else:
-        projection_candidate = and_(
-            authority_marker,
-            authority_projection["schema_version"].as_string()
-            == "core_buy_authority_projection_v1",
-            authority_projection["action"].as_string() == "block_new_buy",
-        )
-    items = list(
-        db.scalars(
-            select(ExecutionPlanItem)
-            .join(ExecutionPlan, ExecutionPlan.id == ExecutionPlanItem.execution_plan_id)
-            .options(undefer(ExecutionPlanItem.risk_context))
-            .where(
-                ExecutionPlan.mode == settings.runtime_mode,
-                ExecutionPlanItem.provider == "kis",
-                ExecutionPlanItem.side == "buy",
-                ExecutionPlanItem.intent.in_(BUY_WATCH_INTENTS),
-                projection_candidate,
-            )
-            .order_by(ExecutionPlanItem.id)
-            # Recovery and revocation lock parents before their child items.
-            .with_for_update(of=ExecutionPlanItem)
-        ).all()
-    )
-    matching = [item for item in items if _item_matches_scope(settings=settings, item=item)]
     changed = 0
     if mode == "block":
         for item in matching:
@@ -900,7 +890,59 @@ def _project_scope(
         }
     state.projection_pending = False
     db.commit()
+    if mode == "recover" and on_recovered is not None:
+        on_recovered()
     return changed
+
+
+def _projection_items(
+    *, db: Session, settings: Settings, now: datetime, mode: str, lock: bool = True,
+) -> list[ExecutionPlanItem]:
+    # Resolve the session before touching large historical JSON payloads.
+    plan_ids = db.scalars(select(ExecutionPlan.id).where(
+        ExecutionPlan.mode == settings.runtime_mode,
+        ExecutionPlan.market_date == _utc(now).astimezone(SEOUL).date(),
+    )).all()
+    if not plan_ids:
+        return []
+    projection = ExecutionPlanItem.risk_context[ADJUSTMENT_KEY]
+    marker = projection["source"].as_string() == SOURCE
+    blocked = and_(
+        marker,
+        projection["schema_version"].as_string() == "core_buy_authority_projection_v1",
+        projection["action"].as_string() == "block_new_buy",
+    )
+    active = ExecutionPlanItem.status.in_(RISK_OFF_EXPIRABLE_STATUSES)
+    if mode == "late":
+        candidate = and_(active, blocked.is_not(True))
+    elif mode == "block":
+        candidate = or_(active, marker)
+    elif mode == "observe":
+        candidate = marker
+    else:
+        candidate = blocked
+    # The scope lock serializes decisions. Only lock matching child rows, in
+    # order, and refresh any session-cached JSON after waiting for a writer.
+    query = (
+        select(ExecutionPlanItem)
+        .options(undefer(ExecutionPlanItem.risk_context))
+        .where(
+            ExecutionPlanItem.execution_plan_id.in_(plan_ids),
+            ExecutionPlanItem.provider == "kis",
+            ExecutionPlanItem.side == "buy",
+            ExecutionPlanItem.intent.in_(BUY_WATCH_INTENTS),
+            candidate,
+        )
+        .order_by(ExecutionPlanItem.id)
+    )
+    query = query.execution_options(populate_existing=True)
+    matching = [item for item in db.scalars(query) if _item_matches_scope(settings=settings, item=item)]
+    if not lock or not matching:
+        return matching
+    locked = query.where(
+        ExecutionPlanItem.id.in_([item.id for item in matching]),
+    ).with_for_update(of=ExecutionPlanItem)
+    return [item for item in db.scalars(locked) if _item_matches_scope(settings=settings, item=item)]
 
 
 def _item_matches_scope(*, settings: Settings, item: ExecutionPlanItem) -> bool:
@@ -1124,6 +1166,7 @@ def core_buy_authority_block_reason(
     plan_item: ExecutionPlanItem | None,
     now: datetime | None = None,
     lock: bool = False,
+    authority_details: dict[str, object] | None = None,
 ) -> str | None:
     if plan_item is None or not _item_matches_scope(settings=settings, item=plan_item):
         return None
@@ -1155,6 +1198,21 @@ def core_buy_authority_block_reason(
     )
     if state is None:
         return "core_buy_authority_missing"
+    context = state.context if isinstance(state.context, dict) else {}
+    if state.fence_active and state.delivery_status == "accepted" and state.last_action == "block_new_buy":
+        if authority_details is not None:
+            authority_details.update(
+                reason_codes=context.get("reason_codes") or [],
+                blocked_markets=[
+                    e["market"] for e in context.get("market_evidence", [])
+                    if isinstance(e, dict) and e.get("action") == "block_new_buy"
+                    and e.get("market") in {"KOSPI", "KOSDAQ"}
+                ],
+                projection_pending=state.projection_pending,
+            )
+        return "core_buy_authority_blocked"
+    if authority_details is not None and state.delivery_status == "rejected_stale":
+        authority_details["freshness_failure"] = context.get("freshness_failure")
     if state.projection_pending or state.delivery_status in {"conflict", "pending"}:
         return "core_buy_authority_projection_pending"
     if state.fence_active or state.last_action != "allow":
@@ -1239,6 +1297,14 @@ def project_plan_item_for_core_buy_authority(
     if state is None or not state.fence_active:
         return False
     context = state.context if isinstance(state.context, dict) else {}
+    marker = (plan_item.risk_context or {}).get(ADJUSTMENT_KEY)
+    if (
+        isinstance(marker, dict)
+        and marker.get("source") == SOURCE
+        and marker.get("action") == "block_new_buy"
+        and marker.get("reason_codes") == context.get("reason_codes")
+    ):
+        return False
     command_payload = {
         "schema_version": "core_exec_buy_authority_observation_v1",
         "authority_schema_version": "current_live_market_buy_authority_v1",

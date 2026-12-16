@@ -173,11 +173,20 @@ def runtime_core_buy_authority_observation(
     db: Annotated[Session, Depends(get_db_session)],
 ) -> CoreBuyAuthorityAckV1:
     settings: Settings = get_settings(request)
+
+    def resume_monitoring() -> None:
+        _invalidate_execution_runtime(request, reason="core_buy_authority_recovered")
+        runtime = getattr(request.app.state, "autonomous_runtime", None)
+        wake = getattr(runtime, "wake_for_core_buy_recovery", None)
+        if callable(wake):
+            wake()
+
     try:
         result = apply_core_buy_authority_observation(
             settings=settings,
             db=db,
             command=command,
+            on_recovered=resume_monitoring,
         )
     except (CoreBuyAuthorityConflictError, CoreBuyAuthorityScopeError) as exc:
         _invalidate_execution_runtime(
@@ -185,7 +194,7 @@ def runtime_core_buy_authority_observation(
             reason="core_buy_authority_conflict",
         )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if result.changed_item_count > 0:
+    if result.changed_item_count > 0 and result.fence_active:
         _invalidate_execution_runtime(
             request,
             reason="core_buy_authority_projection_changed",

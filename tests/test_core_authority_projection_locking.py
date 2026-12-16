@@ -138,3 +138,84 @@ def test_busy_child_keeps_durable_fence_until_normal_projection_retry(authority_
         assert acknowledgement.projection_pending is False
         assert retry.scalar(select(func.count()).select_from(ExecutionPlanItemAudit)) == 1
         assert retry.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+
+
+def test_repeated_block_and_recovery_ignore_unrelated_locked_history(authority_lock_database):
+    settings, factory = authority_lock_database
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    plan, item = _plan_item(status="watch_monitoring_active")
+    old_plan, old_item = _plan_item(status="watch_monitoring_pending")
+    old_plan.market_date -= timedelta(days=1)
+    old_plan.external_plan_id = "prior-session"
+    with factory() as db, factory() as owner:
+        db.add_all([plan, old_plan])
+        db.commit()
+
+        def apply(offset, action):
+            at = now + timedelta(seconds=offset)
+            return apply_core_buy_authority_observation(
+                settings=settings, db=db, now=at,
+                command=_command(action=action, source_observed_at=at, evaluated_at=at),
+            )
+
+        first = apply(0, "block_new_buy")
+        assert first.changed_item_count == 1
+        owner.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.id == item.id).with_for_update())
+        assert apply(1, "block_new_buy").changed_item_count == 0
+        owner.rollback()
+        owner.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.id == old_item.id).with_for_update())
+        recovered = apply(2, "allow")
+        assert recovered.changed_item_count == 1
+        assert not recovered.fence_active and not recovered.projection_pending
+        assert "core_buy_authority" not in old_item.risk_context
+
+
+def test_busy_late_item_cannot_erase_the_latest_block_watermark(authority_lock_database):
+    settings, factory = authority_lock_database
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    plan, item = _plan_item(status="watch_monitoring_pending")
+    with factory() as db, factory() as owner:
+        apply_core_buy_authority_observation(
+            settings=settings, db=db, now=now,
+            command=_command(action="block_new_buy", source_observed_at=now, evaluated_at=now),
+        )
+        db.add(plan)
+        db.commit()
+        owner.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.id == item.id).with_for_update())
+        latest = now + timedelta(seconds=10)
+        blocked = _command(action="block_new_buy", source_observed_at=latest, evaluated_at=latest)
+        with pytest.raises(DBAPIError) as error:
+            apply_core_buy_authority_observation(settings=settings, db=db, command=blocked, now=latest)
+        assert error.value.orig.sqlstate == "55P03"
+        db.rollback()
+        owner.rollback()
+        state = db.scalar(select(CoreBuyAuthorityState))
+        assert state.fence_active and state.projection_pending
+        assert state.last_observation_id == blocked.observation_id
+        assert state.last_block_source_observed_at == latest
+        stale = _command(action="allow", source_observed_at=now + timedelta(seconds=5),
+                         evaluated_at=latest + timedelta(seconds=1))
+        ack = apply_core_buy_authority_observation(
+            settings=settings, db=db, now=stale.evaluated_at, command=stale,
+        )
+        assert ack.status == "rejected_stale" and ack.fence_active
+
+
+def test_market_change_does_not_wait_for_unrelated_account_or_venue(authority_lock_database):
+    settings, factory = authority_lock_database
+    now = datetime(2026, 9, 11, 0, 1, tzinfo=UTC)
+    plan, item = _plan_item()
+    us_plan, us = _plan_item(exchange="NASD", currency="USD")
+    legacy_plan, legacy = _plan_item(core_v4=False)
+    with factory() as db, factory() as owner:
+        db.add_all([plan, us_plan, legacy_plan])
+        db.commit()
+        owner.scalars(select(ExecutionPlanItem).where(
+            ExecutionPlanItem.id.in_([us.id, legacy.id]),
+        ).with_for_update()).all()
+        ack = apply_core_buy_authority_observation(
+            settings=settings, db=db, now=now,
+            command=_command(action="block_new_buy", source_observed_at=now, evaluated_at=now),
+        )
+        assert ack.changed_item_count == 1 and ack.fence_active
+        assert item.risk_context["core_buy_authority"]["action"] == "block_new_buy"
