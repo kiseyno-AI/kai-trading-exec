@@ -51,6 +51,30 @@ def quantity_context_database():
         admin.dispose()
 
 
+def test_quantity_revisions_pause_and_restore_the_existing_watch(quantity_context_database, monkeypatch):
+    app, client = quantity_context_database
+    now = datetime(2026, 9, 10, 2, tzinfo=UTC)
+    monkeypatch.setattr(core_quantity, "utc_now", lambda: now)
+    original = core_plan()
+    original["items"][0].update(intent="intraday_watch_buy", trigger_price="70000")
+    _refresh_material_fingerprint(original)
+    accepted = client.post("/v4/execution-plans", json=original).json()
+    item_id = accepted["item_acks"][0]["execution_plan_item_id"]
+    for revision, target in enumerate([0, 4, 0], start=2):
+        request = revision_request(accepted, original, target=target, revision=revision)
+        result = client.post("/v4/execution-plans/quantities", json={"items": [request]})
+        assert result.json()["updated_count"] == 1, result.json()
+        # Hold the clock fixed: the updates must invalidate the snapshot before TTL.
+        snapshot = app.state.autonomous_runtime._ensure_monitoring_runtime_snapshot(now)
+        assert snapshot.symbols == (["005930"] if target else [])
+        with app.state.db_session_factory() as db:
+            item = db.get(ExecutionPlanItem, item_id)
+            assert item.status == ("watch_monitoring_active" if revision == 2 else "watch_monitoring_pending")
+            assert item.trigger_price == Decimal("70000")
+            assert core_handoff_v4.persisted_core_plan_contract_ack(item.plan) is not None
+            assert db.scalar(select(func.count()).select_from(BrokerOrder)) == 0
+
+
 @pytest.mark.parametrize("concurrent_revocation", [False, True])
 @pytest.mark.parametrize("marker_mutation", ["none", "remove", "replace"])
 def test_monitoring_event_flush_preserves_newer_zero_quantity_revision(

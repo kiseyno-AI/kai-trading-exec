@@ -327,4 +327,5 @@ def test_new_policy_cannot_make_zero_core_quantity_executable(monkeypatch, tmp_p
     results, final_calls, _readback = _monitor(monkeypatch, tmp_path, quantity=0)
 
     assert final_calls == []
-    assert results[0]["items"][0]["outcome"] == "invalid_configuration"
+    assert results[0]["evaluated_item_count"] == 0
+    assert results[0]["submitted_order_count"] == 0

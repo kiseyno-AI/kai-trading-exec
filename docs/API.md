@@ -765,6 +765,15 @@ cash/exposure, duplicate orders, pause/kill, hourly risk-off, and exact account
 checks still apply. Exec does not invoke sizing/trigger agents or tighten/rebase
 Core prices for this entry family. Existing max-holding/time-exit controls remain.
 
+An accepted `core_sized` watch with integer `target_quantity=0` stays available
+for quantity revisions. It consumes no BUY quote or trigger evaluation slot,
+including via stale passive symbol hints. The runtime still monitors other
+eligible lanes, held positions, protective exits and outstanding orders on the
+same symbol. A reserved order keeps its symbol in the reconciliation workset
+outside the BUY watch limit, even at zero. The scheduler and membership API
+both check the active account route. A positive revision invalidates the snapshot so the
+next cycle can evaluate the watch with current quotes and all normal gates.
+
 ### Optional KRX stock-strength metadata
 
 The existing `core_sized.sizing_inputs` object may contain optional

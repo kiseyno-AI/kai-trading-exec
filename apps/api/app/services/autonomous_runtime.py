@@ -2166,6 +2166,7 @@ class AutonomousRuntimeCoordinator:
             observed_at=loaded_at,
         )
         desired_symbol_priority = list(core_handoff.desired_symbols)
+        dormant_core_symbols: set[str] = set()
         with self._cycle_session_factory() as db:
             local_symbols = list_autonomous_monitoring_symbols(
                 settings=self.settings,
@@ -2173,12 +2174,13 @@ class AutonomousRuntimeCoordinator:
                 effective_at=loaded_at,
                 desired_symbol_priority=desired_symbol_priority,
                 include_kis_us_symbols=self.settings.kis_us_trading_enabled,
+                dormant_core_symbols=dormant_core_symbols,
             )
             local_symbol_set = set(local_symbols)
             passive_quote_symbols = [
                 symbol
                 for symbol in core_handoff.observation_only_symbols
-                if symbol not in local_symbol_set
+                if symbol not in local_symbol_set and symbol not in dormant_core_symbols
             ]
             symbols = _merge_symbol_priority(local_symbols, passive_quote_symbols)
             snapshot = self._load_monitoring_runtime_snapshot_for_symbols_with_session(
