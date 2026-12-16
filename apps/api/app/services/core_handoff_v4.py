@@ -1398,6 +1398,8 @@ def reconcile_unproven_legacy_core_buy_authority(
     if owns_sweep and sized_ids:
         # A fully proven Core-sized plan needs no legacy watch normalization.
         # Verify each family once without blocking a concurrent market projection.
+        # This proof is local to this sweep. Job claim, submission and the
+        # next sweep each recheck it in case a writer changes it after the read.
         # Mixed or unproven families still go through the locked checks below.
         families = db.scalars(
             select(ExecutionPlan)

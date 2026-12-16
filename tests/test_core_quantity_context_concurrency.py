@@ -387,10 +387,28 @@ def test_proven_watch_sweep_never_holds_up_market_projection(quantity_context_da
             ) == 0
         assert projection.scalar(select(func.count()).select_from(BrokerOrder)) == 0
 
-    # Proof must be evaluated afresh on each sweep, even for a known family.
-    with factory() as writer:
-        writer.get(ExecutionPlanItem, item_id).limit_price = Decimal(1)
-        writer.commit()
+
+def test_change_during_proven_sweep_is_quarantined_on_next_pass(quantity_context_database, monkeypatch):
+    app, client = quantity_context_database
+    response = client.post("/v4/execution-plans", json=core_plan())
+    assert response.status_code == 201
+    item_id = response.json()["item_acks"][0]["execution_plan_item_id"]
+    factory = app.state.db_session_factory
+    verify_proof = core_handoff_v4.persisted_core_plan_contract_ack
+
+    def change_after_read(plan):
+        proof = verify_proof(plan)
+        assert proof is not None
+        with factory() as writer:
+            writer.get(ExecutionPlanItem, item_id).limit_price = Decimal(1)
+            writer.commit()
+        return proof
+
+    with factory() as sweep, monkeypatch.context() as patch:
+        patch.setattr(core_handoff_v4, "persisted_core_plan_contract_ack", change_after_read)
+        assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
+            db=sweep, runtime_mode="mock", settings=app.state.settings,
+        ) == 0
     with factory() as sweep:
         assert core_handoff_v4.reconcile_unproven_legacy_core_buy_authority(
             db=sweep, runtime_mode="mock", settings=app.state.settings,
