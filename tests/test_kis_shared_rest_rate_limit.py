@@ -154,6 +154,45 @@ def test_ledger_window_survives_other_traffic_without_reserving_quote_slots(monk
     assert _limiter(tmp_path, key='independent').try_acquire_lease(ledger_read=True).delay_seconds == 0
 
 
+@pytest.mark.parametrize("blocked_seconds", [4.04, 6.0])
+def test_ledger_admission_wait_is_bounded_separately_from_network_timeout(monkeypatch, tmp_path, blocked_seconds):
+    from app.broker.base import BrokerAdapterError, BrokerErrorClassification
+
+    elapsed = [0.0]
+    sent = []
+    limiter = _limiter(tmp_path)
+    client = kis_module.UrllibJsonHttpClient(shared_rate_limiter=limiter)
+
+    def grant(*, ledger_read, deadline_ns):
+        assert ledger_read
+        return rate_module.KISRequestAdmission(max(0, blocked_seconds - elapsed[0]), deadline_ns)
+
+    class Response:
+        status = 200
+        headers = {}
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def read(self): return b'{"rt_cd":"0"}'
+
+    def send(request, *, timeout, context):
+        sent.append((elapsed[0], timeout))
+        return Response()
+
+    monkeypatch.setattr(limiter, "try_acquire_lease", grant)
+    monkeypatch.setattr(rate_module.time, "monotonic_ns", lambda: int(elapsed[0] * 1e9))
+    monkeypatch.setattr(rate_module.time, "sleep", lambda delay: elapsed.__setitem__(0, elapsed[0] + delay))
+    monkeypatch.setattr(kis_module, "urlopen", send)
+    args = dict(url="https://broker.invalid" + kis_module.KIS_BALANCE_PATH, headers={}, params={}, timeout_seconds=3)
+    if blocked_seconds < 5:
+        client.get_json(**args)
+        assert sent == [(4.04, 3)]
+    else:
+        with pytest.raises(BrokerAdapterError) as exc:
+            client.get_json(**args)
+        assert exc.value.classification == BrokerErrorClassification.RATE_LIMIT
+        assert elapsed == [5.0] and not sent
+
+
 def test_ledger_window_spans_exec_adapters_and_covers_open_orders(monkeypatch, tmp_path):
     starts = []
 
