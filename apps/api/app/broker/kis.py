@@ -201,7 +201,7 @@ class UrllibJsonHttpClient:
                         and http_error.code in {500, 502, 503, 504}
                         and exc.code is None
                         and not exc.response_payload
-                        and not any(key.lower() == "retry-after" for key in http_error.headers)
+                        and not any(key.lower() == "retry-after" for key in (http_error.headers or {}))
                     )
                     code = exc.code or exc.response_payload.get("error_code") or exc.response_payload.get("code")
                     LOGGER.warning(
@@ -273,7 +273,7 @@ class UrllibJsonHttpClient:
         except HTTPError as exc:
             raise _http_error(
                 status_code=exc.code,
-                headers={str(key).lower(): str(value) for key, value in exc.headers.items()},
+                headers={str(key).lower(): str(value) for key, value in (exc.headers or {}).items()},
                 raw_body=exc.read().decode("utf-8", errors="replace"),
             ) from exc
         except URLError as exc:

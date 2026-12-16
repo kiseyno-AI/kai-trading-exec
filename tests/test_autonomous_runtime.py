@@ -2319,7 +2319,8 @@ def test_daily_discovery_survives_exhausted_snapshot_reloads(monkeypatch) -> Non
     coordinator._monitoring_state.last_success_at = datetime.now(UTC)
     monkeypatch.setattr(coordinator, "_krx_calendar_refresh_due", lambda now: False)
     monkeypatch.setattr(autonomous_runtime, "_is_regular_market_session", lambda **_: True)
-    monkeypatch.setattr(autonomous_runtime, "_sync_positions_for_monitoring_routes", lambda **_: None)
+    reconcile = Mock()
+    monkeypatch.setattr(autonomous_runtime, "_sync_positions_for_monitoring_routes", reconcile)
     sleeps: list[float] = []
 
     def load(loaded_at):
@@ -2336,6 +2337,7 @@ def test_daily_discovery_survives_exhausted_snapshot_reloads(monkeypatch) -> Non
     try:
         asyncio.run(coordinator._run_daily_krx_position_discovery_loop())
         assert sleeps == [30, 30]
+        reconcile.assert_called_once()
         assert coordinator._monitoring_snapshot_last_reconciled_at is not None
     finally:
         engine.dispose()
@@ -4737,7 +4739,7 @@ def test_live_monitoring_reloads_superseded_work_without_repeating_balance(
     def load(loaded_at):
         nonlocal loads
         loads += 1
-        stale = when == "continuous" or (when == "snapshot" and loads == 1)
+        stale = (when == "continuous" and loaded_at == now) or (when == "snapshot" and loads == 1)
         if stale:
             coordinator.invalidate_monitoring_runtime_snapshot(reason="core_buy_authority_projection_changed")
         return MonitoringRuntimeSnapshot(
@@ -4753,8 +4755,10 @@ def test_live_monitoring_reloads_superseded_work_without_repeating_balance(
             with pytest.raises(RuntimeError, match="invalidated"):
                 coordinator._monitoring_cycle_sync(now)
             assert coordinator._monitoring_runtime_snapshot is None
-            assert coordinator._monitoring_snapshot_last_reconciled_at is None
             assert 1 < loads <= 3
+            result = coordinator._monitoring_cycle_sync(now + timedelta(seconds=1))
+            assert result["monitored_symbols"] == []
+            assert coordinator._monitoring_snapshot_last_reconciled_at == now
         else:
             result = coordinator._monitoring_cycle_sync(now)
             assert result["monitored_symbols"] == []

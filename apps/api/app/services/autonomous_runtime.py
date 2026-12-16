@@ -1846,11 +1846,13 @@ class AutonomousRuntimeCoordinator:
                 },
             )
             with self._lock:
+                # A superseded load has already cleared the workset. The next
+                # cycle must rebuild it, but the balance commit remains valid.
+                if broker_reconciliation_succeeded:
+                    self._monitoring_snapshot_last_reconciled_at = loaded_at
                 if self._monitoring_snapshot_generation == refresh_generation:
                     self._monitoring_runtime_snapshot = snapshot
                     self._monitoring_next_no_price_db_check_at = None
-                    if broker_reconciliation_succeeded:
-                        self._monitoring_snapshot_last_reconciled_at = loaded_at
                     return snapshot
             self.invalidate_monitoring_price_runtime_context(
                 reason="monitoring_snapshot_refresh_superseded"

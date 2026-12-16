@@ -3018,7 +3018,7 @@ def sync_execution_positions_from_broker_snapshot(
             raise ValueError("holdings-only discovery requires symbols=None")
         tracked_symbols = {holding.symbol for holding in routed_holdings}
     elif normalized_symbols is not None:
-        tracked_symbols = normalized_symbols
+        tracked_symbols = set(normalized_symbols)
         if include_krx_holdings:
             tracked_symbols.update(holding.symbol for holding in routed_holdings)
     else:

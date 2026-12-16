@@ -259,6 +259,7 @@ def test_get_retries_enter_the_shared_budget_again(monkeypatch, tmp_path: Path, 
 @pytest.mark.parametrize(("path", "status", "body", "headers", "budget", "expected"), [
     (kis_module.KIS_BALANCE_PATH, 500, b"", {}, 0, 1),
     (kis_module.KIS_BALANCE_PATH, 503, b"", {}, 3, 2),
+    (kis_module.KIS_BALANCE_PATH, 500, b"", None, 1, 2),
     (kis_module.KIS_BALANCE_PATH, 503, b"", {"Retry-After": "10"}, 1, 1),
     (kis_module.KIS_BALANCE_PATH, 429, b"", {}, 1, 1),
     (kis_module.KIS_BALANCE_PATH, 401, b"", {}, 1, 1),

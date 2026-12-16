@@ -391,8 +391,9 @@ The workset generation is sampled after reconciliation. If a change supersedes
 a load, Exec discards its price context and rebuilds the workset up to twice
 without replaying the broker reconciliation. Three superseded loads leave the
 cache empty and stop that evaluation. Daily discovery remains scheduled.
-Only a stable publication following successful reconciliation advances the
-position freshness timestamp.
+Only successful broker reconciliation advances position freshness. A workset
+conflict leaves that timestamp intact, so the next cycle must reload the
+workset but need not repeat an in-date account read.
 
 Core may additionally request passive KRX quote observation through the explicit
 `realtime_subscription.observation_only_symbols` handoff. Exec accepts that list
