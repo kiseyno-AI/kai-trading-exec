@@ -1916,7 +1916,7 @@ def _cumulative_fill_from_payload(
         and str(order.venue or "").strip().upper() not in KIS_US_EXCHANGES
     ):
         price = kis_domestic_average_fill_price(payload, quantity)
-        if "tot_ccld_amt" in payload:
+        if payload.get("tot_ccld_amt") is not None and str(payload["tot_ccld_amt"]).strip():
             amount = _parse_decimal(payload.get("tot_ccld_amt"))
             if quote_notional is not None and quote_notional != amount:
                 return []

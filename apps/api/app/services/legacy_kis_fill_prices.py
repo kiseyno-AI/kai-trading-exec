@@ -16,6 +16,8 @@ from app.models.runtime import (
 
 _KST = ZoneInfo("Asia/Seoul")
 _KIND = "legacy_kis_limit_as_fill"
+# First affected order through the date of the KIS average-price parser fix.
+_FIRST_DAY, _LAST_DAY = "20260515", "20260608"
 
 
 def _instant(value: datetime) -> datetime:
@@ -54,7 +56,7 @@ def _check(
         and source["ord_dvsn_cd"] == "00"
         and at.isoformat() == row["filled_at"]
         and at.date().isoformat() == row["trade_day"]
-        and "20260515" <= source["ord_dt"] <= "20260608"
+        and _FIRST_DAY <= source["ord_dt"] <= _LAST_DAY
         and at.strftime("%Y%m%d%H%M%S") == source["ord_dt"] + source["ord_tmd"]
         and quantity
         == order.quantity
@@ -85,7 +87,7 @@ def _check(
     return price, amount
 
 
-def reconcile_prices(db: Session, rows: list[dict], *, apply: bool) -> int:
+def reconcile_prices(db: Session, rows: list[dict], *, apply: bool, plan_sha256: str | None = None) -> int:
     """Validate the entire before-image before staging changes in the caller's transaction."""
     by_order = {r["broker_order_pk"]: r for r in rows}
     if (
@@ -169,6 +171,7 @@ def reconcile_prices(db: Session, rows: list[dict], *, apply: bool) -> int:
                         "before": str(fill.price),
                         "after": str(price),
                         "source": "tot_ccld_amt",
+                        "plan_sha256": plan_sha256,
                     },
                 )
             )

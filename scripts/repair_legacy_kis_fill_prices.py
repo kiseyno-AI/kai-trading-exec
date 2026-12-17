@@ -39,7 +39,7 @@ def main() -> None:
                 db.execute(text("SET TRANSACTION READ ONLY"))
             db.execute(text("SET LOCAL lock_timeout = '1s'"))
             db.execute(text("SET LOCAL statement_timeout = '10s'"))
-            count = reconcile_prices(db, rows, apply=args.apply)
+            count = reconcile_prices(db, rows, apply=args.apply, plan_sha256=args.sha256)
             if args.apply:
                 db.expire_all()
                 if reconcile_prices(db, rows, apply=False):

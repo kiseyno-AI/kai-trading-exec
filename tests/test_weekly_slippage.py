@@ -251,6 +251,7 @@ def test_cost_decomposition_separates_latency_from_unobserved_decision_price(db)
     opening.raw_broker_payload["order"]["ord_dt"] = "20261102"
     result = report(db, wrong, order(), duplicate, order("valid"), opening)
     assert result["coverage"]["matched"] == 1
+    assert result["coverage"]["excluded_filled"]["duplicate_order"] == 2
     assert result["breakdowns"]["time"]["opening_auction"]["orders"] == 1
     assert result["breakdowns"]["spread_bps"]["10_to_30"]["matched"] == 1
     assert result["breakdowns"]["order_krw"]["under_1m"]["matched"] == 1

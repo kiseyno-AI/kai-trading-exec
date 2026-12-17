@@ -4634,8 +4634,9 @@ def _place_broker_order_serialized(
                 decision_at=observed_at,
                 liquidity_policy=final_liquidity,
             )
-        except Exception:
+        except Exception as exc:
             # Optional audit evidence must never prevent an entry or protective exit.
+            LOGGER.warning("Execution quote evidence unavailable (%s)", type(exc).__name__)
             quote_event_fields = {"execution_quote_evidence": None}
         broker_call_started = True
         placement = adapter.place_order(

@@ -2624,7 +2624,8 @@ def kis_domestic_average_fill_price(
     # ord_unpr is the submitted limit. It proves no execution price.
     price = None
     price_ceiling = 10**14  # ExecutionFill.price is NUMERIC(18, 4).
-    if "tot_ccld_amt" in row:
+    # Blank is absent. An explicit zero contradicts a positive fill quantity.
+    if row.get("tot_ccld_amt") is not None and str(row["tot_ccld_amt"]).strip():
         amount = _parse_decimal(row["tot_ccld_amt"])
         if (
             amount is None

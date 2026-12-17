@@ -205,3 +205,20 @@ A restart of `kai-trading-exec` should recover from persisted state and reconcil
 - dashboard/operator read models
 - alerting/observability
 - post-trade analytics hooks
+
+### Execution quote evidence v1
+
+Live KRX submit outcome events may carry an optional execution_quote_evidence
+object. Its allowlist includes version, route, symbol, side, order type, time
+in force, decision and adapter timestamps, bid and ask with displayed sizes,
+exchange orderbook timestamp, local receipt, source and, for buys when
+verified, final liquidity fields. Treat absent or null data as unknown.
+An acknowledgement timestamp is never a fill timestamp. The weekly slippage
+export consumes only local events and broker records.
+
+The legacy fill repair changes stored execution price, exact consideration
+and mirrored price only after checking the original order. A flat inventory
+check protects open lots. It does not establish that past reports are valid.
+Audit reports, downstream copies and outcome links separately for each
+incident. FIFO is computed when read. Broker positions follow the balance
+source. Do not regenerate immutable evidence or model responses on startup.

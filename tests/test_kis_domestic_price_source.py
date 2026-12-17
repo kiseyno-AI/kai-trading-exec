@@ -64,6 +64,12 @@ def test_reconciliation_preserves_amount_over_rounded_average(prices: dict) -> N
     assert result["average_fill_price"] == Decimal(213100) / 3
 
 
+@pytest.mark.parametrize("missing", ["", "  "])
+def test_only_absent_consideration_permits_independent_average(missing: str) -> None:
+    assert _reconcile(tot_ccld_amt=missing, avg_prvs="71000")["average_fill_price"] == Decimal("71000")
+    assert _reconcile(tot_ccld_amt=missing)["average_fill_price"] is None
+
+
 @pytest.mark.parametrize("amount", ["-1", "0", "213000.5", "invalid", "NaN", "210000"])
 def test_reconciliation_does_not_price_invalid_or_conflicting_totals(
     amount: str,
@@ -76,6 +82,8 @@ def test_reconciliation_does_not_price_invalid_or_conflicting_totals(
     ("details", "expected"),
     [
         ({}, None),
+        ({"tot_ccld_amt": "", "avg_prvs": "71000"}, "71000.0000"),
+        ({"tot_ccld_amt": "0", "avg_prvs": "71000"}, None),
         ({"tot_ccld_amt": "213100", "avg_prvs": "71033"}, "71033.3333"),
         ({"tot_ccld_amt": "213100", "avg_prvs": "70000"}, None),
         ({"tot_ccld_amt": "NaN", "avg_prvs": "71000"}, None),
@@ -116,7 +124,7 @@ def test_repair_uses_same_domestic_price_evidence(
         assert proposed == []
     else:
         assert proposed[0]["price"] == expected
-        assert proposed[0]["quote_notional"] == "213100"
+        assert proposed[0].get("quote_notional") == (details.get("tot_ccld_amt") or None)
 
 
 @pytest.mark.parametrize(
