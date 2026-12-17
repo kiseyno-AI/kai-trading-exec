@@ -245,17 +245,16 @@ class UrllibJsonHttpClient:
                 )
                 if not should_retry:
                     raise
+                backoff_seconds = self._get_network_retry_backoff_seconds * (attempt + 1)
                 if throttle:
                     # A throttle cannot start a new admission window or retry chain.
                     budget = max(timeout_seconds, KIS_LEDGER_ADMISSION_MIN_TIMEOUT_SECONDS)
                     retry_deadline_ns = started_ns + int(budget * 1e9)
-                    delay = max(self._get_network_retry_backoff_seconds, self._min_request_interval_seconds)
+                    delay = max(backoff_seconds, self._min_request_interval_seconds)
                     if time.monotonic_ns() + delay * 1e9 >= retry_deadline_ns:
                         raise
-                if self._get_network_retry_backoff_seconds > 0:
-                    time.sleep(
-                        self._get_network_retry_backoff_seconds * (attempt + 1)
-                    )
+                if backoff_seconds > 0:
+                    time.sleep(backoff_seconds)
         raise AssertionError("unreachable KIS GET retry loop")
 
     def post_json(

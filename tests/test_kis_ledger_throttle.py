@@ -141,3 +141,8 @@ def test_account_throttle_needs_both_a_shared_gate_and_a_get_retry_budget(monkey
     with pytest.raises(BrokerAdapterError):
         client.get_json(url=BASE + kis.KIS_BALANCE_PATH, headers={}, params={}, timeout_seconds=3)
     assert len(sends) == 1
+
+
+@pytest.mark.parametrize("payload", [None, {"code": 215}, {"msg_cd": ["EGW00215"]}])
+def test_non_string_payloads_do_not_prove_ledger_throttling(payload):
+    assert not kis.kis_ledger_rate_limited(BrokerAdapterError("unknown", response_payload=payload))

@@ -365,3 +365,20 @@ def test_new_policy_cannot_make_zero_core_quantity_executable(monkeypatch, tmp_p
     assert final_calls == []
     assert results[0]["evaluated_item_count"] == 0
     assert results[0]["submitted_order_count"] == 0
+
+
+def test_core_cash_rereads_after_slow_preparation_even_with_long_account_ttl(monkeypatch, tmp_path):
+    reads = []
+    original = monitoring._load_watch_buy_account_snapshot
+
+    def read_snapshot(**kwargs):
+        reads.append(1)
+        snapshot = original(**kwargs)
+        if len(reads) == 1:
+            return replace(snapshot, observed_at=NOW - timedelta(seconds=11))
+        return snapshot
+
+    monkeypatch.setattr(monitoring, "_load_watch_buy_account_snapshot", read_snapshot)
+    _, final_calls, _ = _monitor(monkeypatch, tmp_path)
+    assert len(reads) == 2
+    assert len(final_calls) == 1

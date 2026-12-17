@@ -15782,8 +15782,13 @@ def _load_watch_buy_cash_reservation(
     # The Core sizing check just read this same account, including open orders.
     # Preserve a fresh read for older evidence and all later broker boundaries.
     snapshot = sizing_snapshot
-    if snapshot is None or liquidity_account_time_failure(
-        settings=settings, observed_at=snapshot.observed_at, evaluated_at=datetime.now(UTC),
+    checked_at = datetime.now(UTC)
+    if (
+        snapshot is None
+        or liquidity_account_time_failure(
+            settings=settings, observed_at=snapshot.observed_at, evaluated_at=checked_at,
+        )
+        or checked_at - snapshot.observed_at > timedelta(seconds=10)
     ):
         snapshot = _load_watch_buy_account_snapshot(settings=settings, db=db, adapter=adapter)
         if isinstance(snapshot, str):

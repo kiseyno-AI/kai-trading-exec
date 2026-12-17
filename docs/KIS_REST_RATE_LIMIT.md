@@ -11,6 +11,10 @@ adds a 100ms transport margin to the original one-second floor. The
 broker can reject a balance request with `EGW00215` even when the generic
 REST budget has capacity. This floor is an internal precaution. The ledger
 timestamp and the general grant are checked and written under the same lock.
+Only a domestic balance or open-orders GET with an unambiguous HTTP 500
+`EGW00215`, no Retry-After header, a configured GET retry and the shared
+limiter can retry that rejection. The single recheck uses the remaining
+original budget. Without a shared limiter this retry is disabled.
 Quotes, token calls and order POSTs preserve the ledger timestamp without
 waiting on it. Pagination and read retries must obtain fresh grants.
 

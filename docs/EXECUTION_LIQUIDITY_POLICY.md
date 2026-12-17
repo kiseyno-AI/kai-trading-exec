@@ -146,7 +146,8 @@ single-flight/caching and provider-request bounds apply.
 
 For the first cash reservation in a monitoring cycle, Exec can reuse the
 account snapshot just read for that same Core BUY sizing decision. It checks
-the original timezone-aware observation against current UTC. The maximum
+the original timezone-aware observation against current UTC. Only a snapshot
+up to ten seconds old can be reused. The maximum validated account
 age is `KAI_EXEC_EXEC_AGENT_MAX_ACCOUNT_SNAPSHOT_AGE_SECONDS` (300 seconds
 by default) and the maximum future skew is
 `KAI_EXEC_MONITORING_MAX_QUOTE_FUTURE_SKEW_SECONDS` (5 seconds by default).

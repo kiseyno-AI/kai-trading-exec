@@ -1726,3 +1726,24 @@ def test_invalid_sector_response_keeps_normal_failure_cache(monkeypatch: pytest.
         )
         assert result["sector_context_status"] == "unavailable"
     assert calls == ["005930"]
+
+
+def test_repeated_sector_timeout_backs_off_after_one_early_recheck(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs["symbol"])
+        raise TimeoutError()
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fail)
+    _clear_sector_cache()
+    settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test",
+                        market_context_cache_ttl_seconds=60)
+    start = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
+    for delay, count in ((0, 1), (9, 1), (10, 2), (20, 2), (69, 2), (70, 3), (80, 4)):
+        result = load_live_sector_regime_context(
+            settings=settings, symbol="005930", source_market_date="2026-11-04",
+            now=start + timedelta(seconds=delay),
+        )
+        assert result["sector_context_status"] == "unavailable"
+        assert len(calls) == count

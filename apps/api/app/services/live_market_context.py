@@ -215,8 +215,16 @@ def load_live_sector_regime_context(
         )
 
     with _SECTOR_CACHE_LOCK:
+        previous = _SECTOR_CACHE.get(cache_key, {})
+        previous_at = previous.get("loaded_at")
+        early_recheck = (
+            previous.get("retry_timeout_early") is True
+            and isinstance(previous_at, datetime)
+            and timedelta(0) <= checked_at - previous_at < timedelta(seconds=settings.market_context_cache_ttl_seconds)
+        )
         _SECTOR_CACHE[cache_key] = {
-            "timed_out": timed_out,
+            # A second timeout must wait out the normal TTL to bound load on Core.
+            "retry_timeout_early": timed_out and not early_recheck,
             "loaded_at": checked_at,
             "context": dict(context),
         }
@@ -929,7 +937,7 @@ def _load_cached_sector_context(
             return None
         # Core can finish a projection after our HTTP timeout. Let a later pre-lock
         # read join that work or pick up its cache. Locked reads remain cache-only.
-        if allow_refresh and entry.get("timed_out") and age >= _SECTOR_TIMEOUT_RECHECK:
+        if allow_refresh and entry.get("retry_timeout_early") and age >= _SECTOR_TIMEOUT_RECHECK:
             return None
         status = str(context.get("sector_context_status") or "").strip().lower()
         if status == "ready":
