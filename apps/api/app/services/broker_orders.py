@@ -39,6 +39,7 @@ from app.broker.error_safety import (
     safe_broker_error_message,
     sanitize_broker_error_payload,
 )
+from app.broker.kis import kis_ledger_rate_limited
 from app.core.config import Settings
 from app.models.runtime import (
     BrokerOrder,
@@ -82,6 +83,7 @@ from app.services.execution_failures import record_actionable_execution_failure
 from app.services.execution_liquidity import (
     RECENT_WINDOW_SECONDS,
     evaluate_order_liquidity,
+    liquidity_account_time_failure,
     uses_order_relative_liquidity,
 )
 from app.services.execution_lineage import (
@@ -1013,6 +1015,7 @@ def _place_broker_order_serialized(
             adapter=adapter,
             order=existing,
             command=command,
+            request_source=request_source,
         )
         else retryable_pre_submit_failure_order
     )
@@ -1562,6 +1565,7 @@ def _place_broker_order_serialized(
                     adapter=adapter,
                     order=existing_recovery_order,
                     command=command,
+                    request_source=request_source,
                 ):
                     retryable_safety_fenced_order = existing_recovery_order
                     retrying_proven_pre_submit_failure = (
@@ -3150,6 +3154,7 @@ def _place_broker_order_serialized(
             db=db, adapter=adapter, current_order=order,
             execution_scope=current_execution_scope,
             account_snapshot=symbol_exposure_snapshot,
+            account_snapshot_error=symbol_exposure_snapshot_error,
         )
         if market_evidence_failure is not None:
             block_reason, message = market_evidence_failure
@@ -3776,6 +3781,7 @@ def _place_broker_order_serialized(
                 db=db, adapter=adapter, current_order=order,
                 execution_scope=current_execution_scope,
                 account_snapshot=symbol_exposure_snapshot,
+                account_snapshot_error=symbol_exposure_snapshot_error,
             )
             if market_evidence_failure is not None:
                 block_reason, message = market_evidence_failure
@@ -4490,6 +4496,7 @@ def _place_broker_order_serialized(
                 db=db, adapter=adapter, current_order=order,
                 execution_scope=current_execution_scope,
                 account_snapshot=symbol_exposure_snapshot,
+                account_snapshot_error=symbol_exposure_snapshot_error,
             )
         )
         if immediate_market_evidence_failure is not None:
@@ -6140,6 +6147,7 @@ def _runtime_safety_fenced_order_matches_command(
     adapter: BrokerAdapter,
     order: BrokerOrder,
     command: PlaceOrderRequest,
+    request_source: str,
 ) -> bool:
     """Allow a known pre-broker safety fence to resume under the same key.
 
@@ -6151,6 +6159,18 @@ def _runtime_safety_fenced_order_matches_command(
     """
 
     metadata = order.request_metadata if isinstance(order.request_metadata, dict) else {}
+    if order.last_error_code == "account_drawdown_snapshot_unavailable":
+        fence = metadata.get("runtime_safety_fence")
+        if (
+            request_source != AUTOMATED_MONITORING_SOURCE
+            or metadata.get("source") != request_source
+            or not isinstance(fence, dict)
+            or fence.get("block_reason") != order.last_error_code
+            or fence.get("broker_call_started") is not False
+            or order.execution_plan_item_id != command.execution_plan_item_id
+            or order.last_broker_sync_at is not None
+        ):
+            return False
     original_command = metadata.get("original_command")
     account_scope_policy = metadata.get("broker_account_scope")
     account_scope_matches = adapter.provider != "kis" or bool(
@@ -8044,6 +8064,7 @@ def _automated_kis_buy_market_evidence_failure(
     current_order: BrokerOrder | None = None,
     execution_scope: dict[str, object] | None = None,
     account_snapshot: BrokerAccountSnapshot | None = None,
+    account_snapshot_error: str | None = None,
 ) -> tuple[str, str] | None:
     if diagnostics is not None:
         diagnostics.clear()
@@ -8281,6 +8302,7 @@ def _automated_kis_buy_market_evidence_failure(
                 liquidity_snapshot=evidence.liquidity_snapshot, evaluated_at=evaluated_at,
                 db=db, adapter=adapter, current_order=current_order,
                 execution_scope=execution_scope, account_snapshot=account_snapshot,
+                account_snapshot_error=account_snapshot_error,
                 diagnostics=diagnostics,
             )
             if liquidity_failure is not None:
@@ -8328,6 +8350,7 @@ def _order_relative_buy_liquidity_failure(
     current_order: BrokerOrder | None,
     execution_scope: dict[str, object] | None,
     account_snapshot: BrokerAccountSnapshot | None,
+    account_snapshot_error: str | None,
     diagnostics: dict[str, object] | None,
 ) -> tuple[str, str] | None:
     """Recheck observed capacity under the caller's existing account lock."""
@@ -8370,18 +8393,21 @@ def _order_relative_buy_liquidity_failure(
     )
     recent = snapshot.recent_turnover if valid_window and snapshot is not None else None
     usage = None
-    usage_reason = "liquidity_usage_unavailable"
+    usage_reason: str | None = "liquidity_usage_unavailable"
     if valid_window and db is not None and adapter is not None and current_order is not None:
         # The authenticated snapshot was loaded before locks. Its original time
         # must still be valid at each final boundary; this performs no I/O.
-        account_at = account_snapshot.observed_at if account_snapshot is not None else None
-        if (
-            isinstance(account_at, datetime) and account_at.tzinfo is not None
-            and account_at.utcoffset() is not None
-            and -timedelta(seconds=settings.monitoring_max_quote_future_skew_seconds)
-            <= evaluated_at - account_at
-            <= timedelta(seconds=settings.exec_agent_max_account_snapshot_age_seconds)
-        ):
+        if account_snapshot_error == "kis_ledger_rate_limited":
+            usage_reason = "liquidity_usage_ledger_rate_limited"
+        elif account_snapshot_error == "kis_account_snapshot_rate_limited":
+            usage_reason = "liquidity_usage_account_snapshot_rate_limited"
+        elif account_snapshot_error is not None or account_snapshot is None:
+            usage_reason = "liquidity_usage_account_snapshot_unavailable"
+        else:
+            usage_reason = liquidity_account_time_failure(
+                settings=settings, observed_at=account_snapshot.observed_at, evaluated_at=evaluated_at,
+            )
+        if usage_reason is None:
             usage, usage_reason = load_liquidity_usage(
                 db=db, settings=settings, adapter=adapter, current_order=current_order,
                 execution_scope=execution_scope, snapshot=account_snapshot,
@@ -8415,6 +8441,8 @@ def _order_relative_buy_liquidity_failure(
             "recent_filled_notional": usage.recent_filled_notional if usage is not None else None,
             "pending_notional": usage.pending_notional if usage is not None else None,
         }
+    if decision.reason == "liquidity_usage_unavailable" and usage_reason:
+        return f"live_buy_{decision.reason}", f"cannot verify prior fills and open buy reservations ({usage_reason})"
     if decision.status != "allowed":
         return f"live_buy_{decision.reason}", "automated buy lacks sufficient verified order-relative liquidity"
     return None
@@ -9488,6 +9516,14 @@ def _requires_automated_kis_symbol_exposure_boundary(
     )
 
 
+def _kis_account_snapshot_error(exc: Exception) -> str:
+    if kis_ledger_rate_limited(exc):
+        return "kis_ledger_rate_limited"
+    if isinstance(exc, BrokerAdapterError) and exc.classification == BrokerErrorClassification.RATE_LIMIT:
+        return "kis_account_snapshot_rate_limited"
+    return safe_broker_error_message(exc)
+
+
 def _load_automated_kis_symbol_exposure_snapshot(
     *,
     adapter: BrokerAdapter,
@@ -9513,7 +9549,7 @@ def _load_automated_kis_symbol_exposure_snapshot(
             None,
         )
     except Exception as exc:
-        return None, safe_broker_error_message(exc)
+        return None, _kis_account_snapshot_error(exc)
 
 
 def _requires_automated_kis_opposite_order_boundary(
@@ -14136,12 +14172,18 @@ def _evaluate_new_buy_account_gate(
                 exchange=command.exchange or "KRX",
             )
     except Exception as exc:
+        detail = (
+            _kis_account_snapshot_error(exc)
+            if kis_execution and command.asset_class == "stock"
+            else safe_broker_error_message(exc)
+        )
         return account_drawdown_uncertain_decision(
             order_idempotency_key=command.idempotency_key,
             execution_plan_item_id=plan_item.id if plan_item is not None else command.execution_plan_item_id,
-            reason=(
-                "broker account snapshot unavailable before new buy: "
-                f"{safe_broker_error_message(exc)}"
+            reason=f"broker account snapshot unavailable before new buy: {detail}",
+            ledger_read_throttled=(
+                kis_execution and isinstance(exc, BrokerAdapterError)
+                and (kis_ledger_rate_limited(exc) or exc.classification == BrokerErrorClassification.RATE_LIMIT)
             ),
             now=decision_observed_at(),
         )
@@ -14659,18 +14701,17 @@ def _persist_account_gate_block(
             # pre-snapshot status after this function returns.
             db.refresh(plan_item, attribute_names=["status", "risk_context"])
     decision_lineage = decision_lineage_for_plan_item(plan_item)
+    recovery_scope = _account_drawdown_recovery_scope(
+        settings=settings, provider=adapter.provider,
+        asset_class=original_command.asset_class, exchange=original_command.exchange,
+    )
     request_metadata = {
         "source": request_source,
         "requested_at": observed_at.isoformat(),
         "original_command": _order_command_payload(original_command),
         "account_drawdown_recovery_policy": {
             "policy_version": 1,
-            "recovery_scope": _account_drawdown_recovery_scope(
-                settings=settings,
-                provider=adapter.provider,
-                asset_class=original_command.asset_class,
-                exchange=original_command.exchange,
-            ),
+            "recovery_scope": recovery_scope,
             "enabled": settings.account_drawdown_recovery_enabled,
             "policy_fingerprint": recovery_policy_fingerprint(settings),
             "threshold_ratio": str(settings.account_drawdown_recovery_threshold_ratio),
@@ -14697,6 +14738,36 @@ def _persist_account_gate_block(
         ),
         **({"route": _route_payload(route_decision)} if route_decision is not None else {}),
     }
+    # Only a verified pre-submit ledger throttle can re-enter the existing
+    # watch fence. Actual drawdown and unknown broker outcomes retain their policy.
+    retryable_read = (
+        not preserve_current_plan_status and not final_boundary_recheck
+        and decision.gate_name == "account_drawdown_snapshot_unavailable"
+        and decision.ledger_read_throttled
+        and request_source == AUTOMATED_MONITORING_SOURCE
+        and command.provider == adapter.provider == "kis"
+        and command.side == "buy" and command.asset_class == "stock" and command.exchange == "KRX"
+        and plan_item is not None and is_watch_buy_intent(plan_item.intent)
+        and isinstance(plan_item.quantity_policy, dict) and plan_item.quantity_policy.get("type") == "core_sized"
+        and command.idempotency_key == (
+            f"monitoring:watch_buy:{plan_item.id}:core:{plan_item.quantity_policy.get('revision')}"
+        )
+        and is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
+        and (existing_order is None or (
+            existing_order.broker_order_id is None and existing_order.submitted_at is None
+            and existing_order.last_broker_sync_at is None
+        ))
+    )
+    if retryable_read:
+        request_metadata["broker_account_scope"] = {
+            "policy_version": 1,
+            "scope": recovery_scope,
+        }
+        request_metadata["runtime_safety_fence"] = {
+            "block_reason": decision.gate_name,
+            "observed_at": observed_at.isoformat(),
+            "broker_call_started": False,
+        }
     if existing_order is None:
         order = BrokerOrder(
             broker_name=adapter.provider,
@@ -14728,12 +14799,12 @@ def _persist_account_gate_block(
     order.response_metadata = {
         "account_drawdown_gate": sanitized_decision_summary,
     }
-    order.last_error_classification = "validation"
+    order.last_error_classification = RUNTIME_SAFETY_CONTROL_CLASSIFICATION if retryable_read else "validation"
     order.last_error_code = decision.gate_name
     order.last_error_message = decision.reason
-    order.last_error_retryable = False
+    order.last_error_retryable = retryable_read
     order.raw_broker_payload = sanitized_decision_payload
-    order.last_broker_sync_at = observed_at
+    order.last_broker_sync_at = None if retryable_read else observed_at
     db.add(order)
     try:
         db.flush()
@@ -14767,6 +14838,7 @@ def _persist_account_gate_block(
             response_payload=sanitized_decision_payload,
             payload={
                 "provider": adapter.provider,
+                "broker_call_started": False,
                 "account_drawdown_gate": sanitized_decision_summary,
                 "sells_risk_reduction_allowed": decision.sells_risk_reduction_allowed,
             },

@@ -20,11 +20,20 @@ from typing import NamedTuple
 
 
 # A separate domestic ledger limit (EGW00215) applies within the REST budget.
-LEDGER_INTERVAL_NS = 1_000_000_000
+# Allow 100 ms for variation between local send time and broker arrival.
+LEDGER_INTERVAL_NS = 1_100_000_000
 
 
 class KISRequestRateLimitError(RuntimeError):
     """The shared request budget cannot be proved safe; send nothing."""
+
+
+class KISRequestWindowExpired(KISRequestRateLimitError):
+    """All durable grants expired before dispatch. No HTTP request was sent."""
+
+
+class KISRequestAdmissionTimeout(KISRequestRateLimitError):
+    """The original admission deadline was exhausted."""
 
 
 class KISRequestAdmission(NamedTuple):
@@ -128,14 +137,22 @@ class KISRequestRateLimiter:
             return math.inf
         remaining = (deadline_ns - time.monotonic_ns()) / 1_000_000_000
         if remaining <= 0:
-            raise KISRequestRateLimitError('Shared KIS REST admission timed out')
+            raise KISRequestAdmissionTimeout('Shared KIS REST admission timed out')
         return remaining
 
     def wait(self, *, timeout_seconds: float = 10.0, ledger_read: bool = False) -> None:
         deadline = self.deadline_after(timeout_seconds)
+        retried_expired_window = False
         while True:
             self.remaining_seconds(deadline)
-            admission = self.try_acquire_lease(deadline_ns=deadline, ledger_read=ledger_read)
+            try:
+                admission = self.try_acquire_lease(deadline_ns=deadline, ledger_read=ledger_read)
+            except KISRequestWindowExpired:
+                # Re-enter through the persisted interval after releasing both locks.
+                if retried_expired_window:
+                    raise
+                retried_expired_window = True
+                continue
             remaining = self.remaining_seconds(deadline)
             if admission.delay_seconds == 0 and admission.is_current():
                 self.remaining_seconds(deadline)
@@ -252,7 +269,7 @@ class KISRequestRateLimiter:
                     if restarted:
                         return KISRequestAdmission((self.interval_ns + 10_000_000) / 1_000_000_000)
                     return KISRequestAdmission(0.0, valid_until)
-            raise ValueError('storage is too slow to prove current admission')
+            raise KISRequestWindowExpired('storage is too slow to prove current admission')
         except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
             raise KISRequestRateLimitError('Shared KIS REST request budget is unavailable') from exc
         finally:

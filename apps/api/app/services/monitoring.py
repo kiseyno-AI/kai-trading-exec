@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from functools import partial, wraps
@@ -186,6 +186,7 @@ from app.services.runtime_transitions import (
 from app.services import trigger_time_exec_agent
 from app.services.execution_liquidity import (
     evaluate_order_liquidity,
+    liquidity_account_time_failure,
     uses_order_relative_liquidity,
 )
 from app.services.exec_agent_approval import (
@@ -283,6 +284,7 @@ RETRYABLE_WATCH_BUY_APPROVAL_REASONS = frozenset(
     {
         "core_quantity_exhausted",
         "account_snapshot_unavailable",
+        "account_drawdown_snapshot_unavailable",
         "exec_agent_sizing_pending",
         "invalid_stop_distance",
         "krx_calendar_unavailable",
@@ -485,6 +487,8 @@ class WatchBuyOrderApproval:
     reason: str | None = None
     message: str | None = None
     details: dict[str, object] | None = None
+    # Only for the same touch's cash check. Never persist or pass to submission.
+    sizing_snapshot: BrokerAccountSnapshot | None = dataclass_field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -4253,6 +4257,7 @@ def _evaluate_monitoring_cycle(
                             db=db,
                             adapter=adapter,
                             triggered_at=triggered_at,
+                            sizing_snapshot=approval.sizing_snapshot if approval is not None else None,
                         )
                     if isinstance(watch_buy_cash_reservation, str):
                         blocked_item_count += 1
@@ -14607,6 +14612,7 @@ def _resolve_watch_buy_order(
         from app.services.core_buy_authority import is_core_managed_live_krx_buy
 
         core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
+        sizing_snapshot = snapshot if uses_order_relative_liquidity(settings=settings, plan_item=item) else None
         remaining = executable_core_quantity(db=db, item=item)
         if remaining <= 0:
             return WatchBuyOrderApproval(
@@ -14689,12 +14695,13 @@ def _resolve_watch_buy_order(
                     ))
                 return WatchBuyOrderApproval(
                     quantity=capped or None,
+                    sizing_snapshot=sizing_snapshot if capped else None,
                     reason=None if capped else 'market_regime_min_lot_rejected',
                     message=None if capped else 'market regime does not prove an additional whole-share allowance',
                     details={'market_regime_guardrail': guardrail.audit},
                 )
         # Core's cumulative target and original stop remain immutable.
-        return WatchBuyOrderApproval(quantity=remaining)
+        return WatchBuyOrderApproval(quantity=remaining, sizing_snapshot=sizing_snapshot)
     effective_stop = effective_stop_price(
         settings=settings,
         entry_price=entry_price,
@@ -15771,10 +15778,28 @@ def _load_watch_buy_cash_reservation(
     db: Session,
     adapter: BrokerAdapter,
     triggered_at: datetime,
+    sizing_snapshot: BrokerAccountSnapshot | None = None,
 ) -> WatchBuyCashReservation | str:
-    snapshot = _load_watch_buy_account_snapshot(settings=settings, db=db, adapter=adapter)
-    if isinstance(snapshot, str):
-        return snapshot
+    # The Core sizing check just read this same account, including open orders.
+    # Preserve a fresh read for older evidence and all later broker boundaries.
+    snapshot = sizing_snapshot
+    checked_at = datetime.now(UTC)
+    if (
+        snapshot is None
+        or liquidity_account_time_failure(
+            settings=settings, observed_at=snapshot.observed_at, evaluated_at=checked_at,
+        )
+        or checked_at - snapshot.observed_at > timedelta(seconds=10)
+    ):
+        snapshot = _load_watch_buy_account_snapshot(settings=settings, db=db, adapter=adapter)
+        if isinstance(snapshot, str):
+            return snapshot
+        if sizing_snapshot is not None:
+            failure = liquidity_account_time_failure(
+                settings=settings, observed_at=snapshot.observed_at, evaluated_at=datetime.now(UTC),
+            )
+            if failure:
+                return failure
     snapshot_payload = snapshot.payload if isinstance(snapshot.payload, dict) else {}
     open_orders_error = snapshot_payload.get("open_orders_error")
     if settings.runtime_mode == "live" and not snapshot.open_orders_complete:

@@ -10,7 +10,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.api.schemas.execution import PlaceOrderRequest
-from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError, BrokerConfig, BrokerLiveMarketContext
+from app.broker.base import (
+    BrokerAccountSnapshot,
+    BrokerAdapterError,
+    BrokerConfig,
+    BrokerErrorClassification,
+    BrokerLiveMarketContext,
+)
 from app.broker.kis import KisBrokerAdapter
 from app.core.config import Settings
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlan, ExecutionPlanItem
@@ -31,14 +37,15 @@ PRICE = Decimal("5650")
 
 def _place(tmp_path, monkeypatch, *, policy="order_relative_v1", quantity=24, minute_age=60, quote_age=0,
            cumulative="31339855", recent="3114390", evidence="valid", target="6200", ask=PRICE,
-           pending_quantity=0, invalid_usage=False, explicit_gate=False, cost_bps=None, clock=None, before_call=None):
+           pending_quantity=0, invalid_usage=False, explicit_gate=False, cost_bps=None, clock=None, before_call=None,
+           drawdown=False):
     clock_at = lambda: clock["now"] if clock is not None else NOW
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'relative-liquidity.db'}", runtime_mode="live",
         automation_enabled=False, domestic_order_session_routing_enabled=False,
         kis_app_key="test-live-key", kis_app_secret="test-live-secret", kis_account_number="12345678",
         kis_account_product_code="01", account_drawdown_recovery_scope_secret="relative-liquidity-test-secret-32-bytes",
-        account_drawdown_gate_enabled=False, watch_buy_liquidity_policy=policy,
+        account_drawdown_gate_enabled=drawdown, watch_buy_liquidity_policy=policy,
         watch_buy_liquidity_day_fraction=Decimal("0.01"), watch_buy_liquidity_recent_fraction=Decimal("0.05"),
         watch_buy_liquidity_max_age_seconds=90,
         **({"kis_krx_round_trip_non_spread_cost_bps": cost_bps} if cost_bps is not None else {}),
@@ -254,6 +261,15 @@ def test_serialization_wait_evaluates_evidence_on_the_live_clock(
         assert result.status_code == 409, result.payload
         assert result.payload["block_reason"] == reason
         assert adapter.order_calls == []
+        if reason == "live_buy_liquidity_usage_unavailable":
+            with app.state.db_session_factory() as db:
+                event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+                audit = event.payload["final_evidence"]["liquidity_policy"]
+                assert audit["usage_reason"] == {
+                    -301: "liquidity_usage_account_snapshot_stale",
+                    6: "liquidity_usage_account_snapshot_future_skew",
+                    None: "liquidity_usage_account_snapshot_unavailable",
+                }[account_offset]
         engine.dispose()
         return
     assert result.status_code == 201, result.payload
@@ -267,6 +283,41 @@ def test_serialization_wait_evaluates_evidence_on_the_live_clock(
         audit = order.request_metadata["liquidity_policy"]
         assert audit["status"] == "allowed"
         assert audit["evaluated_at"] == (NOW + timedelta(seconds=15)).isoformat()
+    engine.dispose()
+
+
+@pytest.mark.parametrize("fail_on,code,classification,reason", [
+    (2, "EGW00215", BrokerErrorClassification.TRANSIENT, "liquidity_usage_ledger_rate_limited"),
+    (3, "EGW00215", BrokerErrorClassification.RATE_LIMIT, "liquidity_usage_ledger_rate_limited"),
+    (2, None, BrokerErrorClassification.RATE_LIMIT, "liquidity_usage_account_snapshot_rate_limited"),
+    (2, "PRIVATE_ECHO", BrokerErrorClassification.UNKNOWN, "liquidity_usage_account_snapshot_unavailable"),
+])
+def test_account_snapshot_error_is_distinct_from_insufficient_capacity(
+    tmp_path, monkeypatch, fail_on, code, classification, reason,
+):
+    def fail_during_liquidity_check(**fixture):
+        adapter = fixture["adapter"]
+        get_snapshot = adapter.get_account_snapshot
+
+        def snapshot(*args, **kwargs):
+            if adapter.account_snapshot_calls + 1 == fail_on:
+                raise BrokerAdapterError("PRIVATE_ECHO", code=code, classification=classification)
+            return get_snapshot(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, "get_account_snapshot", snapshot)
+
+    app, engine, adapter, _, result = _place(tmp_path, monkeypatch, before_call=fail_during_liquidity_check)
+    assert result.status_code == 409
+    assert result.payload["block_reason"] == "live_buy_liquidity_usage_unavailable"
+    assert reason in result.payload["message"]
+    assert adapter.order_calls == []
+    with app.state.db_session_factory() as db:
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+        audit = event.payload["final_evidence"]["liquidity_policy"]
+        assert audit["window_status"] == "ready"
+        assert audit["usage_reason"] == reason
+        assert audit["pending_notional"] is None and audit["day_filled_notional"] is None
+        assert "PRIVATE_ECHO" not in json.dumps(event.payload)
     engine.dispose()
 
 
@@ -342,6 +393,102 @@ def test_existing_quote_price_cost_and_explicit_gate_authority_remain_enforced(t
     assert result.payload["block_reason"] == reason
     assert adapter.order_calls == []
     assert len(adapter.intraday_liquidity_calls) == len(http.get_calls) == 1
+    engine.dispose()
+
+
+def _throttle_watch_account(*, app, adapter, command, **_):
+    command.idempotency_key = f"monitoring:watch_buy:{command.execution_plan_item_id}:core:1"
+    command.metadata["monitoring_worker"] = "intraday_target_stop_monitor"
+    app.state.relative_liquidity_command = command.model_copy(deep=True)
+    adapter.account_snapshot = replace(adapter.account_snapshot, unrealized_pnl=Decimal("0"))
+    adapter.account_snapshot_error = BrokerAdapterError(
+        "private", code="EGW00215", classification=BrokerErrorClassification.TRANSIENT,
+    )
+
+
+def _fresh_watch_touch(app, adapter, clock):
+    clock["now"] += timedelta(seconds=5)
+    command = app.state.relative_liquidity_command
+    with app.state.db_session_factory() as db:
+        item = db.get(ExecutionPlanItem, command.execution_plan_item_id)
+        assert item.status == "watch_buy_triggered_blocked"
+        item.status = "watch_buy_triggered"
+        db.commit()
+        return broker_orders.place_broker_order(
+            settings=app.state.settings, db=db, adapter=adapter, command=command,
+            request_source="monitoring:intraday_target_stop_monitor", now=clock["now"],
+            freshness_reference_at=clock["now"],
+        )
+
+
+@pytest.mark.parametrize("ledger", [True, False])
+def test_core_watch_rechecks_throttled_account_on_each_fresh_touch(tmp_path, monkeypatch, ledger):
+    def setup(**fixture):
+        _throttle_watch_account(**fixture)
+        if not ledger:
+            fixture["adapter"].account_snapshot_error = BrokerAdapterError(
+                "admission unavailable", classification=BrokerErrorClassification.RATE_LIMIT,
+            )
+
+    clock = {"now": NOW}
+    app, engine, adapter, _, first = _place(
+        tmp_path, monkeypatch, clock=clock, drawdown=True, before_call=setup,
+    )
+    assert first.status_code == 409
+    assert first.payload["block_reason"] == "account_drawdown_snapshot_unavailable"
+    blocked = _fresh_watch_touch(app, adapter, clock)
+    assert blocked.status_code == 409
+    assert blocked.payload["block_reason"] == "account_drawdown_snapshot_unavailable"
+    assert not blocked.payload.get("duplicate")
+    assert adapter.account_snapshot_calls == 2 and not adapter.order_calls
+
+    adapter.account_snapshot_error = None
+    recovered = _fresh_watch_touch(app, adapter, clock)
+    assert recovered.status_code == 201, recovered.payload
+    assert len(adapter.order_calls) == 1
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert order.idempotency_key == app.state.relative_liquidity_command.idempotency_key
+        assert order.request_metadata["liquidity_policy"]["validation_stage"] == "final_pre_submit"
+        assert sum(e.event_type == "submission_blocked" for e in order.events) == 2
+    engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["loss", "other_rejection", "broker_id", "uncertain"])
+def test_core_watch_does_not_reuse_non_throttle_or_possible_submission(tmp_path, monkeypatch, case):
+    def setup(**fixture):
+        _throttle_watch_account(**fixture)
+        adapter = fixture["adapter"]
+        if case == "loss":
+            adapter.account_snapshot_error = None
+            adapter.account_snapshot = replace(
+                adapter.account_snapshot, total_asset_value=Decimal("8000000"),
+            )
+        elif case == "other_rejection":
+            adapter.account_snapshot_error = BrokerAdapterError("unverified", code="EGW02007")
+
+    clock = {"now": NOW}
+    app, engine, adapter, _, first = _place(
+        tmp_path, monkeypatch, clock=clock, drawdown=True, before_call=setup,
+    )
+    assert first.status_code == 409
+    if case == "loss":
+        assert first.payload["block_reason"] == "daily_total_asset_drawdown_pct"
+    else:
+        assert first.payload["block_reason"] == "account_drawdown_snapshot_unavailable"
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        if case == "broker_id":
+            order.broker_order_id = "broker-accepted"
+        elif case == "uncertain":
+            order.status = "manual_review_required"
+            order.last_error_code = "submit_outcome_unknown"
+        db.commit()
+    adapter.account_snapshot_error = None
+    adapter.account_snapshot = replace(adapter.account_snapshot, total_asset_value=Decimal("10000000"))
+    repeated = _fresh_watch_touch(app, adapter, clock)
+    assert repeated.status_code == 409 or repeated.payload.get("duplicate") is True
+    assert not adapter.order_calls and adapter.account_snapshot_calls == 1
     engine.dispose()
 
 

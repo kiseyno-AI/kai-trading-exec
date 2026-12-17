@@ -5,6 +5,7 @@ denominator is historical traded value, not a forecast or realized POV rate.
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from decimal import Decimal, DecimalException
 from typing import TYPE_CHECKING
 
@@ -50,6 +51,19 @@ def uses_order_relative_liquidity(
         ) == "stock"
     except ValueError:
         return False
+
+
+def liquidity_account_time_failure(
+    *, settings: "Settings", observed_at: datetime | None, evaluated_at: datetime,
+) -> str | None:
+    """Use the final liquidity clock bounds for both cash preparation and submission."""
+    if not isinstance(observed_at, datetime) or observed_at.tzinfo is None or observed_at.utcoffset() is None:
+        return "liquidity_usage_account_snapshot_timestamp_invalid"
+    if observed_at - evaluated_at > timedelta(seconds=settings.monitoring_max_quote_future_skew_seconds):
+        return "liquidity_usage_account_snapshot_future_skew"
+    if evaluated_at - observed_at > timedelta(seconds=settings.exec_agent_max_account_snapshot_age_seconds):
+        return "liquidity_usage_account_snapshot_stale"
+    return None
 
 
 @dataclass(frozen=True)

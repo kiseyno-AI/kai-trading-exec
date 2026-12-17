@@ -144,6 +144,27 @@ previous pass does not authorize later submission after evidence expires,
 another order consumes capacity, or the remaining Core target changes. Existing
 single-flight/caching and provider-request bounds apply.
 
+For the first cash reservation in a monitoring cycle, Exec can reuse the
+account snapshot just read for that same Core BUY sizing decision. It checks
+the original timezone-aware observation against current UTC. Only a snapshot
+up to ten seconds old can be reused. The maximum validated account
+age is `KAI_EXEC_EXEC_AGENT_MAX_ACCOUNT_SNAPSHOT_AGE_SECONDS` (300 seconds
+by default) and the maximum future skew is
+`KAI_EXEC_MONITORING_MAX_QUOTE_FUTURE_SKEW_SECONDS` (5 seconds by default).
+Missing, naive, stale or future-skewed observation times require a fresh read.
+If the replacement still fails validation, or open-order coverage is incomplete
+or degraded, cash reservation is blocked. The snapshot is never shared across
+touches or used to skip the broker checks after each durable commit.
+
+A retryable `live_buy_liquidity_usage_unavailable` block records the specific
+cause in `final_evidence.liquidity_policy.usage_reason`. A KIS `EGW00215`
+ledger rejection records `liquidity_usage_ledger_rate_limited`. Other
+rate-limit errors record `liquidity_usage_account_snapshot_rate_limited`.
+Unavailable snapshots, invalid observation times, incomplete order coverage,
+and uncertain fills or reservations have distinct causes. Usage remains
+unknown until proven. Verified capacity exhaustion continues to use
+`live_buy_order_liquidity_capacity_exceeded`.
+
 The existing final-command commit also records the allowed preparation evidence
 with `validation_stage=prepared_before_final_rechecks`. Locks and all final
 checks are reacquired afterward. Normal submission stores the later recheck as

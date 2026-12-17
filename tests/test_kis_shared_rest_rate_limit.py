@@ -129,7 +129,7 @@ def test_ledger_window_accepts_legacy_state_and_rejects_invalid_clock(monkeypatc
 
     write_record()
     now[0] += 120_000_000
-    assert limiter.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(.89)
+    assert limiter.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(.99)
     record['ledger_valid_until_ns'] = record['valid_until_ns'] + 1
     write_record()
     with pytest.raises(rate_module.KISRequestRateLimitError):
@@ -143,12 +143,12 @@ def test_ledger_window_survives_other_traffic_without_reserving_quote_slots(monk
     core, execution = _limiter(tmp_path), _limiter(tmp_path)
     assert core.try_acquire_lease(ledger_read=True).delay_seconds == 0
     now[0] += 110_000_000
-    assert execution.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(.90)
+    assert execution.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(1.00)
     assert execution.try_acquire() == 0
     now[0] += 110_000_000
     assert core.try_acquire() == 0
-    assert execution.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(.79)
-    now[0] += 790_000_000
+    assert execution.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(.89)
+    now[0] += 890_000_000
     assert execution.try_acquire_lease(ledger_read=True).delay_seconds == 0
     assert core.try_acquire() == pytest.approx(.11)
     assert _limiter(tmp_path, key='independent').try_acquire_lease(ledger_read=True).delay_seconds == 0
@@ -689,3 +689,31 @@ def test_initialization_deadline_never_deletes_or_resets_preexisting_state(monke
         with pytest.raises(rate_module.KISRequestRateLimitError):
             limiter.wait(timeout_seconds=.03)
         assert path.read_bytes() == before and path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("slow_writes", [3, 6])
+def test_wait_rechecks_one_expired_write_batch_with_original_deadline(monkeypatch, tmp_path, slow_writes):
+    now, writes = [10_000_000_000], []
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'boot')
+
+    def sleep(seconds):
+        now[0] += round(seconds * 1_000_000_000)
+
+    def fsync(fd):
+        writes.append(now[0])
+        if len(writes) <= slow_writes:
+            sleep(.02)
+
+    monkeypatch.setattr(rate_module.os, 'fsync', fsync)
+    monkeypatch.setattr(rate_module.time, 'sleep', sleep)
+    limiter = _limiter(tmp_path)
+    if slow_writes == 3:
+        limiter.wait(timeout_seconds=2, ledger_read=True)
+        assert len(writes) == 4
+    else:
+        with pytest.raises(rate_module.KISRequestRateLimitError):
+            limiter.wait(timeout_seconds=2, ledger_read=True)
+        assert len(writes) == 6
+    assert writes[3] - writes[2] >= 1_110_000_000
+    assert limiter.try_acquire() > 0

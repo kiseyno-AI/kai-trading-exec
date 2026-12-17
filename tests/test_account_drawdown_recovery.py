@@ -6,7 +6,12 @@ import pytest
 from sqlalchemy import select
 
 from app.api.schemas.execution import PlaceOrderRequest
-from app.broker.base import BrokerAccountHolding, BrokerAccountSnapshot
+from app.broker.base import (
+    BrokerAccountHolding,
+    BrokerAccountSnapshot,
+    BrokerAdapterError,
+    BrokerErrorClassification,
+)
 from app.core.config import Settings
 from app.models.runtime import (
     BrokerOrder,
@@ -1404,6 +1409,30 @@ def test_release_event_must_exactly_match_latch_before_distinct_buy_and_status_r
             "account_drawdown_recovery_state_changed",
         }
         assert adapter.order_calls == []
+    engine.dispose()
+
+
+@pytest.mark.parametrize("error, expected", [
+    (BrokerAdapterError("private", code="EGW00215"), "kis_ledger_rate_limited"),
+    (BrokerAdapterError("private", response_payload={"error_code": "EGW00215"}), "kis_ledger_rate_limited"),
+    (BrokerAdapterError("private", classification=BrokerErrorClassification.RATE_LIMIT), "kis_account_snapshot_rate_limited"),
+    (BrokerAdapterError("private", code="OTHER"), "broker_error_details_redacted"),
+])
+def test_unavailable_account_evidence_preserves_safe_reason_and_blocks_buy(error, expected):
+    app, engine, client, adapter = _build_watch_buy_test_app(account_drawdown_gate_enabled=True)
+    adapter.account_snapshot_error = error
+    result = client.post("/orders", json={
+        "idempotency_key": "snapshot-unavailable", "provider": "kis", "asset_class": "stock",
+        "symbol": "005930", "side": "buy", "quantity": 1, "order_type": "limit",
+        "limit_price": "71000.00", "time_in_force": "day", "exchange": "KRX",
+    })
+    assert result.status_code == 409
+    assert result.json()["block_reason"] == "account_drawdown_snapshot_unavailable"
+    assert adapter.order_calls == []
+    with app.state.db_session_factory() as db:
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+        assert expected in event.payload["account_drawdown_gate"]["reason"]
+        assert "private" not in str(event.payload)
     engine.dispose()
 
 
