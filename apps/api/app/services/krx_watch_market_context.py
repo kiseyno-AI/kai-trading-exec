@@ -226,8 +226,9 @@ def with_krx_stock_relative_context(
 def krx_stock_strength_allowance_evidence(
     *, context: dict[str, object], breadth: dict[str, object] | None,
     evaluated_at: datetime, base: Decimal, market_weight: Decimal,
+    weighted: bool = False, sector_allowance: Decimal | None = None,
 ) -> dict[str, object]:
-    """Combine proven exposure allowances without weakening the base caution floor."""
+    """Recheck the session and market before blending verified exposure allowances."""
     stock = context.get('krx_stock_strength_context')
     result = dict(stock) if isinstance(stock, dict) else {
         'status': 'unavailable', 'reason': 'stock_strength_context_missing',
@@ -289,6 +290,31 @@ def krx_stock_strength_allowance_evidence(
         and _number(last.get('value')) > _number(first.get('value'))
         and _number(last.get('up_ratio')) - _number(first.get('up_ratio')) >= Decimal('0.01')):
         market = Decimal(1)
+    if weighted:
+        sector = context.get('sector_context')
+        if (sector_allowance is None or not 0 < sector_allowance <= 1
+            or not isinstance(sector, dict) or context.get('sector_context_status') != 'ready'
+            or sector.get('source') != 'kai-trading-core:/market/live-sector-projection'
+            or sector.get('symbol') != source.get('symbol') or not source.get('symbol')
+            or sector.get('market') != source.get('market')
+            or sector.get('market_date') != source.get('market_date')
+            or sector.get('source_market_date') != source.get('history_last_date')
+            or _number(sector.get('relative_return_pct')) is None):
+            return {**result, 'status': 'unavailable', 'reason': 'weighted_sector_unavailable'}
+        medium = _number(stock.get('medium_allowance'))
+        stock_day = _number(stock.get('stock_day_return'))
+        index_day = _number(stock.get('index_day_return'))
+        if (medium is None or not 0 <= medium <= 1 or stock_day is None or index_day is None
+            or not Decimal('-0.30') <= stock_day <= Decimal('0.30') or index_day <= -1):
+            return {**result, 'status': 'unavailable', 'reason': 'weighted_returns_unavailable'}
+        day = Decimal(1) if stock_day > 0 and stock_day > index_day else Decimal(0)
+        combined = (2 * market + sector_allowance + medium + day) / 5
+        return {
+            **result, 'policy': 'krx_weighted_strength_v1', 'market_weight': '0.40',
+            'sector_weight': '0.20', 'medium_weight': '0.20', 'day_weight': '0.20',
+            'market_allowance': str(market), 'sector_allowance': str(sector_allowance),
+            'day_allowance': str(day), 'combined_allowance': str(combined),
+        }
     combined = blend_caution_allowance(base=base, market=market, stock=allowance, market_weight=market_weight)
     return {**result, 'market_allowance': str(market), 'combined_allowance': str(combined)}
 

@@ -294,12 +294,25 @@ def _evaluate(
     daily_index = [b / a - 1 for a, b in zip(index, index[1:])]
     sigma_stock = max(volatility_floor, _sample_std(daily_stock))
     sigma_active = max(volatility_floor, _sample_std([a - b for a, b in zip(daily_stock, daily_index)]))
+
+    def measures(
+        stock_return: Decimal, index_return: Decimal, trend_return: Decimal,
+        horizon: Decimal, trend_horizon: Decimal,
+    ) -> dict[str, Decimal]:
+        return {
+            'absolute': stock_return / (sigma_stock * horizon.sqrt()),
+            'relative': (stock_return - index_return) / (sigma_active * horizon.sqrt()),
+            'trend': trend_return / (sigma_stock * trend_horizon.sqrt()),
+        }
+
     anchor = None
-    if role == 'signal-decider':
-        stock_return, index_return = midpoint / stock[-5] - 1, index_value / index[-5] - 1
-        horizon, trend_horizon = Decimal(5), Decimal(20)
-        trend_return = midpoint / (sum(stock[-20:]) / 20) - 1
-    else:
+    stock_return, index_return = midpoint / stock[-5] - 1, index_value / index[-5] - 1
+    horizon, trend_horizon = Decimal(5), Decimal(20)
+    trend_return = midpoint / (sum(stock[-20:]) / 20) - 1
+    normalized = measures(stock_return, index_return, trend_return, horizon, trend_horizon)
+    # Keep a separate medium horizon even for a short-term qualification.
+    medium = max(Decimal(0), min(_ONE, min(normalized.values())))
+    if role == 'short-term-decider':
         elapsed = Decimal(str((quote_at - session_open).total_seconds())) / 60
         if elapsed < 30:
             return _unavailable('stock_intraday_session_warming')
@@ -312,17 +325,14 @@ def _evaluate(
         stock_return, index_return = stock_day, index_day
         horizon, trend_horizon = elapsed / session_minutes, Decimal(10) / session_minutes
         trend_return = midpoint / Decimal(anchor['midpoint']) - 1
-    normalized = {
-        'absolute': stock_return / (sigma_stock * horizon.sqrt()),
-        'relative': (stock_return - index_return) / (sigma_active * horizon.sqrt()),
-        'trend': trend_return / (sigma_stock * trend_horizon.sqrt()),
-    }
+        normalized = measures(stock_return, index_return, trend_return, horizon, trend_horizon)
     weakest = min(normalized.values())
     qualified = weakest >= minimum_z
     return {
         'status': 'qualified' if qualified else 'not_qualified',
         'reason': 'qualified_stock_strength' if qualified else 'stock_strength_below_threshold',
         'stock_allowance': str(min(_ONE, weakest)) if qualified else None,
+        'medium_allowance': str(medium),
         'normalized_z': {key: str(value) for key, value in normalized.items()},
         'minimum_z': str(minimum_z), 'volatility_floor': str(volatility_floor),
         'stock_daily_volatility': str(sigma_stock), 'active_daily_volatility': str(sigma_active),
