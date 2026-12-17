@@ -7324,13 +7324,16 @@ def test_bounded_krx_exit_rejects_unproven_ownership_or_reservations(tmp_path, c
     engine.dispose()
 
 
-def test_bounded_krx_maintenance_arms_only_price_exits_with_provisional_date(tmp_path):
+@pytest.mark.parametrize("timed", [False, True])
+def test_bounded_krx_maintenance_arms_only_price_exits_with_provisional_date(tmp_path, timed):
     settings = _settings(tmp_path, "bounded-krx-maintenance.db")
     adapter = _adapter()
     app, engine = build_test_app(settings=settings, broker_adapter=adapter)
     with app.state.db_session_factory() as db:
         position, order, stop = _bounded_krx_position(db, settings, "stop_sell")
         entry = order.plan_item
+        if timed:
+            entry.risk_context = {**entry.risk_context, "max_holding_close_policy": {"sessions": 2}}
         target = _family_item(
             settings=settings, item_id="bounded-target", index=2, side="sell", intent="target_sell",
             lane="signal-decider", family="entry", trigger_price=Decimal("120"),
@@ -7357,11 +7360,19 @@ def test_bounded_krx_maintenance_arms_only_price_exits_with_provisional_date(tmp
                 assert item.risk_context["entry_market_date_status"] == "provisional"
                 assert item.risk_context["entry_market_date_precision"] == "upper_bound_or_unknown"
             assert len(entry.plan.items) == 3
+            deferred = [
+                e for e in stop.risk_context["monitoring_events"]
+                if e["event"] == "post_entry_max_holding_deferred"
+            ]
+            assert len(deferred) == int(timed)
+            if timed:
+                assert deferred[0]["reason"] == "execution_time_unproven"
             assert not adapter.order_calls
     engine.dispose()
 
 
-def test_bounded_krx_inventory_rejects_other_fill_after_quote(tmp_path):
+@pytest.mark.parametrize("offset", [0, 10])
+def test_bounded_krx_inventory_rejects_other_fill_at_or_after_quote(tmp_path, offset):
     settings = _settings(tmp_path, "bounded-krx-intervening.db")
     app, engine = build_test_app(settings=settings, broker_adapter=_adapter())
     with app.state.db_session_factory() as db:
@@ -7374,6 +7385,6 @@ def test_bounded_krx_inventory_rejects_other_fill_after_quote(tmp_path):
         db.flush()
         assert monitoring_service._post_entry_family_inventories(
             settings=settings, db=db, symbol=sell.symbol, position_quantity=5,
-            through=now - timedelta(seconds=10), exit_position=position,
+            through=now - timedelta(seconds=offset), exit_position=position,
         ) == ([], True)
     engine.dispose()

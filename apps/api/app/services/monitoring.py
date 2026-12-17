@@ -11006,6 +11006,7 @@ def _post_entry_family_inventories(
                     fills=list(raw_fills),
                     position=exit_position,
                     through=normalized_through,
+                    evaluated_at=datetime.now(UTC),
                     latest_flat_boundary=isolation_cursor.latest_boundary_through(
                         route_scope=active_route_scope,
                         symbol=symbol,
@@ -11296,6 +11297,24 @@ def _maintain_post_entry_exit_monitors(
             )
             maintenance_count += target_maintenance_count
             if bounded_entry:
+                if max_holding_sessions is not None:
+                    prior = _loaded_risk_context(stop_item).get("monitoring_events")
+                    if not isinstance(prior, list) or not any(
+                        isinstance(event, dict)
+                        and event.get("event") == "post_entry_max_holding_deferred"
+                        and event.get("entry_execution_plan_item_id") == entry_item.id
+                        for event in prior
+                    ):
+                        _record_monitoring_event(
+                            item=stop_item,
+                            event={
+                                "event": "post_entry_max_holding_deferred",
+                                "reason": "execution_time_unproven",
+                                "entry_execution_plan_item_id": entry_item.id,
+                                "recorded_at": triggered_at.isoformat(),
+                            },
+                        )
+                        maintenance_count += 1
                 continue
             if max_holding_sessions is not None:
                 _, max_holding_maintenance_count = _ensure_post_entry_max_holding_monitor(

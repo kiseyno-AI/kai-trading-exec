@@ -573,6 +573,7 @@ def _single_reconciled_krx_exit_ledger(
     fills: list[ExecutionFill],
     position: ExecutionPosition | None,
     through: datetime,
+    evaluated_at: datetime,
     latest_flat_boundary: datetime | None,
 ) -> StrategyFamilyLedgerReplay | None:
     """Prove a single intact lot for price protection, without inferring fill time."""
@@ -623,7 +624,7 @@ def _single_reconciled_krx_exit_ledger(
     if not (
         observed <= _normalize_utc_datetime(through)
         and submitted <= observed <= _normalize_utc_datetime(order.last_broker_sync_at)
-        <= reconciled <= datetime.now(UTC)
+        <= reconciled <= _normalize_utc_datetime(evaluated_at)
         and submitted.astimezone(ZoneInfo("Asia/Seoul")).date() == item.plan.market_date
     ):
         return None
@@ -12778,7 +12779,7 @@ def _evaluate_automated_family_sell_boundary(
     ):
         return None
     candidate_identity = _strategy_entry_family_identity(plan_item)
-    if candidate_identity is None:
+    if plan_item is None or candidate_identity is None:
         return _manual_review_strategy_boundary_result(
             db=db,
             plan_item=plan_item,
@@ -13036,6 +13037,7 @@ def _evaluate_automated_family_sell_boundary(
                 fills=all_scoped_raw_fills,
                 position=local_positions[0],
                 through=ledger_through,
+                evaluated_at=ledger_through,
                 latest_flat_boundary=latest_flat_boundary,
             )
         if ledger is None:
