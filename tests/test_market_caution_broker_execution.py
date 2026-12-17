@@ -31,7 +31,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                             market_context=None, final_market_hook=None, core_managed=False,
                             final_clock_hook=None, next_open=False, filled=0, open_quantity=0,
                             initial_market_proof=None, open_status="submitted",
-                            one_share_inputs=None, one_share_enabled=False, market_weight="0.5"):
+                            one_share_inputs=None, one_share_enabled=False, market_weight="0.5",
+                            weighted_strength_enabled=False, sector_relative_return="1.2"):
     # Default fixtures keep their original session; strength callers supply a
     # separately certified history/session without changing existing tests.
     now = at or NOW
@@ -91,6 +92,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         watch_buy_live_breadth_caution_downsize_allowed=True,
         watch_buy_krx_market_recovery_enabled=recovery,
         watch_buy_krx_stock_strength_enabled=strength_enabled,
+        watch_buy_krx_weighted_strength_enabled=weighted_strength_enabled,
         watch_buy_krx_one_share_enabled=one_share_enabled,
         watch_buy_krx_stock_strength_market_weight=Decimal(market_weight),
         watch_buy_live_market_regime_downsize_allowed=False,
@@ -116,7 +118,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
     )
     adapter.dispatch_requests = []
     adapter.dispatch_results = []
-    dispatch_order = execution_jobs.place_broker_order
+    dispatch_module = execution_jobs if next_open else monitoring
+    dispatch_order = dispatch_module.place_broker_order
 
     def record_dispatch_order(**kwargs):
         adapter.dispatch_requests.append(kwargs["command"])
@@ -124,7 +127,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         adapter.dispatch_results.append(result.payload)
         return result
 
-    monkeypatch.setattr(execution_jobs, "place_broker_order", record_dispatch_order)
+    monkeypatch.setattr(dispatch_module, "place_broker_order", record_dispatch_order)
     monkeypatch.setattr(core_quantity, "utc_now", lambda: now)
     monkeypatch.setattr(monitoring, "datetime", Clock)
     monkeypatch.setattr(execution_jobs, "datetime", Clock)
@@ -157,7 +160,7 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         "symbol": "005930", "market": "KOSPI", "market_date": now.date().isoformat(),
         "source_market_date": (now - timedelta(days=1)).date().isoformat(),
         "observed_at": now.isoformat(),
-        "sector_name": "전기전자", "relative_return_pct": "1.2",
+        "sector_name": "전기전자", "relative_return_pct": sector_relative_return,
     }
     sector_context = {
         "sector_context_status": "ready", "sector_context_fetched_at": now.isoformat(),
@@ -206,6 +209,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
             value['market_regime_context']['markets']['KOSPI'].pop('intraday_context', None)
         if final_evidence == 'second_book_provenance_lost' and cached_reads >= 2:
             books[-1].payload.pop('field_sources', None)
+        if final_evidence == "second_sector_stale" and cached_reads >= 2:
+            cached_sector["sector_context"]["observed_at"] = (now - timedelta(seconds=361)).isoformat()
         if final_market_hook is not None:
             final_market_hook(app=app, read_number=cached_reads, books=books, context=value)
         return value

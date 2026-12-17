@@ -113,6 +113,7 @@ def evaluate_market_regime_guardrail(
     account_context: dict[str, object] | None = None,
     now: datetime | None = None,
     krx_core_watch: bool = False,
+    core_managed_watch: bool = False,
     one_share_budget: KrxOneShareBudget | None = None,
 ) -> MarketRegimeGuardrailResult:
     evaluated_at = now or datetime.now(UTC)
@@ -197,34 +198,44 @@ def evaluate_market_regime_guardrail(
         action = "downsize"
         multiplier = min(multiplier, Decimal(str(settings.market_regime_caution_sizing_multiplier)))
         cap_notional = _positive_decimal(settings.market_regime_caution_max_notional_krw)
-        if (krx_core_watch and settings.watch_buy_krx_stock_strength_enabled
-            and settings.watch_buy_live_breadth_caution_downsize_allowed
-            and settings.runtime_mode == 'live' and settings.automation_enabled
-            and posture == 'caution'
-            and reason_code in {'market_breadth_caution', 'market_breadth_below_normal'}):
-            strength_evidence = krx_stock_strength_allowance_evidence(
-                context=payload, breadth=breadth, evaluated_at=evaluated_at,
-                base=multiplier, market_weight=settings.watch_buy_krx_stock_strength_market_weight,
-            )
-            if strength_evidence['status'] == 'qualified':
-                multiplier = Decimal(strength_evidence['combined_allowance'])
-        elif (krx_core_watch and settings.watch_buy_krx_market_recovery_enabled
-            and settings.watch_buy_live_breadth_caution_downsize_allowed
-            and settings.runtime_mode == 'live' and settings.automation_enabled
-            and posture == 'caution'
-            and reason_code in {'market_breadth_caution', 'market_breadth_below_normal'}):
-            recovery_evidence = krx_watch_recovery_evidence(
-                context=payload, breadth=breadth, evaluated_at=evaluated_at,
-            )
-            if recovery_evidence['status'] == 'restored':
-                multiplier = Decimal('1')
+
+    live_strength = (
+        krx_core_watch and settings.watch_buy_live_breadth_caution_downsize_allowed
+        and settings.runtime_mode == "live" and settings.automation_enabled
+    )
+    weighted = core_managed_watch and settings.watch_buy_krx_weighted_strength_enabled
+    fresh_caution = posture == "caution" and reason_code in {"market_breadth_caution", "market_breadth_below_normal"}
+    normal_with_reduction = (
+        weighted and reason_code == "market_breadth_normal" and sector_action == "downsize"
+    )
+    sector_weighted = False
+    if (live_strength and settings.watch_buy_krx_stock_strength_enabled
+            and (fresh_caution or normal_with_reduction)):
+        strength_evidence = krx_stock_strength_allowance_evidence(
+            context=payload, breadth=breadth, evaluated_at=evaluated_at,
+            base=multiplier, market_weight=settings.watch_buy_krx_stock_strength_market_weight,
+            weighted=weighted,
+            sector_allowance=sector_multiplier if not warnings and sector_action != "reject" else None,
+        )
+        if strength_evidence["status"] == "qualified":
+            multiplier = Decimal(str(strength_evidence["combined_allowance"]))
+            sector_weighted = weighted
+    elif live_strength and fresh_caution and settings.watch_buy_krx_market_recovery_enabled:
+        recovery_evidence = krx_watch_recovery_evidence(
+            context=payload, breadth=breadth, evaluated_at=evaluated_at,
+        )
+        if recovery_evidence["status"] == "restored":
+            multiplier = Decimal("1")
     if sector_action == "reject":
         action = "reject"
         reason_code = sector_reason
     elif sector_action == "downsize":
         if action == "allow":
             action = "downsize"
-        multiplier = min(multiplier, sector_multiplier)
+        # Ordinary weakness is already priced into the blend. Crowding and
+        # missing evidence retain the original reduction and cannot round up.
+        if not sector_weighted:
+            multiplier = min(multiplier, sector_multiplier)
         cap_notional = _min_positive(
             cap_notional,
             _positive_decimal(settings.market_regime_sector_weak_max_notional_krw),
@@ -257,7 +268,7 @@ def evaluate_market_regime_guardrail(
         and reference_price is not None and reference_price > 0 and adjusted_notional is not None
     ):
         pre_round = adjusted_notional
-        if (warnings or sector_action != "allow" or sector is None
+        if (warnings or (sector_action != "allow" and not sector_weighted) or sector is None
                 or _decimal_value(sector.get("relative_return_pct")) is None):
             one_share = {"status": "blocked", "reason": "sector_not_clear"}
         elif cap_notional is None or reference_price > cap_notional:

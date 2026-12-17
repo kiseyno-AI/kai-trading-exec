@@ -211,7 +211,7 @@ day return, index improvement and observed breadth improvement of at
 least `0.01`. This component does not require enabling the older recovery flag.
 
 Stock qualifies only when all three normalized measures meet `minimum_z`.
-Then `S=min(1, z_absolute, z_relative, z_trend)`. With market weight `w`, compute
+Then `S=min(1, z_absolute, z_relative, z_trend)`. By default, with market weight `w`, compute
 `A=max(c, min(1, w*M + (1-w)*S))`. The default weights are 50:50. These values
 describe strength and exposure allowance; they are not calibrated probabilities.
 Missing, stale, invalid, warming or unqualified stock evidence keeps `A=c`,
@@ -228,16 +228,54 @@ an already reduced order quantity. Both final broker checks recompute from the
 latest policy, commitments, fresh market context and actual verified book;
 deteriorating evidence blocks an oversized request.
 
+### Weighted sector and stock strength
+
+`KAI_EXEC_WATCH_BUY_KRX_WEIGHTED_STRENGTH_ENABLED` defaults to `false`.
+Enable it together with live breadth caution and stock strength for accepted
+Core v4 live KIS intraday KRX watches. It replaces the two-way blend during
+fresh caution or below-normal breadth, and can reduce the penalty for an
+otherwise weak sector in a normal market. A normal market with a clear
+sector keeps the original quantity. Risk-off, stale or missing breadth and
+explicit sector rejection retain their existing rules.
+
+A stock must still qualify under its own strategy. Short-term qualification
+requires its existing intraday trend. For a qualified stock, use
+`A = 0.40 M + 0.20 B + 0.20 H + 0.20 D`. These fixed weights supersede the
+legacy market-weight setting only in this policy.
+
+| Component | Value |
+| --- | --- |
+| Market M | Existing caution or recovery allowance. Normal markets use 1. |
+| Sector B | 1 for a clear sector or the configured weak-sector fraction (default 0.33) for ordinary weakness. |
+| Medium horizon H | Minimum of the normalized five-session absolute and relative returns and twenty-session trend, clipped to [0, 1] for both strategies. |
+| Today D | 1 when the verified midpoint has gained since the prior close and outperformed its own index today. Otherwise 0. |
+
+A weak sector contributes once. The sector notional ceiling still applies.
+If the projection is stale, incomplete, mismatched or untrusted, if exposure is
+unknown or crowded, or if the stock fails to qualify, retain the ordinary
+market and sector restrictions without a weighted promotion. A zero sector
+multiplier remains zero. Only the existing verified quote and history inputs
+are used. Each broker check recomputes the weights and current allowance.
+
+For example, `M=B=0.33` and `H=1` give 0.598 when the stock leads today and
+0.398 otherwise. With `M=1`, `B=0.33`, `H=1`, `D=0`, the allowance is 0.666.
+A negative day has zero contribution and can still leave a positive allowance.
+These are sizing heuristics. Audit details in `krx_stock_strength` include
+the four weights, allowances, combined value, applied fraction and source
+observations. Disable the switch to revert to the previous blend and sector cap.
+
 ### Optional first share
 
 `KAI_EXEC_WATCH_BUY_KRX_ONE_SHARE_ENABLED` defaults to `false`. For a live KIS
 Core v4 intraday watch with stock strength enabled, a qualified stock in
-fresh caution or below-normal breadth can receive one cumulative share when
+fresh caution, below-normal breadth or an eligible weighted sector reduction
+can receive one cumulative share when
 the unrounded allowance is at least 0.5 and below 1. This rounding threshold
 is an operating choice. It has no demonstrated return advantage. The market
-notional cap must cover a full share. A missing, stale, weak or crowded sector,
+notional cap must cover a full share. A missing, stale or crowded sector,
 incomplete authority, prior fills or outstanding orders on that entry disable
-rounding. The positive Core target, other live gates and price rules still apply.
+rounding. A weak sector permits rounding only under the verified weighted
+policy above. The positive Core target, other live gates and price rules still apply.
 
 Core sizing v2 includes this plan in the batch reservation. Deduct other
 plans' additional risk from the smaller of the verified account and allocation

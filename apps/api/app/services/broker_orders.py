@@ -11452,6 +11452,7 @@ def _evaluate_final_market_regime_boundary(
         account_context=account_context,
         now=evaluated_at,
         krx_core_watch=scoped_core_watch,
+        core_managed_watch=core_managed and scoped_core_watch,
         one_share_budget=one_share_budget,
     )
     rounding = decision.audit.get("krx_one_share")

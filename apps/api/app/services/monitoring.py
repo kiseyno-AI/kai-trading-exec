@@ -14718,6 +14718,7 @@ def _resolve_watch_buy_order(
                 ),
                 now=live_veto_recorded_at,
                 krx_core_watch=True,
+                core_managed_watch=core_managed,
                 one_share_budget=KrxOneShareBudget(
                     item.quantity_policy.get("sizing_inputs"), stop_price, available_cash,
                 ) if core_managed and not state["filled_quantity"] and not state["open_quantity"] else None,
