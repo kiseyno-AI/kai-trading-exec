@@ -127,3 +127,36 @@ def test_rollout_requires_verified_core_management_and_preserves_legacy_weight()
     assert guard(watch_buy_krx_weighted_strength_enabled=False).multiplier == Decimal("0.33")
     assert guard(watch_buy_krx_stock_strength_enabled=False).multiplier == Decimal("0.33")
     assert guard(sector_return="0", watch_buy_krx_weighted_strength_enabled=False).multiplier == Decimal("0.665")
+
+
+def test_market_allowance_is_one_component_even_when_blend_is_smaller():
+    # A valid but modest medium horizon and no day gain do not earn a floor.
+    args = inputs(midpoint="100")
+    series = args["history"]["history"]
+    series["stock_closes"] = ["97.5"] * 20 + ["100"]
+    series["index_closes"] = ["220"] * 21
+    rehash(args["history"])
+    evidence = evaluate_stock_strength(**args)
+    assert evidence["status"] == "qualified"
+    result = guard(evidence=evidence)
+    medium = Decimal(evidence["medium_allowance"])
+    assert result.multiplier == (Decimal("0.99") + medium) / 5
+    assert result.multiplier < Decimal("0.33")
+
+
+@pytest.mark.parametrize("case", ["missing", "stale", "risk_off"])
+def test_sector_reduction_requires_fresh_non_risk_off_breadth(case):
+    context = inputs()["context"]
+    breadth = context["market_breadth"]
+    breadth["up_ratio"] = "0.65"
+    if case == "missing":
+        context.pop("market_breadth")
+    elif case == "stale":
+        breadth["observed_at"] = "2026-12-10T00:53:59Z"
+    else:
+        breadth["up_ratio"] = "0.1"
+    result = guard(context=context, market_regime_breadth_max_age_seconds=360)
+    assert result.posture != "normal"
+    assert result.multiplier <= Decimal("0.33")
+    assert "krx_stock_strength" not in result.audit
+    assert "krx_one_share" not in result.audit

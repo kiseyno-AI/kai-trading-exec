@@ -241,7 +241,9 @@ explicit sector rejection retain their existing rules.
 A stock must still qualify under its own strategy. Short-term qualification
 requires its existing intraday trend. For a qualified stock, use
 `A = 0.40 M + 0.20 B + 0.20 H + 0.20 D`. These fixed weights supersede the
-legacy market-weight setting only in this policy.
+legacy market-weight setting only in this policy. The market allowance is
+one component. The final fraction can be smaller than the base caution
+multiplier. Incomplete evidence never triggers the older recovery fallback.
 
 | Component | Value |
 | --- | --- |
