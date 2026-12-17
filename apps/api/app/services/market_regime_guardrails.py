@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from decimal import Decimal, DecimalException, InvalidOperation, ROUND_DOWN
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -27,6 +27,79 @@ class MarketRegimeGuardrailResult:
         return self.action == "reject"
 
 
+@dataclass(frozen=True)
+class KrxOneShareBudget:
+    sizing_inputs: object
+    stop_price: Decimal | None
+    available_cash: Decimal | None
+
+
+def _one_share_risk(
+    *, budget: KrxOneShareBudget, price: Decimal, target: int, cost_floor_bps: Decimal,
+) -> dict[str, str]:
+    """Acknowledge only risk already reserved for this untouched Core target."""
+    inputs = budget.sizing_inputs
+    invalid = {"status": "blocked", "reason": "unverified_reservation"}
+    if (
+        not isinstance(inputs, dict) or inputs.get("schema_version") != "core_quantity_sizing_v2"
+        or inputs.get("portfolio_risk_commitments_known") is not True
+        or inputs.get("account_submission_uncertain") is not False
+        or inputs.get("portfolio_committed_risk_over_budget") is not False
+        or inputs.get("balance_fallback_increase_blocked", False) is not False
+        or inputs.get("reasons") != []
+    ):
+        return invalid
+
+    def amount(key: str) -> Decimal:
+        value = _decimal_value(inputs.get(key))
+        if value is None or value < 0:
+            raise ValueError(key)
+        return value
+
+    try:
+        stop, cash = budget.stop_price, budget.available_cash
+        sizing = amount("sizing_price")
+        if (stop is None or cash is None or not stop.is_finite() or not cash.is_finite()
+                or not 0 < stop < price <= sizing or target < 1 or amount("pending_risk_over_budget_krw")):
+            return invalid
+        cost_bps = amount("round_trip_cost_bps")
+        if cost_bps < cost_floor_bps:
+            return invalid
+        cost = cost_bps / 10000
+        distance = amount("risk_distance")
+        risk = amount("portfolio_risk_per_additional_share_krw")
+        reserved = amount("additional_portfolio_risk_krw")
+        batch = amount("portfolio_additional_risk_committed_krw")
+        cash_per_share = amount("cash_cost_per_additional_share_krw")
+        pending = amount("pending_portfolio_risk_krw")
+        capacity = (
+            amount("portfolio_risk_budget_krw") - amount("portfolio_held_risk_krw")
+            - amount("portfolio_outside_commitment_risk_krw") - amount("portfolio_local_commitment_risk_krw")
+        )
+        headroom = min(capacity - pending, amount("portfolio_risk_headroom_krw"),
+                       amount("allocation_portfolio_risk_headroom_krw"))
+        # The batch includes this plan. Subtract only the other plans once.
+        remaining = headroom - (batch - reserved)
+        required = max(distance, price - stop) + price * cost
+        evidence = {"remaining_risk_krw": str(remaining), "required_risk_krw": str(required)}
+        if (
+            distance <= 0 or risk != distance + sizing * cost or reserved != risk * target
+            or not reserved <= batch <= headroom or not batch <= amount("portfolio_target_risk_committed_krw") <= capacity
+            or required > min(remaining, risk, amount("risk_budget_krw"))
+        ):
+            return {**evidence, "status": "blocked", "reason": "risk_capacity_insufficient"}
+        if (
+            cash_per_share != sizing * (1 + cost) or cash < price * (1 + cost)
+            or not cash_per_share * target == amount("additional_cash_committed_krw")
+            <= amount("portfolio_additional_cash_committed_krw") <= amount("allocation_cash_krw")
+        ):
+            return {**evidence, "status": "blocked", "reason": "cash_capacity_insufficient"}
+    except (ValueError, DecimalException):
+        return invalid
+    return {**evidence, "status": "allowed", "reason": "qualified_stock_reserved_risk",
+            "required_cash_krw": str(price * (1 + cost))}
+
+
 def evaluate_market_regime_guardrail(
     *,
     settings: Settings,
@@ -38,6 +111,7 @@ def evaluate_market_regime_guardrail(
     account_context: dict[str, object] | None = None,
     now: datetime | None = None,
     krx_core_watch: bool = False,
+    one_share_budget: KrxOneShareBudget | None = None,
 ) -> MarketRegimeGuardrailResult:
     evaluated_at = now or datetime.now(UTC)
     enabled = bool(getattr(settings, "market_regime_guard_enabled", True))
@@ -173,6 +247,29 @@ def evaluate_market_regime_guardrail(
         adjusted_notional=adjusted_notional,
         reject=action == "reject",
     )
+    one_share = None
+    if (
+        settings.watch_buy_krx_one_share_enabled and one_share_budget is not None
+        and action == "downsize" and adjusted_quantity == 0 and original_quantity
+        and strength_evidence is not None and strength_evidence.get("status") == "qualified"
+        and reference_price is not None and reference_price > 0 and adjusted_notional is not None
+    ):
+        pre_round = adjusted_notional
+        if (warnings or sector_action != "allow" or sector is None
+                or _decimal_value(sector.get("relative_return_pct")) is None):
+            one_share = {"status": "blocked", "reason": "sector_not_clear"}
+        elif cap_notional is None or reference_price > cap_notional:
+            one_share = {"status": "blocked", "reason": "notional_cap"}
+        elif adjusted_notional * 2 < reference_price:
+            one_share = {"status": "blocked", "reason": "below_half_share"}
+        else:
+            one_share = _one_share_risk(
+                budget=one_share_budget, price=reference_price, target=original_quantity,
+                cost_floor_bps=settings.kis_krx_round_trip_non_spread_cost_bps,
+            )
+            if one_share["status"] == "allowed":
+                adjusted_quantity, adjusted_notional = 1, reference_price
+        one_share["pre_round_notional_krw"] = str(pre_round)
     audit = _audit_payload(
         settings=settings,
         enabled=True,
@@ -195,6 +292,8 @@ def evaluate_market_regime_guardrail(
         market_date=market_date,
         account_context=account_context,
     )
+    if one_share is not None:
+        audit['krx_one_share'] = one_share
     if recovery_evidence is not None:
         audit['krx_market_recovery'] = recovery_evidence
     if strength_evidence is not None:

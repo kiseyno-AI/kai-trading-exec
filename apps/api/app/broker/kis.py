@@ -39,7 +39,11 @@ from app.broker.base import (
     NormalizedBrokerOrderStatus,
 )
 from app.core.config import Settings
-from app.broker.kis_request_rate_limit import KISRequestRateLimitError, KISRequestRateLimiter
+from app.broker.kis_request_rate_limit import (
+    LEDGER_INTERVAL_NS,
+    KISRequestRateLimitError,
+    KISRequestRateLimiter,
+)
 from app.broker.kis_token_coordinator import (
     invalidate_shared_kis_token,
 )
@@ -197,15 +201,23 @@ class UrllibJsonHttpClient:
         account_read = path == KIS_BALANCE_PATH or (
             path == KIS_OPEN_ORDERS_PATH and params.get("CCLD_DVSN") == "02"
         )
+        account_operation = "balance" if path == KIS_BALANCE_PATH else "open_orders"
         started_ns = time.monotonic_ns()
         retry_deadline_ns = None
         for attempt in range(self._get_network_retry_attempts + 1):
             try:
-                return self._request_json(
+                response = self._request_json(
                     request=request,
                     timeout_seconds=timeout_seconds,
                     retry_deadline_ns=retry_deadline_ns,
                 )
+                if retry_deadline_ns is not None:
+                    LOGGER.info(
+                        "kis_domestic_%s_ledger_retry_http_response status=%d rt_cd_ok=%s elapsed_ms=%d",
+                        account_operation, response.status_code, response.payload.get("rt_cd") == "0",
+                        (time.monotonic_ns() - started_ns) // 1_000_000,
+                    )
+                return response
             except BrokerAdapterError as exc:
                 # KIS also uses HTTP 500 for business and credential failures.
                 http_error = exc.__cause__
@@ -231,11 +243,20 @@ class UrllibJsonHttpClient:
                     )
                     code = exc.code or exc.response_payload.get("error_code") or exc.response_payload.get("code")
                     LOGGER.warning(
-                        "kis_domestic_%s_http_error status=%d code=%s attempt=%d",
-                        "balance" if path == KIS_BALANCE_PATH else "open_orders",
+                        "kis_domestic_%s_http_error status=%d code=%s attempt=%d "
+                        "elapsed_ms=%d shared_wait_ms=%d http_ms=%d",
+                        account_operation,
                         http_error.code,
                         code if isinstance(code, str) and re.fullmatch(r"[A-Z]{3,5}[0-9]{3,6}", code) else "unavailable",
                         attempt + 1,
+                        (time.monotonic_ns() - started_ns) // 1_000_000,
+                        exc.request_metadata.get("shared_wait_ms", -1),
+                        exc.request_metadata.get("http_ms", -1),
+                    )
+                elif retry_deadline_ns is not None:
+                    LOGGER.warning(
+                        "kis_domestic_%s_ledger_retry_failed classification=%s",
+                        account_operation, exc.classification.value,
                     )
                 should_retry = (
                     exc.retryable
@@ -250,8 +271,15 @@ class UrllibJsonHttpClient:
                     # A throttle cannot start a new admission window or retry chain.
                     budget = max(timeout_seconds, KIS_LEDGER_ADMISSION_MIN_TIMEOUT_SECONDS)
                     retry_deadline_ns = started_ns + int(budget * 1e9)
+                    # A slow rejection can outlive the first ledger interval. Use only
+                    # spare admission time, keeping the normal retry under contention.
+                    now_ns = time.monotonic_ns()
+                    if exc.request_metadata.get("http_ms", 0) * 1_000_000 >= LEDGER_INTERVAL_NS:
+                        spare_seconds = (retry_deadline_ns - now_ns) / 1e9 - timeout_seconds
+                        backoff_seconds = max(backoff_seconds, min(LEDGER_INTERVAL_NS / 1e9, spare_seconds))
                     delay = max(backoff_seconds, self._min_request_interval_seconds)
                     if time.monotonic_ns() + delay * 1e9 >= retry_deadline_ns:
+                        LOGGER.warning("kis_domestic_%s_ledger_retry_budget_exhausted", account_operation)
                         raise
                 if backoff_seconds > 0:
                     time.sleep(backoff_seconds)
@@ -281,6 +309,7 @@ class UrllibJsonHttpClient:
         retry_deadline_ns: int | None = None,
     ) -> JsonHttpResponse:
         self._wait_for_request_slot()
+        shared_wait_ms = None
         if self._shared_rate_limiter is not None:
             ledger_read = (
                 request.get_method() == "GET"
@@ -292,10 +321,13 @@ class UrllibJsonHttpClient:
             try:
                 if retry_deadline_ns is not None:
                     admission_timeout = self._shared_rate_limiter.remaining_seconds(retry_deadline_ns)
+                wait_started_ns = time.monotonic_ns()
                 self._shared_rate_limiter.wait(
                     timeout_seconds=admission_timeout,
                     ledger_read=ledger_read,
                 )
+                if ledger_read:
+                    shared_wait_ms = (time.monotonic_ns() - wait_started_ns) // 1_000_000
                 if retry_deadline_ns is not None:
                     timeout_seconds = min(
                         timeout_seconds, self._shared_rate_limiter.remaining_seconds(retry_deadline_ns)
@@ -306,6 +338,7 @@ class UrllibJsonHttpClient:
                     status_code=503, classification=BrokerErrorClassification.RATE_LIMIT,
                     retryable=True, normalized_status=NormalizedBrokerOrderStatus.RETRY_PENDING,
                 ) from exc
+        sent_ns = time.monotonic_ns()
         try:
             with urlopen(
                 request,
@@ -322,11 +355,16 @@ class UrllibJsonHttpClient:
                     payload=_parse_json_payload(raw_body),
                 )
         except HTTPError as exc:
-            raise _http_error(
+            http_ms = (time.monotonic_ns() - sent_ns) // 1_000_000
+            error = _http_error(
                 status_code=exc.code,
                 headers={str(key).lower(): str(value) for key, value in (exc.headers or {}).items()},
                 raw_body=exc.read().decode("utf-8", errors="replace"),
-            ) from exc
+            )
+            if shared_wait_ms is not None:
+                error.request_metadata["shared_wait_ms"] = shared_wait_ms
+                error.request_metadata["http_ms"] = http_ms
+            raise error from exc
         except URLError as exc:
             raise BrokerAdapterError(
                 safe_broker_error_message(exc.reason),

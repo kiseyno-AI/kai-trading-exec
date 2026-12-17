@@ -7,6 +7,7 @@ import logging
 import threading
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
+from time import monotonic
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -23,6 +24,7 @@ LOGGER = logging.getLogger(__name__)
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, object] = {
     "loaded_at": None,
+    "last_refresh_at": None,
     "context": None,
     "error": None,
     "identity": None,
@@ -34,6 +36,8 @@ _SECTOR_CACHE: dict[tuple[object, ...], dict[str, object]] = {}
 _AUTHORITATIVE_MARKET_CONTEXT_STATUSES = frozenset({"ready", "partial"})
 _MARKET_SNAPSHOT_MAX_FUTURE_SKEW_SECONDS = 30
 _MARKET_PROVIDER_OBSERVATION_MAX_AGE_SECONDS = 360
+_STRENGTH_INDEX_WINDOW = timedelta(seconds=60)
+_INDEX_REFRESH_INTERVAL = timedelta(seconds=15)
 _LIVE_SECTOR_PROJECTION_SCHEMA_VERSION = "live_sector_projection_v1"
 _LIVE_SECTOR_PROJECTION_SOURCE = "core_verified_pykrx_sector_plus_kis_current_session"
 _LIVE_SECTOR_CONTEXT_SOURCE = "kai-trading-core:/market/live-sector-projection"
@@ -71,32 +75,55 @@ def load_live_market_regime_context(*, settings: Settings, now: datetime | None 
     checked_at = now or datetime.now(UTC)
     cache_identity = _market_context_cache_identity(settings)
     with _CACHE_LOCK:
-        loaded_at = _CACHE.get("loaded_at")
-        context = _CACHE.get("context")
-        if (
-            _CACHE.get("identity") == cache_identity
-            and isinstance(loaded_at, datetime)
-            and isinstance(context, dict)
-        ):
-            ttl = timedelta(seconds=int(settings.market_context_cache_ttl_seconds))
-            age = checked_at - loaded_at
-            if timedelta(0) <= age < ttl:
-                current = _current_cached_market_context(context, checked_at=checked_at, require_all=True)
-                if current is not None:
-                    return current
+        current = _read_market_cache(
+            settings=settings, checked_at=checked_at, cache_identity=cache_identity, require_all=True,
+        )
+        if current is not None:
+            return current
+        before_fetch = _CACHE.get("context")
 
+    started = monotonic()
+    timed_out = False
     try:
         payload = _fetch_market_snapshot(settings=settings)
         context = market_regime_context_from_market_snapshot(payload, fetched_at=checked_at)
     except (HTTPError, URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
-        LOGGER.warning("live_market_context_fetch_failed", extra={"error": str(exc)})
+        timed_out = isinstance(exc, TimeoutError) or (
+            isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)
+        )
+        kind = "timeout" if timed_out else type(exc).__name__
+        LOGGER.warning("live_market_context_fetch_failed kind=%s", kind)
         context = {
             "market_context_status": "unavailable",
-            "market_context_error": str(exc),
+            "market_context_stale_reason": "market_snapshot_timeout" if timed_out else "market_snapshot_fetch_failed",
+            "market_context_error": kind,
         }
 
     with _CACHE_LOCK:
+        # Other readers can refresh the cache while this request waits for Core.
+        loaded_at = _CACHE.get("loaded_at")
+        if (
+            _CACHE.get("context") is not before_fetch
+            and isinstance(loaded_at, datetime)
+            and loaded_at >= checked_at
+        ):
+            return context
+        if timed_out:
+            # Refreshing a lagging peer must not discard a still-current market.
+            # Preserve the original transport deadline, including time spent on I/O.
+            fallback = _read_market_cache(
+                settings=settings, checked_at=checked_at + timedelta(seconds=monotonic() - started),
+                cache_identity=cache_identity, strength_window=True,
+            )
+            if fallback is not None:
+                fallback["market_context_status"] = "partial"
+                fallback["market_context_error"] = "timeout"
+                _CACHE["context"] = dict(fallback)
+                _CACHE["error"] = "timeout"
+                _CACHE["last_refresh_at"] = checked_at
+                return fallback
         _CACHE["loaded_at"] = checked_at
+        _CACHE["last_refresh_at"] = checked_at
         _CACHE["context"] = dict(context)
         _CACHE["error"] = context.get("market_context_error")
         _CACHE["identity"] = cache_identity
@@ -120,19 +147,9 @@ def load_cached_live_market_regime_context(
     checked_at = now or datetime.now(UTC)
     cache_identity = _market_context_cache_identity(settings)
     with _CACHE_LOCK:
-        loaded_at = _CACHE.get("loaded_at")
-        context = _CACHE.get("context")
-        if (
-            _CACHE.get("identity") == cache_identity
-            and isinstance(loaded_at, datetime)
-            and isinstance(context, dict)
-        ):
-            ttl = timedelta(seconds=int(settings.market_context_cache_ttl_seconds))
-            age = checked_at - loaded_at
-            if timedelta(0) <= age < ttl:
-                current = _current_cached_market_context(context, checked_at=checked_at, require_all=False)
-                if current is not None:
-                    return current
+        current = _read_market_cache(settings=settings, checked_at=checked_at, cache_identity=cache_identity)
+        if current is not None:
+            return current
     return {
         "market_context_status": "unavailable",
         "market_context_stale_reason": "final_boundary_cached_evidence_unavailable",
@@ -785,6 +802,7 @@ def merge_live_market_regime_context(
         "decider_flow_short_sector_context",
     ):
         merged.pop(key, None)
+    merged.pop("market_context_error", None)
     for key, value in live_context.items():
         if key in {"market_regime_context", "market_breadth"}:
             continue
@@ -822,6 +840,8 @@ def merge_live_market_regime_context(
     if selected_breadth is None:
         merged.pop("market_breadth", None)
         combined_regime.pop("market_breadth", None)
+        if live_context.get("market_context_error") == "timeout":
+            merged["market_context_stale_reason"] = "market_snapshot_timeout"
     else:
         merged["market_breadth"] = selected_breadth
         combined_regime["market_breadth"] = selected_breadth
@@ -1341,25 +1361,60 @@ def _authoritative_market_observed_at(
     return observed_at
 
 
-def _current_cached_market_context(
-    context: dict[str, object],
+def _read_market_cache(
     *,
+    settings: Settings,
+    cache_identity: tuple[str, str | None],
     checked_at: datetime,
-    require_all: bool,
+    require_all: bool = False,
+    strength_window: bool = False,
 ) -> dict[str, object] | None:
     """Refresh expired legs on normal reads, retain fresh peers at the no-I/O boundary."""
+    loaded_at = _CACHE.get("loaded_at")
+    context = _CACHE.get("context")
+    if (
+        not settings.market_context_enabled
+        or not settings.market_context_base_url
+        or _CACHE.get("identity") != cache_identity
+        or not isinstance(loaded_at, datetime)
+        or not isinstance(context, dict)
+    ):
+        return None
+    age = checked_at - loaded_at
+    if not timedelta(0) <= age < timedelta(seconds=settings.market_context_cache_ttl_seconds):
+        return None
     regime = context.get("market_regime_context")
     if not isinstance(regime, dict):
         return None
     markets = regime.get("markets")
     if not isinstance(markets, dict) or not markets:
         return None
+    # An exchange minute bar can already be nearly a minute old when received.
+    refreshed = _CACHE.get("last_refresh_at")
+    if (
+        require_all
+        and settings.watch_buy_krx_stock_strength_enabled
+        and isinstance(refreshed, datetime)
+        and checked_at - refreshed >= _INDEX_REFRESH_INTERVAL
+    ):
+        if not KRX_MARKET_INDEX_CODES.keys() <= markets.keys():
+            return None
+        strength_window = True
+    if context.get("market_context_error") == "timeout":
+        strength_window = True
     current = {
         market: breadth
         for market, breadth in markets.items()
         if isinstance(breadth, dict)
         and breadth.get("market") == market
         and live_market_breadth_is_current(breadth, checked_at=checked_at)
+        and (
+            not strength_window
+            or (
+                (observed := _aware_datetime(breadth.get("observed_at"))) is not None
+                and checked_at - observed <= _STRENGTH_INDEX_WINDOW
+            )
+        )
     }
     if not current or (require_all and len(current) != len(markets)):
         return None
@@ -1412,7 +1467,7 @@ def _select_market_breadth(
         if isinstance(fallback, dict) and _normalized_market(fallback.get("market")) == target_market:
             return dict(fallback)
         return None
-    if "decider_handoff_context" in base_context:
+    if "decider_handoff_context" in base_context or live_context.get("market_context_error") == "timeout":
         return None
     if len(normalized_markets) == 1:
         return dict(next(iter(normalized_markets.values())))

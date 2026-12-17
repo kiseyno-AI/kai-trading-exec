@@ -15,6 +15,10 @@ Only a domestic balance or open-orders GET with an unambiguous HTTP 500
 `EGW00215`, no Retry-After header, a configured GET retry and the shared
 limiter can retry that rejection. The single recheck uses the remaining
 original budget. Without a shared limiter this retry is disabled.
+If the rejection itself took at least 1.1 seconds on the wire, Exec uses
+spare time within that budget for backoff while preserving the normal HTTP
+timeout when possible. The retry must reacquire the shared lease. Metrics
+separate admission wait, HTTP latency and the result of the single retry.
 
 New domestic stock buys omit the optional KIS hashkey and its separate
 HTTP request. The [official KIS client](https://github.com/koreainvestment/open-trading-api/blob/main/examples_user/kis_auth.py#L268-L269)

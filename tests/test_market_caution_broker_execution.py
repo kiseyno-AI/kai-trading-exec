@@ -30,7 +30,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                             at=None, quantity=7, decision_agent_name='signal-decider',
                             market_context=None, final_market_hook=None, core_managed=False,
                             final_clock_hook=None, next_open=False, filled=0, open_quantity=0,
-                            initial_market_proof=None, open_status="submitted"):
+                            initial_market_proof=None, open_status="submitted",
+                            one_share_inputs=None, one_share_enabled=False, market_weight="0.5"):
     # Default fixtures keep their original session; strength callers supply a
     # separately certified history/session without changing existing tests.
     now = at or NOW
@@ -90,6 +91,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
         watch_buy_live_breadth_caution_downsize_allowed=True,
         watch_buy_krx_market_recovery_enabled=recovery,
         watch_buy_krx_stock_strength_enabled=strength_enabled,
+        watch_buy_krx_one_share_enabled=one_share_enabled,
+        watch_buy_krx_stock_strength_market_weight=Decimal(market_weight),
         watch_buy_live_market_regime_downsize_allowed=False,
         market_regime_guard_enabled=True, market_context_enabled=True,
         market_regime_caution_max_notional_krw=caution_max_notional,
@@ -185,6 +188,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
             now - timedelta(seconds=361)).isoformat()
     elif final_evidence == 'market_recovery_lost':
         cached_market['market_regime_context']['markets']['KOSPI'].pop('intraday_context')
+    elif final_evidence == "sector_weak":
+        cached_sector["sector_context"]["relative_return_pct"] = "-2.1"
     elif final_evidence == "sector_missing":
         cached_sector = {"sector_context_status": "unavailable"}
     elif final_evidence == "sector_stale":
@@ -239,6 +244,8 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
                 quantity_policy['sizing_inputs']['stock_relative_baseline'] = stock_baseline(
                     close='98.6' if final_evidence == 'stock_day_strength_lost' else '95',
                 )
+            if one_share_inputs is not None:
+                quantity_policy['sizing_inputs'].update(one_share_inputs)
             if strength_history is not None:
                 quantity_policy["sizing_inputs"]["krx_stock_strength"] = deepcopy(strength_history)
             if not core_managed:
@@ -274,6 +281,14 @@ def _evaluate_caution_watch(monkeypatch, tmp_path, *, final_evidence="caution",
 
                 payload = _plan_payload(plan_id="caution-broker-plan")
                 payload["mode"] = "live"
+                if strength_history:
+                    payload["market_date"] = strength_history["market_date"]
+                    payload["metadata"]["target_trade_date"] = strength_history["market_date"]
+                    payload["metadata"]["source_market_date"] = strength_history["source_market_date"]
+                    payload["metadata"].update(agent_name=decision_agent_name, decision_agent_name=decision_agent_name)
+                    for raw in payload["items"]:
+                        raw.update(agent_name=decision_agent_name, decision_agent_name=decision_agent_name)
+                        raw["decision_snapshot_id"] = strength_history["decision_snapshot_id"]
                 payload["metadata"]["account_reference"] = "KIS:12345678-01"
                 for raw in payload["items"]:
                     raw["risk_context"]["account_reference"] = "KIS:12345678-01"

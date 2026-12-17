@@ -162,6 +162,7 @@ from app.services.live_market_context import (
     merge_live_sector_regime_context,
 )
 from app.services.market_regime_guardrails import (
+    KrxOneShareBudget,
     evaluate_market_regime_guardrail,
     market_regime_context_from_item_payloads,
 )
@@ -3844,6 +3845,7 @@ def _place_broker_order_serialized(
                 snapshot_error=symbol_exposure_snapshot_error,
                 evaluated_at=final_market_reference_at,
                 db=db, current_order_id=order.id,
+                adapter=adapter, request_source=request_source, execution_scope=current_execution_scope,
             )
             if final_market_regime_failure is not None:
                 block_reason, message, metrics = final_market_regime_failure
@@ -4560,6 +4562,7 @@ def _place_broker_order_serialized(
             snapshot_error=symbol_exposure_snapshot_error,
             evaluated_at=immediate_boundary_checked_at,
             db=db, current_order_id=order.id,
+            adapter=adapter, request_source=request_source, execution_scope=current_execution_scope,
         )
         if immediate_market_regime_failure is not None:
             block_reason, message, metrics = immediate_market_regime_failure
@@ -11220,6 +11223,9 @@ def _evaluate_final_market_regime_boundary(
     evaluated_at: datetime,
     db: Session | None = None,
     current_order_id: str | None = None,
+    adapter: BrokerAdapter | None = None,
+    request_source: str = "",
+    execution_scope: dict[str, object] | None = None,
 ) -> tuple[str, str, dict[str, object]] | None:
     """Recheck changing breadth/sector authority at the last no-I/O boundary."""
 
@@ -11419,6 +11425,19 @@ def _evaluate_final_market_regime_boundary(
             strength_history=sizing_inputs.get('krx_stock_strength'),
             decision_agent_name=plan_item_decision_agent_name(plan_item),
         )
+    one_share_budget = None
+    if (settings.watch_buy_krx_one_share_enabled and scoped_core_watch and core_managed
+            and not committed_quantity and snapshot is not None and not snapshot_error):
+        from app.services.core_quantity import core_price_contract_level
+
+        if _rebound_command_required(plan_item, command):
+            band = _rebound_command_band(plan_item, command)
+            stop = Decimal(band["stop"]) if band else None
+        else:
+            stop = core_price_contract_level(plan_item, "stop_sell")
+        cash = min((value for value in (snapshot.available_cash, snapshot.buying_power) if value is not None),
+                   default=None)
+        one_share_budget = KrxOneShareBudget(sizing_inputs, stop, cash)
     decision = evaluate_market_regime_guardrail(
         settings=settings,
         context=context,
@@ -11433,7 +11452,30 @@ def _evaluate_final_market_regime_boundary(
         account_context=account_context,
         now=evaluated_at,
         krx_core_watch=scoped_core_watch,
+        one_share_budget=one_share_budget,
     )
+    rounding = decision.audit.get("krx_one_share")
+    if isinstance(rounding, dict) and rounding.get("status") == "allowed":
+        # The regular capital gate includes principal. This exception must also
+        # leave room for costs after all other outstanding buy reservations.
+        net_cash = None
+        if (adapter is not None and snapshot is not None and snapshot.open_orders_complete
+                and db is not None and current_order_id is not None and one_share_budget is not None
+                and one_share_budget.available_cash is not None):
+            reservation, uncertain = _scoped_open_buy_reservation(
+                settings=settings, db=db, adapter=adapter, command=command, snapshot=snapshot,
+                request_source=request_source, execution_scope=execution_scope, exclude_order_id=current_order_id,
+            )
+            if (uncertain is None and reservation is not None
+                    and not reservation.broker_unknown_count and not reservation.local_unknown_count):
+                net_cash = (one_share_budget.available_cash - reservation.broker_open_notional
+                            - reservation.local_unmatched_notional)
+        if net_cash is None or net_cash < Decimal(rounding["required_cash_krw"]):
+            return (
+                "market_regime_final_boundary_changed",
+                "one-share allowance requires unreserved cash including costs",
+                {"reason_code": "one_share_net_cash_insufficient"},
+            )
     adjusted_quantity = _positive_integer(decision.audit.get("adjusted_quantity"))
     available_quantity = (
         max(0, adjusted_quantity - committed_quantity)

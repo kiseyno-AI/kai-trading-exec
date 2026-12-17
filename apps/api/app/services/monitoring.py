@@ -140,6 +140,7 @@ from app.services.risk_sizing import (
     resolve_risk_based_buy_quantity,
 )
 from app.services.market_regime_guardrails import (
+    KrxOneShareBudget,
     MarketRegimeGuardrailResult,
     evaluate_market_regime_guardrail,
     market_regime_context_from_item_payloads,
@@ -14717,6 +14718,9 @@ def _resolve_watch_buy_order(
                 ),
                 now=live_veto_recorded_at,
                 krx_core_watch=True,
+                one_share_budget=KrxOneShareBudget(
+                    item.quantity_policy.get("sizing_inputs"), stop_price, available_cash,
+                ) if core_managed and not state["filled_quantity"] and not state["open_quantity"] else None,
             )
             if guardrail.rejected or (
                 guardrail.action == 'downsize'
@@ -14751,7 +14755,7 @@ def _resolve_watch_buy_order(
                         'market_regime_reason_code', 'market_regime_posture', 'multiplier',
                         'cap_notional_krw', 'original_quantity', 'adjusted_quantity',
                         'breadth', 'breadth_freshness', 'sector', 'warnings', 'krx_market_recovery',
-                        'krx_stock_strength',
+                        'krx_stock_strength', 'krx_one_share',
                     )},
                 })
                 history = _loaded_risk_context(item).get('monitoring_events', [])
