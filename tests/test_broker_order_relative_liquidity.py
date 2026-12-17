@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from http.client import HTTPException
 import json
 
 import pytest
@@ -18,7 +19,7 @@ from app.broker.base import (
     BrokerLiveMarketContext,
     NormalizedBrokerOrderStatus,
 )
-from app.broker.kis import KisBrokerAdapter
+from app.broker.kis import KisBrokerAdapter, KisCashHashkeyError
 from app.core.config import Settings
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlan, ExecutionPlanItem
 from app.services import broker_orders, core_quantity
@@ -429,7 +430,7 @@ def _fresh_watch_touch(app, adapter, clock):
         )
 
 
-@pytest.mark.parametrize("failure", ["http", "timeout", "malformed"])
+@pytest.mark.parametrize("failure", ["http", "timeout", "malformed", "oserror", "protocol"])
 def test_hashkey_failure_keeps_core_watch_without_reserving_or_replaying(tmp_path, monkeypatch, failure):
     calls = []
 
@@ -448,10 +449,19 @@ def test_hashkey_failure_keeps_core_watch_without_reserving_or_replaying(tmp_pat
                 )
             if failure == "timeout":
                 raise TimeoutError
+            if failure == "oserror":
+                raise OSError
+            if failure == "protocol":
+                raise HTTPException
             return RecordingHttpClient({}).post_json(**kwargs)
 
         monkeypatch.setattr(http, "post_json", fail)
-        monkeypatch.setattr(adapter, "place_order", sender.place_order)
+        def submit(*args, **kwargs):
+            with pytest.raises(KisCashHashkeyError) as error:
+                sender.place_order(*args, **kwargs)
+            raise error.value
+
+        monkeypatch.setattr(adapter, "place_order", submit)
 
     clock = {"now": NOW}
     app, engine, adapter, _, first = _place(tmp_path, monkeypatch, clock=clock, before_call=fail_hashkey)
@@ -461,6 +471,11 @@ def test_hashkey_failure_keeps_core_watch_without_reserving_or_replaying(tmp_pat
         order = db.scalars(select(BrokerOrder)).one()
         assert order.status == "rejected" and order.last_error_retryable
         assert order.request_metadata["runtime_safety_fence"]["broker_call_started"] is False
+        wire = broker_orders.serialize_broker_order(order)
+        assert wire["broker_name"] == wire["venue"] == "kis" and wire["asset_class"] == "stock"
+        assert wire["source_identity"]["source_plan_item_id"] == "core-plan-1:intraday_watch_buy"
+        assert all(wire[key] is None for key in ("broker_order_id", "submitted_at", "last_broker_sync_at"))
+        assert wire["request_metadata"]["runtime_safety_fence"]["block_reason"] == "kis_hashkey_unavailable"
         assert order.plan_item.status == "watch_buy_triggered_blocked"
         assert order.plan_item.risk_context["watch_buy_trigger_cross"]["retry_requires_quote_after"] == NOW.isoformat()
         state = core_quantity.core_quantity_state(db=db, item=order.plan_item)
@@ -510,7 +525,13 @@ def test_cash_post_errors_are_never_hashkey_failures(tmp_path, monkeypatch, fail
             )
 
         monkeypatch.setattr(http, "post_json", send)
-        monkeypatch.setattr(adapter, "place_order", sender.place_order)
+        def submit(*args, **kwargs):
+            with pytest.raises((BrokerAdapterError, TimeoutError)) as error:
+                sender.place_order(*args, **kwargs)
+            assert not isinstance(error.value, KisCashHashkeyError)
+            raise error.value
+
+        monkeypatch.setattr(adapter, "place_order", submit)
 
     app, engine, adapter, _, first = _place(tmp_path, monkeypatch, before_call=cash_error)
     assert calls == ["hashkey", "order-cash"]
@@ -564,7 +585,44 @@ def test_core_watch_rechecks_transient_account_read_on_each_fresh_touch(tmp_path
     engine.dispose()
 
 
-@pytest.mark.parametrize("case", ["loss", "other_rejection", "broker_id", "uncertain"])
+@pytest.mark.parametrize(("error", "reason"), [
+    (BrokerAdapterError("ledger", code="EGW00215", classification=BrokerErrorClassification.TRANSIENT),
+     "kis_ledger_rate_limited"),
+    (BrokerAdapterError("limit", classification=BrokerErrorClassification.RATE_LIMIT),
+     "kis_account_snapshot_rate_limited"),
+    (BrokerAdapterError("network", classification=BrokerErrorClassification.NETWORK),
+     "kis_account_snapshot_transient"),
+])
+def test_final_account_fence_is_before_dispatch(tmp_path, monkeypatch, error, reason):
+    evaluate = broker_orders._evaluate_final_account_drawdown_boundary
+    attempts = []
+
+    def final_read(**kwargs):
+        attempts.append(kwargs["command"].idempotency_key)
+        if len(attempts) == 1:
+            kwargs.update(snapshot=None, snapshot_error=broker_orders._kis_account_snapshot_error(error))
+        return evaluate(**kwargs)
+
+    monkeypatch.setattr(broker_orders, "_evaluate_final_account_drawdown_boundary", final_read)
+    clock = {"now": NOW}
+    app, engine, adapter, _, blocked = _place(
+        tmp_path, monkeypatch, clock=clock, drawdown=True, before_call=_core_watch_command,
+    )
+    assert blocked.status_code == 409 and not adapter.order_calls
+    assert blocked.payload["block_reason"] == "account_drawdown_snapshot_unavailable"
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert reason in order.last_error_message
+        assert order.request_metadata["runtime_safety_fence"]["broker_call_started"] is False
+        assert order.plan_item.risk_context["watch_buy_trigger_cross"]["retry_requires_quote_after"] == NOW.isoformat()
+        assert {"submit_requested", "submission_blocked"} <= {event.event_type for event in order.events}
+    assert _fresh_watch_touch(app, adapter, clock).status_code == 201
+    assert len(adapter.order_calls) == 1
+    assert attempts == [app.state.relative_liquidity_command.idempotency_key] * 2
+    engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["loss", "other_rejection", "broker_id", "uncertain", "dispatch", "source", "fills"])
 def test_core_watch_does_not_reuse_non_throttle_or_possible_submission(tmp_path, monkeypatch, case):
     def setup(**fixture):
         _throttle_watch_account(**fixture)
@@ -590,6 +648,15 @@ def test_core_watch_does_not_reuse_non_throttle_or_possible_submission(tmp_path,
         order = db.scalars(select(BrokerOrder)).one()
         if case == "broker_id":
             order.broker_order_id = "broker-accepted"
+        elif case == "source":
+            order.request_metadata = {**order.request_metadata, "source": "operator"}
+        elif case == "dispatch":
+            metadata = order.request_metadata
+            order.request_metadata = {**metadata, "runtime_safety_fence": {
+                **metadata["runtime_safety_fence"], "broker_call_started": True,
+            }}
+        elif case == "fills":
+            order.fills.append(ExecutionFill(symbol=order.symbol, side="buy", quantity=1, price=PRICE, filled_at=NOW))
         elif case == "uncertain":
             order.status = "manual_review_required"
             order.last_error_code = "submit_outcome_unknown"

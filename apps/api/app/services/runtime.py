@@ -84,6 +84,7 @@ from app.services.monitoring import (
     _watch_buy_item_is_quote_monitorable,
     _watch_has_reserved_order,
     _zero_core_buy_target,
+    _core_account_read_price_only,
     resolve_monitoring_symbol_cycle_limit,
 )
 from app.services.trigger_time_exec_agent import (
@@ -3064,6 +3065,7 @@ def runtime_monitored_symbols(
         if item.side == "buy" and not (
             _watch_buy_item_is_quote_monitorable(item, effective_at=effective_at)
             or (reserved and _zero_core_buy_target(item.quantity_policy))
+            or _core_account_read_price_only(settings=settings, item=item, effective_at=effective_at)
         ):
             continue
         exchange = _active_runtime_plan_item_exchange(

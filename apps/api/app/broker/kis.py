@@ -571,6 +571,7 @@ class KisBrokerAdapter(BrokerAdapter):
             "SLL_TYPE": "01" if request.side == "sell" else "",
             "CNDT_PRIC": "",
         }
+        # Only the hashkey endpoint belongs in this block. Cash POST failures may have dispatched.
         try:
             hashkey = self._issue_hashkey(access_token, request_payload)
         except BrokerAdapterError as exc:

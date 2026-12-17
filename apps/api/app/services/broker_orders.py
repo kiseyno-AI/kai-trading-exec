@@ -5991,7 +5991,10 @@ def _persist_runtime_safety_fence(
                 "live_buy_recent_liquidity_unavailable", "live_buy_cumulative_liquidity_unavailable",
             }
             and request_metadata.get("source") == AUTOMATED_MONITORING_SOURCE
+            and command.provider == order.broker_name == "kis"
+            and command.side == "buy" and command.asset_class == "stock"
             and command.exchange == "KRX" and is_watch_buy_intent(plan_item.intent)
+            and command.execution_plan_item_id == plan_item.id
             and _json_dict(plan_item.quantity_policy).get("type") == "core_sized"
             and is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
         ):
@@ -14809,10 +14812,22 @@ def _persist_account_gate_block(
         and _core_quantity_watch_attempt(
             settings=settings, adapter=adapter, command=command, plan_item=plan_item, request_source=request_source,
         )
-        and (existing_order is None or (
-            existing_order.broker_order_id is None and existing_order.submitted_at is None
-            and existing_order.last_broker_sync_at is None
-        ))
+        # Only this call's pending intent reaches the final pre-adapter check.
+        # Earlier checks can instead reuse a previously verified rejected fence.
+        and (
+            (existing_order is None and not final_boundary_recheck)
+            or (
+                existing_order is not None
+                and existing_order.idempotency_key == command.idempotency_key
+                and existing_order.execution_plan_item_id == command.execution_plan_item_id
+                and existing_order.status == (
+                    NormalizedBrokerOrderStatus.SUBMISSION_PENDING.value
+                    if final_boundary_recheck else NormalizedBrokerOrderStatus.REJECTED.value
+                )
+                and existing_order.broker_order_id is None and existing_order.submitted_at is None
+                and existing_order.last_broker_sync_at is None and not existing_order.fills
+            )
+        )
     )
     if retryable_read:
         request_metadata["broker_account_scope"] = {

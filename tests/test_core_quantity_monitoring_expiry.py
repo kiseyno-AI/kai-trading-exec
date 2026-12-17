@@ -9,6 +9,8 @@ from app.models.runtime import BrokerOrder, ExecutionPlan, ExecutionPlanItem
 from app.services import autonomous_runtime, core_quantity, monitoring, runtime
 from app.services.autonomous_runtime import AutonomousRuntimeCoordinator
 from app.services.position_identity import build_position_identity, execution_scope_payload
+from test_core_handoff_v4 import _refresh_material_fingerprint
+from test_core_quantity import core_plan
 from test_runtime_monitored_membership import (
     _app, _held_position, _monitored_item, _monitored_sell_item, _settings,
 )
@@ -256,3 +258,68 @@ def test_expired_watch_is_not_evaluated_but_its_open_order_is_reconciled(watches
         assert reconciled == [{'222222'}]
         assert db.get(ExecutionPlanItem, 'buy-222222').status == 'watch_monitoring_active'
         assert order.status == 'partially_filled'
+
+
+@pytest.mark.parametrize('case', [
+    'unavailable', 'ordinary_zero', 'uncertain', 'unknown_risk', 'other_reason',
+    'missing_evidence', 'expired', 'future', 'prior_session', 'foreign', 'invalid_contract',
+])
+def test_temporary_core_account_failure_is_price_only(watches, monkeypatch, case):
+    settings, app, sessions, coordinator = watches
+    plan = core_plan()
+    day = NOW.date() - timedelta(days=int(case == 'prior_session'))
+    plan.update(mode='live', market_date=day.isoformat())
+    plan['metadata'].update(account_reference='KIS:12345678-01', target_trade_date=day.isoformat())
+    for row in plan['items']:
+        row['risk_context']['account_reference'] = plan['metadata']['account_reference']
+        if row['side'] == 'buy':
+            entry_key = 'core-plan-1:intraday_watch_buy'
+            row.update(core_item_key=entry_key, source_plan_item_id=entry_key, intent='intraday_watch_buy')
+            row['risk_context'].update(chase_limit_price='70000', trigger_direction='at_or_below')
+            policy = row['quantity_policy']
+            policy.update(target_quantity=0,
+                          calculated_at=(NOW + timedelta(minutes=1 if case == 'future' else -1)).isoformat(),
+                          valid_until=(NOW + timedelta(minutes=0 if case == 'expired' else 10)).isoformat())
+            inputs = policy['sizing_inputs']
+            inputs.update(account_error='TradingAccountInquiryUpstreamError',
+                          reasons=['account_snapshot_unavailable'],
+                          account_submission_uncertain=case == 'uncertain',
+                          portfolio_risk_commitments_known=case != 'unknown_risk')
+            if case == 'ordinary_zero':
+                inputs.pop('account_error')
+            elif case == 'other_reason':
+                inputs['reasons'].append('invalid_symbol_exposure')
+            elif case == 'missing_evidence':
+                inputs.pop('account_submission_uncertain')
+        else:
+            row['quantity_policy']['linked_entry_item_key'] = 'core-plan-1:intraday_watch_buy'
+    _refresh_material_fingerprint(plan)
+    client = TestClient(app)
+    accepted = client.post('/v4/execution-plans', json=plan)
+    assert accepted.status_code == 201, accepted.json()
+    symbol = plan['items'][0]['symbol']
+    monkeypatch.setattr(
+        autonomous_runtime, '_load_core_monitoring_symbol_handoff',
+        lambda **_: monitoring.CoreMonitoringSymbolHandoff(desired_symbols=(), observation_only_symbols=()),
+    )
+    with sessions() as db:
+        item = db.query(ExecutionPlanItem).filter_by(symbol=symbol, side='buy').one()
+        if case == 'foreign':
+            foreign = _monitored_item(settings.model_copy(update={'kis_account_number': '87654321'}), symbol=symbol)
+            item.risk_context = foreign.risk_context
+        if case == 'invalid_contract':
+            item.plan.raw_payload = {}
+        db.commit()
+        selected = monitoring.list_autonomous_monitoring_symbols(
+            settings=settings, db=db, effective_at=NOW, desired_symbol_priority=[],
+        )
+        assert (symbol in selected) == (case == 'unavailable')
+        items = monitoring._load_monitored_items(settings=settings, db=db, symbols=[symbol], effective_at=NOW)
+        assert not any(row.side == 'buy' for row in items)
+    snapshot = coordinator._load_monitoring_runtime_snapshot(NOW)
+    assert (symbol in snapshot.symbols) == (case == 'unavailable')
+    assert (symbol in snapshot.passive_quote_symbols) == (case == 'unavailable')
+    assert not any(item.symbol == symbol for item in snapshot.items)
+    assert symbol not in autonomous_runtime._authoritative_monitoring_symbols(snapshot, symbols=snapshot.symbols)
+    membership = client.get('/runtime/monitored-symbol-membership').json()['symbols']
+    assert (symbol in membership) == (case == 'unavailable')

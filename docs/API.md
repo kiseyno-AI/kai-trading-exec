@@ -766,8 +766,15 @@ checks still apply. Exec does not invoke sizing/trigger agents or tighten/rebase
 Core prices for this entry family. Existing max-holding/time-exit controls remain.
 
 An accepted `core_sized` watch with integer `target_quantity=0` stays available
-for quantity revisions. It consumes no BUY quote or trigger evaluation slot,
-including via stale passive symbol hints. The runtime still monitors other
+for quantity revisions. It consumes no BUY trigger evaluation slot. Ordinary
+zero allocations receive no quotes, including via stale passive symbol hints.
+A live KRX watch can retain passive quotes during a failed Core account read.
+It requires an accepted Core contract on the active account, today's market
+date, a currently valid quantity policy and these exact sizing inputs
+(`account_error=TradingAccountInquiryUpstreamError`, only
+`account_snapshot_unavailable` in `reasons`, `account_submission_uncertain=false`,
+`portfolio_risk_commitments_known=true`). Membership includes the symbol under
+the existing quote batch limits. The runtime still monitors other
 eligible lanes, held positions, protective exits and outstanding orders on the
 same symbol. A reserved order keeps its symbol in the reconciliation workset
 outside the BUY watch limit, even at zero. The scheduler and membership API
@@ -1060,6 +1067,17 @@ The final normalized command and boundary event are committed before the broker
 call. A new transaction then reacquires the account advisory lock and order-row
 lock and revalidates runtime, plan or intent, identity, route, protective-stop,
 and market-freshness authority before submission.
+
+When a live Core KRX watch cannot get a hashkey before cash order dispatch,
+the `submission_blocked` event includes `broker_call_started=false` and an
+optional sanitized `provider_error_code`. The order request metadata records
+`runtime_safety_fence.block_reason=kis_hashkey_unavailable`. This attempt
+reserves no capital. After this or a retryable account or liquidity read
+failure, `risk_context.watch_buy_trigger_cross.retry_requires_quote_after`
+records the UTC cutoff. A trusted exchange ask must be strictly newer and
+meet the trigger again. The new cross replaces the cutoff and the watch
+rechecks all submission controls. A cash POST with an uncertain outcome
+retains its reconciliation requirements.
 
 Final turnover or market/sector evidence fences also persist an optional
 `final_evidence` object in order `response_metadata`, the `submission_blocked`

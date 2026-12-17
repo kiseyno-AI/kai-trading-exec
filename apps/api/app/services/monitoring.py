@@ -2028,6 +2028,7 @@ def list_autonomous_monitoring_symbols(
     desired_symbol_priority: list[str] | None = None,
     include_kis_us_symbols: bool = True,
     dormant_core_symbols: set[str] | None = None,
+    passive_core_symbols: set[str] | None = None,
 ) -> list[str]:
     resolved_effective_at = _normalize_utc(effective_at or datetime.now(UTC))
     resolved_market_date = current_market_date or resolved_effective_at.astimezone(
@@ -2210,6 +2211,7 @@ def list_autonomous_monitoring_symbols(
         .order_by(ExecutionPlanItem.symbol.asc(), ExecutionPlanItem.id.asc())
     ).all()
     active_watch_items = []
+    pending_account_reads: list[str] = []
     for item, reserved in watch_rows:
         if (effective_at is not None or current_market_date is None) and not _monitoring_item_is_effective_at(
             item=item, effective_at=resolved_effective_at,
@@ -2222,6 +2224,8 @@ def list_autonomous_monitoring_symbols(
             ) == "active":
                 if reserved:
                     append_candidates([item.symbol], enforce_limit=False)
+                elif _core_account_read_price_only(settings=settings, item=item, effective_at=resolved_effective_at):
+                    pending_account_reads.append(item.symbol)
                 elif dormant_core_symbols is not None:
                     dormant_core_symbols.add(item.symbol)
             continue
@@ -2332,6 +2336,11 @@ def list_autonomous_monitoring_symbols(
                 break
         append_candidates(fallback_symbols)
 
+    # Preserve all local action and reconciliation work on overlapping symbols.
+    prior_count = len(symbol_candidates)
+    append_candidates(pending_account_reads, enforce_limit=False)
+    if passive_core_symbols is not None:
+        passive_core_symbols.update(symbol_candidates[prior_count:])
     return symbol_candidates
 
 
@@ -3427,7 +3436,7 @@ def _evaluate_monitoring_cycle(
                 block_reason="retry_cooldown",
                 message=(
                     "watch buy retry cooldown is active after "
-                    f"{(_latest_monitoring_event(item) or {}).get('reason')}"
+                    f"{(_latest_monitoring_event(item) or {}).get('reason') or 'pre-submit block'}"
                 ),
             )
             continue
@@ -13834,7 +13843,7 @@ def _watch_buy_trigger_reason(
 ) -> tuple[str | None, dict[str, object] | None]:
     prior = _loaded_risk_context(item).get("watch_buy_trigger_cross")
     if isinstance(prior, dict) and "retry_requires_quote_after" in prior:
-        cutoff = _parse_event_datetime(prior["retry_requires_quote_after"])
+        cutoff = _strict_queue_evidence_datetime(prior["retry_requires_quote_after"])
         observed_at = _provided_price_observed_at(price)
         if cutoff is None or observed_at is None or observed_at <= cutoff:
             return None, None
@@ -17159,6 +17168,35 @@ def _zero_core_buy_target(quantity_policy: object) -> bool:
         return False
     target = quantity_policy.get("target_quantity")
     return type(target) is int and target == 0
+
+
+def _core_account_read_price_only(
+    *, settings: Settings, item: ExecutionPlanItem, effective_at: datetime | None,
+) -> bool:
+    policy = item.quantity_policy
+    if policy is None or not _zero_core_buy_target(policy) or item.status not in ACTIVE_WATCH_MONITORING_STATUSES:
+        return False
+    inputs = policy.get("sizing_inputs")
+    if not (
+        settings.runtime_mode == "live"
+        and isinstance(inputs, dict)
+        and inputs.get("account_error") == "TradingAccountInquiryUpstreamError"
+        and inputs.get("reasons") == ["account_snapshot_unavailable"]
+        and inputs.get("account_submission_uncertain") is False
+        and inputs.get("portfolio_risk_commitments_known") is True
+    ):
+        return False
+    now = _normalize_utc(effective_at or datetime.now(UTC))
+    start = _strict_queue_evidence_datetime(policy.get("calculated_at"))
+    end = _strict_queue_evidence_datetime(policy.get("valid_until"))
+    if (
+        start is None or end is None or not start <= now < end
+        or item.plan.market_date != now.astimezone(KRX_TIMEZONE).date()
+    ):
+        return False
+    from app.services.core_buy_authority import is_core_managed_live_krx_buy
+
+    return is_core_managed_live_krx_buy(settings=settings, plan_item=item)
 
 
 def _core_sized_buy_quote_inactive(
