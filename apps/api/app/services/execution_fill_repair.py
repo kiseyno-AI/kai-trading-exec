@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload, undefer
 
+from app.broker.kis import KIS_US_EXCHANGES, kis_domestic_average_fill_price
 from app.models.runtime import (
     BrokerOrder,
     BrokerOrderEvent,
@@ -1908,14 +1909,27 @@ def _cumulative_fill_from_payload(
     quote_notional = _optional_positive_decimal(payload.get("quote_notional"))
     if quantity <= 0 and base_quantity is None:
         return []
-    price = (
-        _parse_decimal(payload.get("average_fill_price"))
-        or _parse_decimal(payload.get("avg_upr"))
-        or _parse_decimal(payload.get("trd_prc"))
-        or _parse_decimal(payload.get("avg_pric"))
-        or _parse_decimal(payload.get("avg_prvs"))
-        or _parse_decimal(payload.get("ord_unpr"))
-    )
+    # Domestic venue can be "kis" or absent on older rows.
+    if (
+        str(order.broker_name or "").strip().lower() == "kis"
+        and str(order.asset_class or "").strip().lower() != "us_equity"
+        and str(order.venue or "").strip().upper() not in KIS_US_EXCHANGES
+    ):
+        price = kis_domestic_average_fill_price(payload, quantity)
+        if payload.get("tot_ccld_amt") is not None and str(payload["tot_ccld_amt"]).strip():
+            amount = _parse_decimal(payload.get("tot_ccld_amt"))
+            if quote_notional is not None and quote_notional != amount:
+                return []
+            quote_notional = amount
+    else:
+        price = (
+            _parse_decimal(payload.get("average_fill_price"))
+            or _parse_decimal(payload.get("avg_upr"))
+            or _parse_decimal(payload.get("trd_prc"))
+            or _parse_decimal(payload.get("avg_pric"))
+            or _parse_decimal(payload.get("avg_prvs"))
+            or _parse_decimal(payload.get("ord_unpr"))
+        )
     if price is None or price <= 0:
         return []
     if _optional_str(payload.get("fill_time_precision")) == "observed_upper_bound":

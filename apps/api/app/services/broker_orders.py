@@ -2728,6 +2728,7 @@ def _place_broker_order_serialized(
         )
 
     broker_call_started = False
+    quote_event_fields: dict[str, object] = {}
     try:
         session_state = ensure_authenticated_broker_session(
             settings=settings,
@@ -4613,14 +4614,30 @@ def _place_broker_order_serialized(
                     "final_broker_snapshot": metrics,
                 },
             )
+        final_liquidity = None
         if "liquidity_policy" in market_evidence_diagnostics:
+            final_liquidity = {
+                **_final_evidence_audit_payload(market_evidence_diagnostics).get("liquidity_policy", {}),
+                "validation_stage": "final_pre_submit",
+            }
             order.request_metadata = {
                 **(order.request_metadata or {}),
-                "liquidity_policy": {
-                    **_final_evidence_audit_payload(market_evidence_diagnostics).get("liquidity_policy", {}),
-                    "validation_stage": "final_pre_submit",
-                },
+                "liquidity_policy": final_liquidity,
             }
+        # Only reuse the last revalidation quote. No I/O at this boundary.
+        try:
+            quote_event_fields = _execution_quote_event_fields(
+                settings=settings,
+                command=routed_command,
+                route=route_decision,
+                evidence=market_evidence if routed_command.side == "buy" else sell_market_evidence,
+                decision_at=observed_at,
+                liquidity_policy=final_liquidity,
+            )
+        except Exception as exc:
+            # Optional audit evidence must never prevent an entry or protective exit.
+            LOGGER.warning("Execution quote evidence unavailable (%s)", type(exc).__name__)
+            quote_event_fields = {"execution_quote_evidence": None}
         broker_call_started = True
         placement = adapter.place_order(
             session_state.access_token or "",
@@ -4737,6 +4754,7 @@ def _place_broker_order_serialized(
                         "reported_error_classification": exc.classification.value,
                         "reported_retryable": exc.retryable,
                         "manual_reconciliation_required": outcome_unknown,
+                        **quote_event_fields,
                     }
                 ),
                 observed_at=event_observed_at,
@@ -4842,6 +4860,7 @@ def _place_broker_order_serialized(
                         "exception_type": exc.__class__.__name__,
                         "broker_call_started": broker_call_started,
                         "manual_reconciliation_required": outcome_unknown,
+                        **quote_event_fields,
                     }
                 ),
                 observed_at=event_observed_at,
@@ -4967,7 +4986,7 @@ def _place_broker_order_serialized(
                 message=placement.message,
                 request_payload=_redacted_payload(placement.request_payload),
                 response_payload=_redacted_payload(placement.response_payload),
-                payload=_redacted_payload({"provider": adapter.provider}),
+                payload=_redacted_payload({"provider": adapter.provider, **quote_event_fields}),
                 observed_at=event_observed_at,
             )
         )
@@ -5016,6 +5035,7 @@ def _place_broker_order_serialized(
             command=routed_command,
             order_status_before_ack=order_status_before_ack,
             plan_item_state_before_ack=plan_item_state_before_ack,
+            quote_event_fields=quote_event_fields,
         )
 
     if before_success_commit is not None:
@@ -5073,6 +5093,7 @@ def _persist_degraded_broker_acknowledgement(
     command: PlaceOrderRequest,
     order_status_before_ack: str,
     plan_item_state_before_ack: tuple[str, str] | None,
+    quote_event_fields: dict[str, object] | None = None,
 ) -> BrokerOrder:
     """Record the minimum durable broker acknowledgement after bookkeeping failed.
 
@@ -5152,6 +5173,7 @@ def _persist_degraded_broker_acknowledgement(
                         "broker_order_id": broker_order_id,
                         "bookkeeping_exception_type": type(failure).__name__,
                         "status_applied": status_applied,
+                        **(quote_event_fields or {}),
                     }
                 ),
                 observed_at=observed_at,
@@ -7372,6 +7394,79 @@ def _domestic_equity_market_date_block(
         "provider": adapter.provider,
         "exchange": command.exchange,
     }
+
+
+def _execution_quote_event_fields(
+    *,
+    settings: Settings,
+    command: PlaceOrderRequest,
+    route: RouteDecision | None,
+    evidence: AutomatedKisBuyMarketEvidence | AutomatedKisSellMarketEvidence | None,
+    decision_at: datetime,
+    liquidity_policy: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Allowlisted research evidence, separate from broker requests and retry state."""
+    if settings.runtime_mode != "live" or command.provider != "kis" or command.exchange != "KRX":
+        return {}
+    quote: dict[str, object] = {
+        "version": 1,
+        "venue": command.venue,
+        "exchange": command.exchange,
+        "session": route.session if route else None,
+        "symbol": command.symbol,
+        "side": command.side,
+        "order_type": command.order_type,
+        "time_in_force": command.time_in_force,
+        "decision_at": decision_at.isoformat(),
+        "source": None,
+        "orderbook_at": None,
+        "received_at": None,
+        "bid": None,
+        "ask": None,
+        "bid_size": None,
+        "ask_size": None,
+    }
+    context = evidence.context if evidence else None
+    if (
+        context is not None
+        and context.symbol == command.symbol
+        and context.exchange == command.exchange
+        and context.freshness_source == "kis_exchange_orderbook_time"
+        and context.observed_at.utcoffset() is not None
+    ):
+        quote["source"] = context.freshness_source
+        quote["orderbook_at"] = context.observed_at.astimezone(UTC).isoformat()
+        payload = context.payload if isinstance(context.payload, dict) else {}
+        output = payload.get("output")
+        for side, price in (("bid", context.bid), ("ask", context.ask)):
+            value = _positive_decimal(price)
+            if value is None:
+                continue
+            quote[side] = str(value)
+            if isinstance(output, dict):
+                size = _positive_decimal(output.get(f"{side}p_rsqn1"))
+                if size is not None and size == size.to_integral_value():
+                    quote[f"{side}_size"] = str(size)
+        metadata = payload.get("response_metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("received_at"), str):
+            try:
+                received = datetime.fromisoformat(metadata["received_at"])
+                if received.utcoffset() is not None:
+                    quote["received_at"] = received.astimezone(UTC).isoformat()
+            except (ValueError, OverflowError):
+                quote["received_at"] = None
+    # Reconciliation may replace request metadata. Retain only market facts
+    # from this final check, excluding usage, reservations and account limits.
+    if command.side == "buy" and liquidity_policy:
+        quote["liquidity_policy"] = {
+            key: liquidity_policy.get(key)
+            for key in ("validation_stage", "policy_version", "status", "window_status",
+                        "order_notional", "recent_turnover", "cumulative_turnover",
+                        "window_start_at", "window_end_at", "window_seconds",
+                        "max_age_seconds", "evaluated_at")
+        }
+    quote["submit_at"] = datetime.now(UTC).isoformat()
+    return {"execution_quote_evidence": quote}
 
 
 def _load_automated_kis_buy_market_evidence(

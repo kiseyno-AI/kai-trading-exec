@@ -24243,9 +24243,18 @@ def test_live_monitoring_sell_rechecks_executable_bid_after_position_reservation
     engine.dispose()
 
 
+@pytest.mark.parametrize("fail_audit", [False, True])
 def test_live_krx_single_price_protective_sell_binds_final_bid(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fail_audit: bool,
 ) -> None:
+    warnings = []
+    if fail_audit:
+        monkeypatch.setattr(broker_orders_service.LOGGER, "warning", lambda msg, *args: warnings.append(msg % args))
+
+        def fail(**kwargs):
+            raise AttributeError("sensitive detail")
+
+        monkeypatch.setattr(broker_orders_service, "_execution_quote_event_fields", fail)
     triggered_at = datetime(2026, 9, 10, 7, 0, tzinfo=UTC)
     executable_bid = Decimal("99")
     monkeypatch.setattr(
@@ -24266,6 +24275,8 @@ def test_live_krx_single_price_protective_sell_binds_final_bid(
                 normal_ordering_available=True,
                 payload={
                     "provider": "kis",
+                    "response_metadata": {"received_at": "invalid"},
+                    "output": {"bidp_rsqn1": "-1", "askp_rsqn1": "NaN"},
                     "endpoint": (
                         "/uapi/domestic-stock/v1/quotations/"
                         "inquire-asking-price-exp-ccn"
@@ -24402,6 +24413,20 @@ def test_live_krx_single_price_protective_sell_binds_final_bid(
         assert order.request_metadata["final_sell_quote_evidence"][
             "executable_bid"
         ] == "99"
+        ack = next(event for event in order.events if event.event_type == "submit_acknowledged")
+        quote = ack.payload["execution_quote_evidence"]
+        if fail_audit:
+            assert quote is None
+            assert "Execution quote evidence unavailable (AttributeError)" in warnings
+            assert "sensitive detail" not in str(warnings)
+        else:
+            assert quote["side"] == "sell"
+            assert quote["bid"] == "99" and quote["ask"] == "100"
+            assert quote["decision_at"] == triggered_at.isoformat()
+            assert quote["session"] == "krx_after_single_price"
+            assert quote["order_type"] == submitted.order_type
+            assert quote["received_at"] is None
+            assert quote["bid_size"] is None and quote["ask_size"] is None
 
     engine.dispose()
 

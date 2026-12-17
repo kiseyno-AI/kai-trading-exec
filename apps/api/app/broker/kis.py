@@ -2614,6 +2614,45 @@ def _normalized_kis_us_exchange(value: object) -> str | None:
     return canonical if canonical in KIS_US_EXCHANGES else None
 
 
+def kis_domestic_average_fill_price(
+    row: dict[str, object],
+    filled_quantity: int,
+) -> Decimal | None:
+    """Keep the cumulative VWAP unrounded for incremental reconciliation."""
+    if filled_quantity <= 0:
+        return None
+    # ord_unpr is the submitted limit. It proves no execution price.
+    price = None
+    price_ceiling = 10**14  # ExecutionFill.price is NUMERIC(18, 4).
+    # Blank is absent. An explicit zero contradicts a positive fill quantity.
+    if row.get("tot_ccld_amt") is not None and str(row["tot_ccld_amt"]).strip():
+        amount = _parse_decimal(row["tot_ccld_amt"])
+        if (
+            amount is None
+            or not filled_quantity <= amount < filled_quantity * price_ceiling
+            or amount != amount.to_integral_value()
+            or _parse_int(row.get("tot_ccld_qty")) != filled_quantity
+        ):
+            return None
+        price = amount / filled_quantity
+
+    keys: tuple[str, ...] = ("average_fill_price", "avg_prvs", "avg_upr", "avg_pric")
+    if filled_quantity == 1:
+        keys += ("trd_prc",)
+    for key in keys:
+        if row.get(key) in (None, ""):
+            continue
+        average = _parse_decimal(row[key])
+        if average is None or not 1 <= average < price_ceiling:
+            return None
+        # KIS may round the displayed average to whole KRW.
+        if price is not None and abs(average - price) >= 1:
+            return None
+        if price is None:
+            price = average
+    return price
+
+
 def _extract_reconcile_order_info(
     row: dict[str, object],
     *,
@@ -2642,13 +2681,7 @@ def _extract_reconcile_order_info(
         remaining_quantity=remaining_quantity,
     ):
         return None
-    average_fill_price = (
-        _parse_decimal(row.get("avg_upr"))
-        or _parse_decimal(row.get("trd_prc"))
-        or _parse_decimal(row.get("avg_pric"))
-        or _parse_decimal(row.get("avg_prvs"))
-        or _parse_decimal(row.get("ord_unpr"))
-    )
+    average_fill_price = kis_domestic_average_fill_price(row, filled_quantity)
     return {
         "status": status,
         "broker_status": raw_status or status,

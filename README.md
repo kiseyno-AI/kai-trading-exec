@@ -1279,3 +1279,40 @@ CI validates the complete Alembic chain and schema contract on both SQLite and P
 - `kai-trading-web` — dashboards and operator console
 
 Keep Core/Exec execution-plan schemas and fixtures synchronized. Read the live validation runbook before any production-mode change.
+
+### Auditing domestic fills and research costs
+
+Domestic KIS reconciliation uses matching cumulative quantity and consideration
+to calculate the unrounded average. A submitted limit is never price proof.
+Missing or conflicting proof remains unresolved. Keep the raw broker response,
+the original limit, quantity, order identifiers and chronology intact.
+
+For the May 15 through June 8, 2026 legacy incident only, use
+`scripts/repair_legacy_kis_fill_prices.py --plan PRIVATE_JSON --sha256 DIGEST`.
+Supply the PostgreSQL connection through KAI_EXEC_DATABASE_URL. Keep a 0600
+before-image outside Git. Each row of its `rows` array identifies one fill,
+its broker order, original payload and update timestamp, KST fill instant and
+trade day, quantity, old price, verified price (4 decimals) and exact amount.
+Inspect the dry run before adding `--apply`. Every selected row must match a
+single completed legacy order, all KIS fields and the original payload. A
+changed row, open inventory, split fill or ambiguous identity aborts the
+transaction. The tool writes an audit event per change and verifies replay
+before commit. Preserve the original manifest for any controlled reversal.
+
+KRX live submit outcome events include optional `execution_quote_evidence`
+from the existing final check. Submit means the local adapter boundary, receipt
+means local quote receipt, and the exchange book timestamp is separate.
+Submission, acknowledgement and fill times are distinct. A process loss before
+the outcome event persists can leave missing evidence. No extra market request
+or wait is added. Only allowlisted fields are retained for this measurement.
+
+Run `scripts/export_weekly_slippage.py --week-start YYYY-MM-DD --output-dir DIR`
+after Friday 18:00 KST with Monday's date and a private output directory. It
+reads 12 weeks from the local ledger in a read-only transaction. The aggregate
+records order status, coverage, clock quality, spread and depth. Only verified
+regular-session pairs within three seconds contribute to cost estimates.
+Report signed costs against both midpoint and executable touch. The adverse
+estimate clips price improvement at zero and adds two day-clustered standard
+errors for the upper scenario. Require 30 matches over 10 days, at least 80%
+coverage of filled orders and limited uncertainty. A missing decision-time
+price remains unknown. No result grants trading authority or modifies orders.
