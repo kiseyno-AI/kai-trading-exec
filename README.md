@@ -665,9 +665,10 @@ verify a paper decision audit before enabling automated buys.
 
 For a Core-only deployment set `KAI_EXEC_OPENCLAW_TRANSPORT_ENABLED=false`
 and restart Exec. It defaults to true for existing installations. Keep the
-existing agent and trigger-time gates configured. A legacy trigger requiring
-approval records `delay` with reason `openclaw_transport_disabled` even
-when the global agent flag is also off.
+existing agent and trigger-time gates configured. Ordinary legacy sells,
+including target-price exits, stay on hold while the transport is off.
+They record `delay` with reason `openclaw_transport_disabled` even if
+the global, trigger-time or sell-specific agent flag is also off.
 Legacy watch sizing stays idle and a supplied legacy decision cannot authorize
 a new short-term buy. Core-sized families, protective stops and due holding
 period exits retain their deterministic checks. No OpenClaw workspace or CLI

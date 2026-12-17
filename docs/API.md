@@ -46,9 +46,9 @@ Current foundation response includes:
 - `exec_agent.trigger_time` / `exec_agent.watch_sizing`
   - each reports its configured flag and effective state after both gates.
     `exec_agent.reason_codes` can include `exec_agent_disabled` and
-    `openclaw_transport_disabled`. Disabling the transport keeps legacy
-    triggers requiring approval on hold. Core quantities and deterministic
-    protective exits use their existing checks. When the transport is off,
+    `openclaw_transport_disabled`. Disabling the transport holds ordinary
+    legacy sells even when sell-time approval is off. Core quantities and
+    deterministic protective exits use their existing checks. When the transport is off,
     `liveness.autonomous.watch_exec_agent_sizing.disabled_reason` also reports
     `openclaw_transport_disabled`.
 - `core_quantity_account`: `as_of` UTC, `account_submission_uncertain`,

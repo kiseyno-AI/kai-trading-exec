@@ -261,11 +261,13 @@ class AutonomousWorkerState:
     last_success_at: datetime | None = None
     last_error: str | None = None
     last_cycle: dict[str, object] | None = None
+    disabled_reason: str | None = None
 
     def snapshot(self) -> dict[str, object]:
         return {
             "worker_name": self.worker_name,
             "status": self.status,
+            **({"disabled_reason": self.disabled_reason} if self.disabled_reason else {}),
             "poll_interval_seconds": self.poll_interval_seconds,
             "cadence_mode": self.cadence_mode,
             "effective_poll_interval_seconds": (
@@ -479,6 +481,9 @@ class AutonomousRuntimeCoordinator:
         self._watch_exec_agent_sizing_state = AutonomousWorkerState(
             worker_name=WATCH_EXEC_AGENT_SIZING_WORKER_NAME,
             poll_interval_seconds=self.settings.exec_agent_watch_sizing_loop_interval_seconds,
+            disabled_reason=(
+                None if self.settings.openclaw_transport_enabled else "openclaw_transport_disabled"
+            ),
             status=(
                 "disabled"
                 if not self.settings.autonomous_runtime_enabled
@@ -626,9 +631,6 @@ class AutonomousRuntimeCoordinator:
     def snapshot(self) -> dict[str, object]:
         krx_calendar = self._krx_calendar_snapshot()
         with self._lock:
-            watch_sizing = self._watch_exec_agent_sizing_state.snapshot()
-            if not self.settings.openclaw_transport_enabled:
-                watch_sizing["disabled_reason"] = "openclaw_transport_disabled"
             workset = self._monitoring_runtime_snapshot
             runtime_snapshot = None
             if workset is not None:
@@ -652,7 +654,7 @@ class AutonomousRuntimeCoordinator:
                     "price_source": self._monitoring_price_source_state.snapshot(),
                     "runtime_snapshot": runtime_snapshot,
                 },
-                "watch_exec_agent_sizing": watch_sizing,
+                "watch_exec_agent_sizing": self._watch_exec_agent_sizing_state.snapshot(),
                 "nxt_eligible_sync": self._nxt_eligible_sync_state.snapshot(),
                 "krx_calendar": krx_calendar,
             }

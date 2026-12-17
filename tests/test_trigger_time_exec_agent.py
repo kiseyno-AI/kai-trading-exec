@@ -1857,22 +1857,29 @@ def test_stale_trigger_reclaim_allows_explicit_pullback_strategy_profile(
     ["target_sell_monitoring", "target_sell_triggered_blocked"],
 )
 @pytest.mark.parametrize(
-    "expired_cycle_budget,transport_enabled,agent_enabled",
-    [(False, True, True), (True, True, True), (False, False, True), (False, False, False)],
+    "expired_cycle_budget,transport_enabled,disabled_flag",
+    [
+        (False, True, None),
+        (True, True, None),
+        (False, False, None),
+        (False, False, "exec_agent_enabled"),
+        (False, False, "exec_agent_trigger_time_enabled"),
+        (False, False, "exec_agent_trigger_time_sell_enabled"),
+    ],
 )
 def test_trigger_time_sell_requires_agent_before_adjusting_quantity_limit_and_stop(
     monkeypatch: pytest.MonkeyPatch,
     initial_target_status: str,
     expired_cycle_budget: bool,
     transport_enabled: bool,
-    agent_enabled: bool,
+    disabled_flag: str | None,
 ) -> None:
+    overrides: dict[str, object] = {"openclaw_transport_enabled": transport_enabled}
+    if disabled_flag:
+        overrides[disabled_flag] = False
     app, engine, client, broker_adapter, captured = _build_trigger_agent_app(
         monkeypatch=monkeypatch,
-        settings_overrides={
-            "openclaw_transport_enabled": transport_enabled,
-            "exec_agent_enabled": agent_enabled,
-        },
+        settings_overrides=overrides,
         agent_responses=[
             {
                 "decision": "execute_now",
