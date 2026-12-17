@@ -79,6 +79,7 @@ def test_rebound_exit_authority_survives_reopen_and_rejects_either_reverted_exit
                 approved = item.trigger_price
                 item.trigger_price = Decimal(original)
                 assert persisted_core_plan_contract_ack(plan) is None
+                assert _select_stop_family_risk_metadata(family_key=entry.id, items=[stop, target]) is None
                 item.trigger_price = approved
                 assert persisted_core_plan_contract_ack(plan)
     engine.dispose()

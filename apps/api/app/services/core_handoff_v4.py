@@ -3496,6 +3496,7 @@ def rebound_exit_matches(entry: ExecutionPlanItem, item: ExecutionPlanItem) -> b
         and entry.quantity_policy.get("type") == "core_sized"
         and item.symbol == entry.symbol
         and item.execution_plan_id == entry.execution_plan_id
+        and item.limit_price is None
         and item.id == band.get(f"{level}_id")
         and expected is not None
         and item.trigger_price == expected

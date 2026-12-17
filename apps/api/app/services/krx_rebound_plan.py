@@ -126,8 +126,10 @@ def review_rebound(
     current = db.execute(select(
         ExecutionPlanItem.risk_context, ExecutionPlanItem.quantity_policy, ExecutionPlanItem.status,
     ).where(ExecutionPlanItem.id == item.id).with_for_update(skip_locked=True)).one_or_none()
+    if current is None:
+        return WAIT
     if (
-        current is None or (current.risk_context or {}).get(TRACKER) != previous
+        (current.risk_context or {}).get(TRACKER) != previous
         or (current.risk_context or {}).get(BAND) != ctx.get(BAND)
         or current.quantity_policy != policy or current.status != item.status
     ):
@@ -135,22 +137,48 @@ def review_rebound(
     quantity = core_quantity.executable_core_quantity(db=db, item=item, now=now)
     if quantity <= 0 or quantity != policy["target_quantity"]:
         return "krx_rebound_exposure"
+    exits = [i for i in item.plan.items if i.side == "sell" and i.symbol == item.symbol
+             and i.intent in ("stop_sell", "target_sell")
+             and (i.quantity_policy or {}).get("linked_entry_item_key") == item.source_plan_item_id]
+    linked = {i.intent: i for i in exits}
+    if len(exits) != 2 or len(linked) != 2 or any(
+        i.status not in {f"{i.intent}_pending_config", f"{i.intent}_monitoring"} for i in exits
+    ):
+        return INVALID
+    # A lower trigger with an unchanged limit could leave a falling stock unsold.
+    if any(i.limit_price is not None for i in exits):
+        return "krx_rebound_exit_limit"
     ctx = {**(item.risk_context or {}), TRACKER: tracking}
-    item.risk_context = ctx
-    if not tracking.get("confirmed_at") or not fresh or not price.bid:
-        return WAIT
     new_stop, target = Decimal(tracking["stop"]), Decimal(tracking["target"])
     ceiling = core_quantity.core_entry_price_ceiling(item)
-    cap = price_cap(
-        settings=settings, stop=new_stop, target=target, spread=price.ask - price.bid,
-        short_term=is_short_term_watch_buy_intent(item.intent),
-    )
-    tracking["cap"] = str(min(cap, ceiling)) if cap and ceiling else None
-    if not tracking["ready"]:
-        return WAIT
-    if not cap or not ceiling or not Decimal(tracking["floor"]) <= price.ask <= min(cap, ceiling):
-        return "krx_rebound_outside_band"
-    cap = min(cap, ceiling)
+    cap = None
+    if tracking.get("confirmed_at") and fresh and price.bid and ceiling:
+        candidate = price_cap(
+            settings=settings, stop=new_stop, target=target, spread=price.ask - price.bid,
+            short_term=is_short_term_watch_buy_intent(item.intent),
+        )
+        if candidate:
+            cap = min(candidate, ceiling)
+            tracking["cap"] = str(cap)
+    if not tracking["ready"] or not cap or not Decimal(tracking["floor"]) <= price.ask <= cap:
+        # Only an entirely uncommitted family can retire provisional protection.
+        # Retain the breach tracker so restoring the raw exits never reopens the original entry.
+        old = ctx.pop(BAND, None)
+        if old is not None:
+            original_target = core_quantity.core_price_contract_level(item, "target_sell")
+            if not original_target:
+                return INVALID
+            linked["stop_sell"].trigger_price = stop
+            linked["target_sell"].trigger_price = original_target
+            db.add(ExecutionPlanItemAudit(
+                execution_plan_item_id=item.id, event_type="krx_rebound_band_retired",
+                source="autonomous_monitoring", occurred_at=now,
+                summary={"retired_audit_id": old["audit_id"]}, payload=tracking,
+            ))
+        item.risk_context = ctx
+        return WAIT if not tracking["ready"] else "krx_rebound_outside_band"
+    item.risk_context = ctx
+    assert ceiling is not None
     # Never exceed the original reservation, even when the protective distance widens.
     distance = ceiling - stop
     if policy["sizing_inputs"].get("risk_distance") is not None:
@@ -164,14 +192,6 @@ def review_rebound(
     quantity = min(quantity, int(quantity * distance / (cap - new_stop)))
     if quantity <= 0:
         return "krx_rebound_risk_limit"
-    exits = [i for i in item.plan.items if i.side == "sell" and i.symbol == item.symbol
-             and i.intent in ("stop_sell", "target_sell")
-             and (i.quantity_policy or {}).get("linked_entry_item_key") == item.source_plan_item_id]
-    linked = {i.intent: i for i in exits}
-    if len(exits) != 2 or len(linked) != 2 or any(
-        i.status not in {f"{i.intent}_pending_config", f"{i.intent}_monitoring"} for i in exits
-    ):
-        return INVALID
     band = {
         **tracking, "cap": str(cap), "quantity": quantity, "audit_id": new_id(),
         "revision": policy["revision"], "digest": policy["sizing_inputs"]["price_contract_digest"],

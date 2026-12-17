@@ -143,3 +143,61 @@ def test_invalid_distance_cannot_interrupt_another_watch_or_replace_exits():
             assert observe(db, entry, 45, 3610) == "krx_rebound_unverified"
             assert [i.trigger_price for i in entry.plan.items[1:]] == [4325, 3675]
     engine.dispose()
+
+
+def test_new_low_invalidates_the_unfilled_band_but_never_reprices_a_partial_fill():
+    from app.models.runtime import BrokerOrder
+    from app.services.krx_rebound_plan import entry_band
+
+    for filled in (0, 4):
+        app, engine = _build_test_app()
+        with TestClient(app) as client:
+            assert client.post("/v4/execution-plans", json=rebound_plan()).status_code == 201
+            with app.state.db_session_factory() as db:
+                entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+                for second, ask in [(0, 3605), (10, 3640), (30, 3660), (45, 3610)]:
+                    observe(db, entry, second, ask)
+                band = entry_band(entry)
+                assert band
+                if filled:
+                    db.add(BrokerOrder(
+                        execution_plan_item_id=entry.id, broker_name="kis", mode="mock",
+                        idempotency_key="partial-no-detail", broker_order_id="broker-canceled",
+                        symbol="005930", side="buy", status="canceled", quantity=10,
+                        response_metadata={"filled_quantity": filled},
+                    ))
+                db.commit()
+                result = observe(db, entry, 60, 3550, low=3540)
+                db.commit()
+                db.expire_all()
+                assert persisted_core_plan_contract_ack(entry.plan)
+                if filled:
+                    assert result == "krx_rebound_exposure"
+                    assert entry_band(entry) == band
+                    assert [i.trigger_price for i in entry.plan.items[1:]] == [3760, 3575]
+                else:
+                    assert result == "krx_rebound_wait"
+                    assert entry_band(entry) is None
+                    assert [i.trigger_price for i in entry.plan.items[1:]] == [4325, 3675]
+                    assert observe(db, entry, 70, 3610, low=3540) == "krx_rebound_wait"
+        engine.dispose()
+
+
+def test_explicit_sell_limits_never_follow_a_lower_entry_with_an_unexecutable_stop():
+    for exit_index in (1, 2):
+        app, engine = _build_test_app()
+        payload = rebound_plan()
+        leg = payload["items"][exit_index]
+        leg["limit_price"] = leg["trigger_price"]
+        _refresh_material_fingerprint(payload)
+        with TestClient(app) as client:
+            assert client.post("/v4/execution-plans", json=payload).status_code == 201
+            with app.state.db_session_factory() as db:
+                entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+                for second, ask in [(0, 3605), (10, 3640), (30, 3660), (45, 3610)]:
+                    assert observe(db, entry, second, ask) == "krx_rebound_exit_limit"
+                db.commit()
+                assert "krx_rebound_band_v1" not in entry.risk_context
+                assert [i.trigger_price for i in entry.plan.items[1:]] == [4325, 3675]
+                assert persisted_core_plan_contract_ack(entry.plan)
+        engine.dispose()
