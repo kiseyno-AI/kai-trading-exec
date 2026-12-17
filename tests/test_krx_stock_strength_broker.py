@@ -258,7 +258,7 @@ def test_one_share_preserves_scope_and_final_checks(monkeypatch, tmp_path, chang
 
 
 @pytest.mark.parametrize('stage', [1, 2])
-@pytest.mark.parametrize('change', ['capacity', 'stock', 'commitment', 'cash'])
+@pytest.mark.parametrize('change', ['capacity', 'stock', 'commitment', 'cash', 'missing_adapter'])
 def test_one_share_rechecks_each_broker_boundary(monkeypatch, tmp_path, stage, change):
     original = broker_orders._evaluate_final_market_regime_boundary
     boundaries = []
@@ -267,7 +267,9 @@ def test_one_share_rechecks_each_broker_boundary(monkeypatch, tmp_path, stage, c
         boundaries.append(1)
         if len(boundaries) == stage:
             item, db = kwargs['plan_item'], kwargs['db']
-            if change == 'cash':
+            if change == 'missing_adapter':
+                kwargs['adapter'] = None
+            elif change == 'cash':
                 # Principal exactly fits, but the 50bp reserve would exceed net cash.
                 monkeypatch.setattr(broker_orders, '_scoped_open_buy_reservation', lambda **_kw: (
                     broker_orders.OpenBuyReservationResolution(Decimal('0'), Decimal('9999900'), 0, 0), None,

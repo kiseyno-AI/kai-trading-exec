@@ -88,10 +88,12 @@ def _one_share_risk(
             or required > min(remaining, risk, amount("risk_budget_krw"))
         ):
             return {**evidence, "status": "blocked", "reason": "risk_capacity_insufficient"}
+        reserved_cash = amount("additional_cash_committed_krw")
+        batch_cash = amount("portfolio_additional_cash_committed_krw")
         if (
             cash_per_share != sizing * (1 + cost) or cash < price * (1 + cost)
-            or not cash_per_share * target == amount("additional_cash_committed_krw")
-            <= amount("portfolio_additional_cash_committed_krw") <= amount("allocation_cash_krw")
+            or reserved_cash != cash_per_share * target
+            or not reserved_cash <= batch_cash <= amount("allocation_cash_krw")
         ):
             return {**evidence, "status": "blocked", "reason": "cash_capacity_insufficient"}
     except (ValueError, DecimalException):

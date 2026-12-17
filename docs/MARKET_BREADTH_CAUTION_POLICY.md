@@ -244,8 +244,10 @@ plans' additional risk from the smaller of the verified account and allocation
 headroom. Check the plan reservation against its entire target. Require the
 larger of Core risk distance and price minus the applicable stop, plus costs,
 to fit both the per-share reservation and strategy risk limit. Use the
-validated revised stop for rebound entries. Both final checks use current
-commitments and verify cash after broker and unmatched local reservations,
+validated revised stop for rebound entries. Monitoring compares the gross
+orderable balance to the cost of one share. This provisional allowance cannot
+authorize submission. Both final checks use current commitments and verify
+net cash after broker and unmatched local reservations,
 excluding only the candidate. The guardrail records the decision, pre-round
 amount and verified risk in `krx_one_share`. Disable the switch to restore
 rounding down. No earlier trigger is replayed.
