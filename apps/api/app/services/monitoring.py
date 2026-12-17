@@ -108,6 +108,7 @@ from app.services.broker_orders import (
     STRATEGY_ENTRY_FAMILY_METADATA_KEY,
     _current_buy_plan_item_state,
     _plan_item_state_changed_result,
+    _require_new_watch_touch,
     _strategy_entry_family_identity,
     inspect_account_drawdown_recovery,
     place_broker_order,
@@ -285,7 +286,6 @@ RETRYABLE_WATCH_BUY_APPROVAL_REASONS = frozenset(
         "core_quantity_exhausted",
         "account_snapshot_unavailable",
         "account_drawdown_snapshot_unavailable",
-        "kis_hashkey_unavailable",
         "exec_agent_sizing_pending",
         "invalid_stop_distance",
         "krx_calendar_unavailable",
@@ -317,6 +317,7 @@ BLOCKED_WATCH_BUY_APPROVAL_REASONS = frozenset(
         "hourly_plan_risk_off",
         "hourly_market_observation_missing",
         "hourly_market_observation_stale",
+        "live_buy_stop_geometry_invalid",
         "stale_trigger_reclaim_required",
         "late_entry_cutoff",
         "watch_buy_very_weak_liquidity",
@@ -14513,6 +14514,22 @@ def _resolve_watch_buy_order(
                 quantity=None, reason='core_quantity_exhausted',
                 message='Core quantity authority is exhausted, expired, or awaiting broker truth',
             )
+        # The trusted current ask can disqualify this touch without any
+        # account or liquidity request. A later valid ask still needs every gate.
+        if (
+            price is not None and price.ask is not None and price.ask == observed_price
+            and _plan_item_exchange(item) == "KRX"
+            and _live_watch_buy_veto_applies(settings=settings, item=item)
+        ):
+            stop = _watch_buy_stop_price(item)
+            observed_at = _provided_price_observed_at(price)
+            if stop is not None and observed_at is not None and price.ask <= stop:
+                _require_new_watch_touch(item, observed_at)
+                return WatchBuyOrderApproval(
+                    quantity=None, reason="live_buy_stop_geometry_invalid",
+                    message="executable ask must recover above the Core stop before entry",
+                    details={"stop_price": _serialize_decimal(stop), "ask": _serialize_decimal(price.ask)},
+                )
     if quantity is None and isinstance(decision, dict):
         quantity = _parse_positive_int(
             decision.get("approved_quantity") or decision.get("quantity")

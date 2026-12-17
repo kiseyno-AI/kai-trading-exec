@@ -1365,7 +1365,7 @@ def test_invalidation_requires_every_supplied_cas_predicate_to_match(
     assert store.load_cache_state() == current
 
 
-@pytest.mark.parametrize("reject_at", ("hashkey", "order"))
+@pytest.mark.parametrize("reject_at", ("hashkey", "order", "buy_order"))
 def test_authenticated_post_or_hashkey_401_invalidates_without_replay(
     tmp_path: Path,
     reject_at: str,
@@ -1390,7 +1390,7 @@ def test_authenticated_post_or_hashkey_401_invalidates_without_replay(
     )
     responses = (
         (unauthorized,)
-        if reject_at == "hashkey"
+        if reject_at != "order"
         else (_response({"HASH": "hash-key"}), unauthorized)
     )
     client = QueueHttpClient(*responses)
@@ -1402,7 +1402,7 @@ def test_authenticated_post_or_hashkey_401_invalidates_without_replay(
             BrokerOrderPlacementRequest(
                 idempotency_key="order-once",
                 symbol="005930",
-                side="buy",
+                side="buy" if reject_at == "buy_order" else "sell",
                 quantity=1,
                 order_type="limit",
                 limit_price=Decimal("71000"),
@@ -1411,7 +1411,8 @@ def test_authenticated_post_or_hashkey_401_invalidates_without_replay(
             ),
         )
 
-    assert len(client.calls) == (1 if reject_at == "hashkey" else 2)
+    expected = {"hashkey": ["hashkey"], "order": ["hashkey", "order-cash"], "buy_order": ["order-cash"]}
+    assert [str(call["url"]).split("/")[-1] for call in client.calls] == expected[reject_at]
     assert isinstance(store.load_cache_state(), CachedKISTokenRevocation)
 
 

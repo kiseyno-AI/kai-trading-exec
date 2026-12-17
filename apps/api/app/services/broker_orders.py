@@ -40,7 +40,7 @@ from app.broker.error_safety import (
     safe_broker_error_message,
     sanitize_broker_error_payload,
 )
-from app.broker.kis import KisCashHashkeyError, kis_ledger_rate_limited
+from app.broker.kis import kis_ledger_rate_limited
 from app.core.config import Settings
 from app.models.runtime import (
     BrokerOrder,
@@ -4699,20 +4699,6 @@ def _place_broker_order_serialized(
             ),
         )
     except BrokerAdapterError as exc:
-        # Only the adapter knows whether the failing POST was for a hashkey.
-        # Never infer non-dispatch from an error code or missing order number.
-        if broker_call_started and isinstance(exc, KisCashHashkeyError) and _core_quantity_watch_attempt(
-            settings=settings, adapter=adapter, command=routed_command,
-            plan_item=plan_item, request_source=request_source,
-        ):
-            return _persist_runtime_safety_fence(
-                settings=settings, db=db, order=order, plan_item=plan_item,
-                command=routed_command, control_state=control_state,
-                block_reason_override="kis_hashkey_unavailable",
-                message_override="KIS hashkey unavailable before cash order dispatch",
-                plan_item_status_override="watch_buy_triggered_blocked",
-                provider_error_code=safe_broker_error_code(exc.code, provider=adapter.provider),
-            )
         observed_at = exc.observed_at or datetime.now(UTC)
         event_observed_at = _response_event_observed_at(
             observed_at=observed_at,
@@ -5896,7 +5882,6 @@ def _persist_runtime_safety_fence(
     preserve_plan_item_status: bool = False,
     retryable_override: bool = True,
     permanent_rejection: bool = False,
-    provider_error_code: str | None = None,
     final_evidence: dict[str, object] | None = None,
 ) -> PlaceBrokerOrderResult:
     evidence_payload = (
@@ -5976,7 +5961,6 @@ def _persist_runtime_safety_fence(
             request_payload=_order_command_payload(command),
             payload={
                 "block_reason": block_reason,
-                **({"provider_error_code": provider_error_code} if provider_error_code else {}),
                 "broker_call_started": False,
                 "safety": runtime_safety_payload(control_state, settings=settings),
                 **evidence_payload,
@@ -5987,7 +5971,7 @@ def _persist_runtime_safety_fence(
     if plan_item is not None:
         if (
             block_reason in {
-                "kis_hashkey_unavailable", "live_buy_liquidity_usage_unavailable",
+                "live_buy_stop_geometry_invalid", "live_buy_liquidity_usage_unavailable",
                 "live_buy_recent_liquidity_unavailable", "live_buy_cumulative_liquidity_unavailable",
             }
             and request_metadata.get("source") == AUTOMATED_MONITORING_SOURCE
@@ -6215,7 +6199,10 @@ def _runtime_safety_fenced_order_matches_command(
     """
 
     metadata = order.request_metadata if isinstance(order.request_metadata, dict) else {}
-    if order.last_error_code in {"account_drawdown_snapshot_unavailable", "kis_hashkey_unavailable"}:
+    if order.last_error_code == "account_drawdown_snapshot_unavailable" or (
+        order.last_error_code == "live_buy_stop_geometry_invalid"
+        and order.idempotency_key.startswith(f"monitoring:watch_buy:{order.execution_plan_item_id}:core:")
+    ):
         fence = metadata.get("runtime_safety_fence")
         if (
             request_source != AUTOMATED_MONITORING_SOURCE

@@ -16,13 +16,16 @@ Only a domestic balance or open-orders GET with an unambiguous HTTP 500
 limiter can retry that rejection. The single recheck uses the remaining
 original budget. Without a shared limiter this retry is disabled.
 
-Live KRX Core quantity watches stay active when a temporary account read
-fails before submission or when the KIS adapter fails inside the domestic
-hashkey request. The adapter distinguishes that stage from the cash order
-POST even when both return the same provider error. Exec records a
-`submission_blocked` event with `broker_call_started=false` for the order,
-an explicit reason (`kis_hashkey_unavailable` for the hashkey), and the
-filtered provider code when available. This attempt reserves no capital.
+New domestic stock buys omit the optional KIS hashkey and its separate
+HTTP request. The [official KIS client](https://github.com/koreainvestment/open-trading-api/blob/main/examples_user/kis_auth.py#L268-L269)
+documents the option and [sends POST requests directly](https://github.com/koreainvestment/open-trading-api/blob/main/examples_user/kis_auth.py#L427-L429).
+Domestic sells, cancellation and overseas orders still honor `KIS_USE_HASHKEY`.
+
+Live KRX Core quantity watches skip buy account and liquidity reads while
+the current ask is at or below the linked stop. A temporary account read
+failure before submission also retains the watch. Exec records a
+`submission_blocked` event with `broker_call_started=false` for a fenced
+local order intent. This attempt reserves no capital.
 A later qualifying quote must be newer than the recorded cutoff. It must
 pass the current price, account, quantity, market and execution checks again.
 The same plan, account scope, quantity revision and monitoring key apply.

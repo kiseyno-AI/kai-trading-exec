@@ -19,9 +19,10 @@ from test_core_handoff_v4 import _build_test_app
 from test_core_quantity import core_plan, revision_request
 
 
-def test_kis_cancel_checks_current_cancelable_order_and_cancels_only_remaining_buy():
+@pytest.mark.parametrize('use_hashkey', [False, True])
+def test_kis_cancel_checks_current_cancelable_order_and_cancels_only_remaining_buy(use_hashkey):
     http = RecordingHttpClient(
-        {'rt_cd': '0', 'output': {'ODNO': 'cancel-ticket'}},
+        {'rt_cd': '0', 'HASH': 'cancel-hash', 'output': {'ODNO': 'cancel-ticket'}},
         get_response={'rt_cd': '0', 'output': [{
             'odno': 'original-1', 'pdno': '005930', 'psbl_qty': '3',
             'krx_fwdg_ord_orgno': 'branch-1', 'ord_dvsn_cd': '00',
@@ -30,19 +31,25 @@ def test_kis_cancel_checks_current_cancelable_order_and_cancels_only_remaining_b
     )
     adapter = KisBrokerAdapter(settings=Settings(
         runtime_mode='live', kis_app_key='fake-key', kis_app_secret='fake-secret',
-        kis_account_number='12345678', kis_use_hashkey=False,
+        kis_account_number='12345678', kis_use_hashkey=use_hashkey,
     ), http_client=http)
     result = adapter.cancel_order('fake-token', broker_order_id='original-1', symbol='005930')
     assert result['status'] == 'accepted'
-    assert len(http.get_calls) == len(http.calls) == 1
+    assert len(http.get_calls) == 1
+    assert len(http.calls) == 1 + int(use_hashkey)
+    assert http.calls[-1]['url'].endswith('/order-rvsecncl')
+    assert http.calls[-1]['headers'].get('hashkey') == ('cancel-hash' if use_hashkey else None)
+    if use_hashkey:
+        assert http.calls[0]['url'].endswith('/hashkey')
+        assert http.calls[0]['payload'] == http.calls[-1]['payload']
     assert http.get_calls[0]['headers']['tr_id'] == 'TTTC0084R'
-    assert http.calls[0]['headers']['tr_id'] == 'TTTC0013U'
-    assert http.calls[0]['payload']['ORGN_ODNO'] == 'original-1'
-    assert http.calls[0]['payload']['RVSE_CNCL_DVSN_CD'] == '02'
-    assert http.calls[0]['payload']['QTY_ALL_ORD_YN'] == 'Y'
-    assert http.calls[0]['payload']['ORD_QTY'] == '3'
+    assert http.calls[-1]['headers']['tr_id'] == 'TTTC0013U'
+    assert http.calls[-1]['payload']['ORGN_ODNO'] == 'original-1'
+    assert http.calls[-1]['payload']['RVSE_CNCL_DVSN_CD'] == '02'
+    assert http.calls[-1]['payload']['QTY_ALL_ORD_YN'] == 'Y'
+    assert http.calls[-1]['payload']['ORD_QTY'] == '3'
     assert adapter.cancel_order('fake-token', broker_order_id='another-order', symbol='005930')['status'] == 'not_cancelable'
-    assert len(http.calls) == 1
+    assert len(http.calls) == 1 + int(use_hashkey)
 
 
 @pytest.mark.parametrize('broker_side', ['01', None])

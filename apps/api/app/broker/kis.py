@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException, InvalidOperation
 from hashlib import sha256
-from http.client import HTTPException
 from typing import Any, Callable, Protocol
 from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
@@ -397,10 +396,6 @@ class _TokenInvalidatingJsonHttpClient:
         return response
 
 
-class KisCashHashkeyError(BrokerAdapterError):
-    """The domestic cash order has not been dispatched."""
-
-
 class KisBrokerAdapter(BrokerAdapter):
     provider = KIS_PROVIDER
 
@@ -571,19 +566,11 @@ class KisBrokerAdapter(BrokerAdapter):
             "SLL_TYPE": "01" if request.side == "sell" else "",
             "CNDT_PRIC": "",
         }
-        # Only the hashkey endpoint belongs in this block. Cash POST failures may have dispatched.
-        try:
-            hashkey = self._issue_hashkey(access_token, request_payload)
-        except BrokerAdapterError as exc:
-            raise KisCashHashkeyError(
-                str(exc), status_code=exc.status_code, classification=exc.classification,
-                retryable=exc.retryable, code=exc.code, normalized_status=exc.normalized_status,
-                request_metadata=exc.request_metadata, response_metadata=exc.response_metadata,
-                request_payload=exc.request_payload, response_payload=exc.response_payload,
-                observed_at=exc.observed_at,
-            ) from exc
-        except (OSError, ValueError, HTTPException) as exc:
-            raise KisCashHashkeyError("KIS hashkey request failed", status_code=503) from exc
+        # KIS makes the hashkey optional. Skip the extra POST only for new domestic stock buys.
+        hashkey = (
+            None if request.side == "buy" and request.asset_class == "stock"
+            else self._issue_hashkey(access_token, request_payload)
+        )
         headers = self.build_headers(
             access_token,
             transaction_id=tr_id,

@@ -1068,12 +1068,17 @@ call. A new transaction then reacquires the account advisory lock and order-row
 lock and revalidates runtime, plan or intent, identity, route, protective-stop,
 and market-freshness authority before submission.
 
-When a live Core KRX watch cannot get a hashkey before cash order dispatch,
-the `submission_blocked` event includes `broker_call_started=false` and an
-optional sanitized `provider_error_code`. The order request metadata records
-`runtime_safety_fence.block_reason=kis_hashkey_unavailable`. This attempt
-reserves no capital. After this or a retryable account or liquidity read
-failure, `risk_context.watch_buy_trigger_cross.retry_requires_quote_after`
+For a live Core-sized KRX watch, an executable ask at or below the linked
+Core stop blocks that touch with `live_buy_stop_geometry_invalid`. The
+monitor skips account and liquidity checks for this buy. A strictly newer
+ask above the stop must satisfy the trigger and all other controls. The final
+orderbook check remains in force if the price changes during preparation.
+
+New domestic KIS stock BUY orders go directly to `order-cash` without
+requesting the optional hashkey or sending its header. Sell, cancellation
+and overseas paths retain their existing configuration. After a retryable
+account or liquidity read failure or a stop violation, the field
+`risk_context.watch_buy_trigger_cross.retry_requires_quote_after`
 records the UTC cutoff. A trusted exchange ask must be strictly newer and
 meet the trigger again. The new cross replaces the cutoff and the watch
 rechecks all submission controls. A cash POST with an uncertain outcome
