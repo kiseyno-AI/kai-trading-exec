@@ -38,7 +38,7 @@ also applies. Calculate the cumulative market allowance from the current Core
 target and subtract lifetime BUY fills and open BUY quantities before approving
 an additional order. For target 7, the allowance is 2 whole shares; one prior
 fill leaves at most one additional share. Sold shares do not replenish it.
-Never round up to one share or rewrite Core's stored target.
+Only the optional first-share policy below may round up. Core's stored target stays unchanged.
 
 Persist `watch_buy_core_market_regime_capped` in both the monitoring history and
 `execution_plan_item_audits`, including the Core revision, committed and remaining
@@ -221,12 +221,43 @@ compensate for an unqualified stock.
 For weak market `M=0.33` and maximum qualified stock `S=1`, `A=0.665`.
 The cumulative allowance is `floor(current_Core_target * A)`, further limited
 by existing sector/notional caps. A target of two permits at most one share;
-a target of one permits zero. Subtract lifetime BUY fills and open BUY
+a target of one permits zero by default. Subtract lifetime BUY fills and open BUY
 reservations before approving an additional order. Sold shares never replenish
-this quota. Never round up to a minimum share or apply the multiplier again to
+this quota. Do not apply the multiplier again to
 an already reduced order quantity. Both final broker checks recompute from the
 latest policy, commitments, fresh market context and actual verified book;
 deteriorating evidence blocks an oversized request.
+
+### Optional first share
+
+`KAI_EXEC_WATCH_BUY_KRX_ONE_SHARE_ENABLED` defaults to `false`. For a live KIS
+Core v4 intraday watch with stock strength enabled, a qualified stock in
+fresh caution or below-normal breadth can receive one cumulative share when
+the unrounded allowance is at least 0.5 and below 1. This rounding threshold
+is an operating choice. It has no demonstrated return advantage. The market
+notional cap must cover a full share. A missing, stale, weak or crowded sector,
+incomplete authority, prior fills or outstanding orders on that entry disable
+rounding. The positive Core target, other live gates and price rules still apply.
+
+Core sizing v2 includes this plan in the batch reservation. Deduct other
+plans' additional risk from the smaller of the verified account and allocation
+headroom. Check the plan reservation against its entire target. Require the
+larger of Core risk distance and price minus the applicable stop, plus costs,
+to fit both the per-share reservation and strategy risk limit. Use the
+validated revised stop for rebound entries. Monitoring compares the gross
+orderable balance to the cost of one share. This provisional allowance cannot
+authorize submission. Both final checks use current commitments and verify
+net cash after broker and unmatched local reservations,
+excluding only the candidate. The guardrail records the decision, pre-round
+amount and verified risk in `krx_one_share`. Disable the switch to restore
+rounding down. No earlier trigger is replayed.
+
+When the stock policy is active, normal reads can refresh Core's cached
+snapshot after 15 seconds if an index is missing or the exchange observation
+is over 60 seconds old. A timeout can retain only the identified, current
+market within the original cache expiry and 60-second observation window.
+Final checks read the cache without fetching. An unknown market cannot inherit
+the surviving market on a timeout.
 
 ### Collection, restart and audit behavior
 

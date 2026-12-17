@@ -54,6 +54,48 @@ def test_throttled_account_get_reacquires_shared_admission_once(transport, monke
     assert "page-two" not in caplog.text
 
 
+@pytest.mark.parametrize("queue_ms, latency_ms, pause_ms, remaining_timeout", [
+    (0, 1200, 800, 3),  # Slow rejection, with room for the entire transport timeout.
+    (800, 600, 510, 3),  # A slow admission does not imply a slow broker response.
+    (1110, 2900, 250, 0.74),  # A competing lease already consumed most of the budget.
+])
+def test_account_retry_spends_only_spare_time_after_slow_rejection(
+    transport, monkeypatch, caplog, tmp_path, queue_ms, latency_ms, pause_ms, remaining_timeout,
+):
+    _, clock, sleep = transport
+    limiter = limits.KISRequestRateLimiter(
+        directory=str(tmp_path), environment="real", app_key="test", interval_seconds=0.1,
+    )
+    client = kis.UrllibJsonHttpClient(
+        shared_rate_limiter=limiter, get_network_retry_attempts=1, get_network_retry_backoff_seconds=0.25,
+    )
+    if queue_ms:
+        limiter.wait(ledger_read=True)
+        sleep((1110 - queue_ms) / 1000)
+    sends = []
+
+    def send(request, **kwargs):
+        sends.append((clock[0], kwargs["timeout"]))
+        if len(sends) == 1:
+            sleep(latency_ms / 1000)
+            raise HTTPError("test", 500, "server error", {}, BytesIO(THROTTLE))
+        response = BytesIO(b'{"rt_cd":"0"}')
+        response.status = 200
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr(kis, "urlopen", send)
+    caplog.set_level("INFO")
+    result = client.get_json(url=BASE + kis.KIS_BALANCE_PATH, headers={}, params={}, timeout_seconds=3)
+    assert result.status_code == 200
+    assert len(sends) == 2
+    assert sends[1][0] - sends[0][0] == (latency_ms + pause_ms) * 1_000_000
+    assert sends[1][1] == pytest.approx(remaining_timeout)
+    assert f"shared_wait_ms={queue_ms}" in caplog.text
+    assert "kis_domestic_balance_ledger_retry_http_response status=200" in caplog.text
+    assert "private" not in caplog.text
+
+
 @pytest.mark.parametrize("path, status, body, headers", [
     (kis.KIS_DAILY_CCLD_PATH, 500, THROTTLE, {}),  # Fill history, not open orders.
     (kis.KIS_CURRENT_PRICE_PATH, 500, THROTTLE, {}),
@@ -83,7 +125,7 @@ def test_ledger_exception_does_not_widen_other_retries(transport, monkeypatch, p
 
 
 @pytest.mark.parametrize("network_second", [False, True])
-def test_account_retry_cannot_start_another_retry_chain(transport, monkeypatch, network_second):
+def test_account_retry_cannot_start_another_retry_chain(transport, monkeypatch, network_second, caplog):
     client, _, _ = transport
     attempts = []
 
@@ -97,6 +139,10 @@ def test_account_retry_cannot_start_another_retry_chain(transport, monkeypatch, 
     with pytest.raises(BrokerAdapterError):
         client.get_json(url=BASE + kis.KIS_BALANCE_PATH, headers={}, params={}, timeout_seconds=3)
     assert len(attempts) == 2
+    if network_second:
+        assert "ledger_retry_failed classification=network" in caplog.text
+    else:
+        assert "code=EGW00215 attempt=2" in caplog.text
 
 
 def test_no_new_admission_window_when_first_grant_takes_most_of_budget(transport, monkeypatch):
