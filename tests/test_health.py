@@ -1561,6 +1561,28 @@ def test_runtime_metadata_reads_process_id_at_liveness_time(monkeypatch) -> None
     assert runtime_service.liveness_payload(runtime)["process_id"] == 222
 
 
+def test_runtime_status_reports_disabled_openclaw_without_disabling_agent_gates() -> None:
+    settings = load_settings({
+        "KAI_EXEC_DATABASE_URL": "sqlite:///:memory:",
+        "KAI_EXEC_EXEC_AGENT_ENABLED": "true",
+        "KAI_EXEC_EXEC_AGENT_WATCH_SIZING_ENABLED": "true",
+        "KAI_EXEC_OPENCLAW_TRANSPORT_ENABLED": "false",
+    })
+    app, engine = build_test_app(settings=settings)
+    try:
+        agent = TestClient(app).get("/runtime/status").json()["exec_agent"]
+        assert settings.exec_agent_enabled is True
+        assert agent["status"] == "disabled"
+        assert agent["enabled"] is False
+        assert agent["configured"] is True
+        assert agent["openclaw_transport_enabled"] is False
+        assert agent["trigger_time"] == {"configured": True, "effective": False}
+        assert agent["watch_sizing"] == {"configured": True, "effective": False}
+        assert agent["reason_codes"] == ["openclaw_transport_disabled"]
+    finally:
+        engine.dispose()
+
+
 def test_runtime_status_reports_readiness_and_default_safety() -> None:
     app, engine = build_test_app()
     client = TestClient(app)
@@ -1581,6 +1603,8 @@ def test_runtime_status_reports_readiness_and_default_safety() -> None:
     assert payload["exec_agent"] == {
         "status": "disabled",
         "enabled": False,
+        "configured": False,
+        "openclaw_transport_enabled": True,
         "agent_id": "exec-agent",
         "expected_model": "openai/gpt-5.6-sol",
         "provenance_policy": "exact_agent_and_model",

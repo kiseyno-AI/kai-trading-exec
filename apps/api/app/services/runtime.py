@@ -3761,7 +3761,11 @@ def readiness_payload(
 def exec_agent_runtime_configuration(settings: Settings) -> dict[str, object]:
     """Expose configured decision-agent authority without implying liveness."""
 
-    enabled = bool(getattr(settings, "exec_agent_enabled", False))
+    configured = bool(getattr(settings, "exec_agent_enabled", False))
+    enabled = configured and settings.openclaw_transport_enabled
+    reasons = [] if configured else ["exec_agent_disabled"]
+    if not settings.openclaw_transport_enabled:
+        reasons.append("openclaw_transport_disabled")
     trigger_configured = bool(
         getattr(settings, "exec_agent_trigger_time_enabled", False)
     )
@@ -3771,6 +3775,8 @@ def exec_agent_runtime_configuration(settings: Settings) -> dict[str, object]:
     return {
         "status": "enabled" if enabled else "disabled",
         "enabled": enabled,
+        "configured": configured,
+        "openclaw_transport_enabled": settings.openclaw_transport_enabled,
         "agent_id": str(getattr(settings, "exec_agent_id", "") or ""),
         "expected_model": str(getattr(settings, "exec_agent_model", "") or ""),
         "provenance_policy": "exact_agent_and_model",
@@ -3782,7 +3788,7 @@ def exec_agent_runtime_configuration(settings: Settings) -> dict[str, object]:
             "configured": watch_configured,
             "effective": enabled and watch_configured,
         },
-        "reason_codes": [] if enabled else ["exec_agent_disabled"],
+        "reason_codes": reasons,
     }
 
 

@@ -3120,6 +3120,27 @@ def test_account_context_folds_mixed_kis_domestic_order_routes() -> None:
     engine.dispose()
 
 
+@pytest.mark.parametrize("precomputed", [True, False])
+def test_disabled_transport_cannot_issue_legacy_buy_authority(precomputed: bool) -> None:
+    adapter = StubBrokerAdapter(available_cash=Decimal("800000"))
+    app, engine = build_test_app(adapter)
+    app.state.settings = app.state.settings.model_copy(
+        update={"exec_agent_enabled": True, "openclaw_transport_enabled": False}
+    )
+    payload = short_term_plan_payload()
+    if not precomputed:
+        payload["items"][0]["risk_context"] = {"decider_output": {"score": 6.5}}
+    try:
+        result = TestClient(app).post("/execution-plans", json=payload)
+        assert result.status_code == 201
+        agent = result.json()["exec_agent"]
+        assert agent["approved_count"] == 0
+        assert agent["decisions"][0]["reason_code"] == "openclaw_transport_disabled"
+        assert adapter.snapshot_calls == 0
+    finally:
+        engine.dispose()
+
+
 def test_openclaw_exec_agent_unavailable_fails_closed_when_contract_missing() -> None:
     adapter = StubBrokerAdapter(available_cash=Decimal("800000"))
     app, engine = build_test_app(adapter)

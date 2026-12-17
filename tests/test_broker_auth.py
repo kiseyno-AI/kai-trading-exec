@@ -16817,7 +16817,7 @@ def test_monitoring_does_not_age_post_entry_review_on_krx_holiday() -> None:
 
 @pytest.mark.parametrize(
     "agent_outcome",
-    ("error", "invalid", "reject", "keep_watching"),
+    ("error", "invalid", "reject", "keep_watching", "transport_disabled"),
 )
 def test_monitoring_submits_post_entry_max_holding_close_sell(
     monkeypatch: pytest.MonkeyPatch,
@@ -16845,6 +16845,7 @@ def test_monitoring_submits_post_entry_max_holding_close_sell(
             exec_agent_enabled=True,
             exec_agent_trigger_time_enabled=True,
             exec_agent_trigger_time_sell_enabled=True,
+            openclaw_transport_enabled=agent_outcome != "transport_disabled",
             account_drawdown_gate_enabled=False,
         ),
         broker_adapter=broker_adapter,

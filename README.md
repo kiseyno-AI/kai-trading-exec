@@ -661,20 +661,27 @@ identity only from its non-forgeable, process-local signed runtime-contract
 proof bound to the exact agent, model, session, and request. The configured
 agent string by itself is never sufficient.
 When changing the agent model, update OpenClaw and this setting together and
-verify a paper decision audit before enabling automated buys. `GET
-/runtime/status` exposes the global enable flag, each decision path's configured
-and effective state, the expected agent/model identity, and disabled reason so
-an intentionally off agent cannot be mistaken for a silent strategy failure.
+verify a paper decision audit before enabling automated buys.
+
+For a Core-only deployment set `KAI_EXEC_OPENCLAW_TRANSPORT_ENABLED=false`
+and restart Exec. It defaults to true for existing installations. Keep the
+existing agent and trigger-time gates configured. A legacy trigger requiring
+approval then records `delay` with reason `openclaw_transport_disabled`.
+Legacy watch sizing stays idle and a supplied legacy decision cannot authorize
+a new short-term buy. Core-sized families, protective stops and due holding
+period exits retain their deterministic checks. No OpenClaw workspace or CLI
+is required in this mode. `GET /runtime/status` reports both configuration
+flags and the effective state of each path.
+
 The safe defaults keep both `KAI_EXEC_EXEC_AGENT_ENABLED` and
 `KAI_EXEC_EXEC_AGENT_WATCH_SIZING_ENABLED` off. Trigger-time agent support is
-retained for protective exits, but a BUY trigger never invokes it; BUY authority
-comes from the persisted strategy geometry plus deterministic live gates.
-Enablement is an explicit production-risk decision, not a deploy side effect.
+retained for legacy exits. Core BUY authority comes from the persisted
+strategy geometry and deterministic live checks.
 
-The checked-in `exec-agent` instructions are the deployable runtime contract,
-not informal documentation. Verify the live OpenClaw workspace before every
-restart; the default command is read-only and reports the contract version plus
-expected and actual SHA-256 values without printing workspace content:
+When using OpenClaw, the checked-in `exec-agent` instructions are the deployable
+runtime contract. Verify the OpenClaw workspace before every restart.
+The default command is read-only and reports the contract version plus
+expected and actual SHA-256 values without printing workspace content.
 
 ```bash
 .venv/bin/python scripts/sync_openclaw_runtime_contract.py \

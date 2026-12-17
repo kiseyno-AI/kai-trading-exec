@@ -483,6 +483,7 @@ class AutonomousRuntimeCoordinator:
                 "disabled"
                 if not self.settings.autonomous_runtime_enabled
                 or not self.settings.exec_agent_watch_sizing_enabled
+                or not self.settings.openclaw_transport_enabled
                 else "idle"
             ),
         )
@@ -534,7 +535,7 @@ class AutonomousRuntimeCoordinator:
                 self._daily_krx_position_discovery_task = asyncio.create_task(
                     self._run_daily_krx_position_discovery_loop()
                 )
-            if self.settings.exec_agent_watch_sizing_enabled:
+            if self._watch_exec_agent_sizing_state.status != "disabled":
                 self._watch_exec_agent_sizing_task = asyncio.create_task(
                     self._run_periodic_loop(
                         worker_key="watch_exec_agent_sizing",

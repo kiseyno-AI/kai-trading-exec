@@ -330,7 +330,26 @@ def resolve_trigger_time_exec_agent_decision(
     live_market_context: dict[str, object] | None = None,
     remaining_quantity: int | None = None,
 ) -> TriggerTimeExecAgentResolution:
-    side = "buy" if item.side == "buy" else "sell"
+    side: Literal["buy", "sell"] = "buy" if item.side == "buy" else "sell"
+    # Keep the approval gate in the monitoring path even when its transport is off.
+    if not settings.openclaw_transport_enabled:
+        return _local_resolution(
+            request_payload=_request_payload(
+                settings=settings,
+                item=item,
+                side=side,
+                market_context={},
+                account_context={"available": False, "reason": "openclaw_transport_disabled"},
+                peer_context={},
+                intended_quantity=intended_quantity,
+                remaining_quantity=remaining_quantity,
+            ),
+            side=side,
+            decision="delay",
+            reason="openclaw_transport_disabled",
+            source="exec_runtime_context_gate",
+            context_staleness_ok=False,
+        )
     market_context, stale_reason = _market_context(
         settings=settings,
         item=item,

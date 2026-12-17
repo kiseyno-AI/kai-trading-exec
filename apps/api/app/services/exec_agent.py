@@ -612,6 +612,11 @@ def _load_account_context(
     candidates: list[ExecutionPlanItem],
 ) -> _AccountContext:
     observed_at = datetime.now(UTC)
+    if not settings.openclaw_transport_enabled:
+        return _unavailable_account_context(
+            observed_at=observed_at,
+            reason="openclaw_transport_disabled",
+        )
     if adapter is None:
         return _unavailable_account_context(
             observed_at=observed_at,
@@ -2431,6 +2436,13 @@ def _resolve_agent_contracts(
     account_context: _AccountContext,
     exec_agent_client: ExecAgentClient | None,
 ) -> dict[str, _AgentContractResolution]:
+    # A supplied legacy contract cannot mint new authority after transport retirement.
+    if not settings.openclaw_transport_enabled:
+        missing = _MissingAgentContract(
+            "OpenClaw transport is disabled",
+            reason_code="openclaw_transport_disabled",
+        )
+        return {item.id: missing for item in candidates}
     results: dict[str, _AgentContractResolution] = {}
     precomputed_contracts: dict[str, ShortTermExecAgentContract] = {}
     missing_contract_items: list[ExecutionPlanItem] = []
