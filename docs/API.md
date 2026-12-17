@@ -38,12 +38,19 @@ Current foundation response includes:
 - `mode`
 - `ready`
 - `readiness.reasons[]`
-- `exec_agent.status` and `exec_agent.enabled`
+- `exec_agent.configured` reports the global flag and
+  `exec_agent.openclaw_transport_enabled` reports the transport flag.
+  `exec_agent.status` and `exec_agent.enabled` reflect both gates.
 - `exec_agent.agent_id` and `exec_agent.expected_model`
 - `exec_agent.provenance_policy` (`exact_agent_and_model`)
 - `exec_agent.trigger_time` / `exec_agent.watch_sizing`
-  - each reports the configured flag and the effective state after the global
-    agent gate; `reason_codes` makes an intentionally disabled agent explicit
+  - each reports its configured flag and effective state after both gates.
+    `exec_agent.reason_codes` can include `exec_agent_disabled` and
+    `openclaw_transport_disabled`. Disabling the transport holds ordinary
+    legacy sells even when sell-time approval is off. Core quantities and
+    deterministic protective exits use their existing checks. When the transport is off,
+    `liveness.autonomous.watch_exec_agent_sizing.disabled_reason` also reports
+    `openclaw_transport_disabled`.
 - `core_quantity_account`: `as_of` UTC, `account_submission_uncertain`,
   `account_local_unacknowledged_buy_notional_krw`, and `limits`
   (`max_symbol_budget_krw`, `max_total_budget_krw`, `risk_fraction`,

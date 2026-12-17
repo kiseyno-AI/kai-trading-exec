@@ -261,11 +261,13 @@ class AutonomousWorkerState:
     last_success_at: datetime | None = None
     last_error: str | None = None
     last_cycle: dict[str, object] | None = None
+    disabled_reason: str | None = None
 
     def snapshot(self) -> dict[str, object]:
         return {
             "worker_name": self.worker_name,
             "status": self.status,
+            **({"disabled_reason": self.disabled_reason} if self.disabled_reason else {}),
             "poll_interval_seconds": self.poll_interval_seconds,
             "cadence_mode": self.cadence_mode,
             "effective_poll_interval_seconds": (
@@ -479,10 +481,14 @@ class AutonomousRuntimeCoordinator:
         self._watch_exec_agent_sizing_state = AutonomousWorkerState(
             worker_name=WATCH_EXEC_AGENT_SIZING_WORKER_NAME,
             poll_interval_seconds=self.settings.exec_agent_watch_sizing_loop_interval_seconds,
+            disabled_reason=(
+                None if self.settings.openclaw_transport_enabled else "openclaw_transport_disabled"
+            ),
             status=(
                 "disabled"
                 if not self.settings.autonomous_runtime_enabled
                 or not self.settings.exec_agent_watch_sizing_enabled
+                or not self.settings.openclaw_transport_enabled
                 else "idle"
             ),
         )
@@ -534,7 +540,7 @@ class AutonomousRuntimeCoordinator:
                 self._daily_krx_position_discovery_task = asyncio.create_task(
                     self._run_daily_krx_position_discovery_loop()
                 )
-            if self.settings.exec_agent_watch_sizing_enabled:
+            if self._watch_exec_agent_sizing_state.status != "disabled":
                 self._watch_exec_agent_sizing_task = asyncio.create_task(
                     self._run_periodic_loop(
                         worker_key="watch_exec_agent_sizing",

@@ -244,17 +244,18 @@ def trigger_time_decision_geometry_error(
 
 
 def trigger_time_exec_agent_enabled(*, settings: Settings, item: ExecutionPlanItem) -> bool:
+    """Route legacy triggers through their gate, including transport-off delays."""
     from app.services.core_quantity import core_owned_entry_family
 
-    if core_owned_entry_family(item):
+    if core_owned_entry_family(item) or deterministic_emergency_stop_required(item):
         return False
+    if not settings.openclaw_transport_enabled:
+        return item.side in {"buy", "sell"}
     if not getattr(settings, "exec_agent_enabled", False):
         return False
     if not getattr(settings, "exec_agent_trigger_time_enabled", True):
         return False
     if item.side == "sell" and not getattr(settings, "exec_agent_trigger_time_sell_enabled", True):
-        return False
-    if deterministic_emergency_stop_required(item):
         return False
     return item.side in {"buy", "sell"}
 
@@ -330,7 +331,26 @@ def resolve_trigger_time_exec_agent_decision(
     live_market_context: dict[str, object] | None = None,
     remaining_quantity: int | None = None,
 ) -> TriggerTimeExecAgentResolution:
-    side = "buy" if item.side == "buy" else "sell"
+    side: Literal["buy", "sell"] = "buy" if item.side == "buy" else "sell"
+    # Keep the approval gate in the monitoring path even when its transport is off.
+    if not settings.openclaw_transport_enabled:
+        return _local_resolution(
+            request_payload=_request_payload(
+                settings=settings,
+                item=item,
+                side=side,
+                market_context={},
+                account_context={"available": False, "reason": "openclaw_transport_disabled"},
+                peer_context={},
+                intended_quantity=intended_quantity,
+                remaining_quantity=remaining_quantity,
+            ),
+            side=side,
+            decision="delay",
+            reason="openclaw_transport_disabled",
+            source="exec_runtime_context_gate",
+            context_staleness_ok=False,
+        )
     market_context, stale_reason = _market_context(
         settings=settings,
         item=item,

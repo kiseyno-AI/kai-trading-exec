@@ -140,11 +140,15 @@ def test_core_size_final_order_boundary_rejects_excess_or_stale_revision(monkeyp
     engine.dispose()
 
 
-def test_core_owned_short_term_intake_and_protective_exits_never_call_agents(monkeypatch):
+@pytest.mark.parametrize('transport_enabled', [True, False])
+def test_core_owned_short_term_intake_and_protective_exits_never_call_agents(monkeypatch, transport_enabled):
     def forbidden(**kwargs):
         raise AssertionError('Core-owned size must not invoke Exec sizing')
     monkeypatch.setattr(exec_agent, '_load_account_context', forbidden)
-    app, engine = _build_test_app(settings=Settings(database_url='sqlite:///:memory:', runtime_mode='mock', exec_agent_enabled=True))
+    app, engine = _build_test_app(settings=Settings(
+        database_url='sqlite:///:memory:', runtime_mode='mock', exec_agent_enabled=True,
+        openclaw_transport_enabled=transport_enabled,
+    ))
     original = core_plan()
     original['metadata']['agent_name'] = 'short-term-decider'
     original['metadata']['decision_agent_name'] = 'short-term-decider'
@@ -157,6 +161,7 @@ def test_core_owned_short_term_intake_and_protective_exits_never_call_agents(mon
         assert response.status_code == 201, response.json()
         with app.state.db_session_factory() as db:
             entries = db.scalars(select(ExecutionPlanItem)).all()
+            assert {item.intent for item in entries} == {'next_open_buy', 'stop_sell', 'target_sell'}
             assert all(not trigger_time_exec_agent.trigger_time_exec_agent_enabled(settings=app.state.settings, item=item) for item in entries)
     engine.dispose()
 

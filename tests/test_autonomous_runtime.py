@@ -205,6 +205,28 @@ def test_price_source_legacy_positional_signatures_are_selected_before_invocatio
     assert len(calls) == 1
 
 
+def test_disabled_openclaw_does_not_schedule_or_run_legacy_watch_sizing() -> None:
+    settings = Settings(
+        autonomous_runtime_enabled=True,
+        exec_agent_enabled=True,
+        exec_agent_watch_sizing_enabled=True,
+        openclaw_transport_enabled=False,
+    )
+    coordinator = AutonomousRuntimeCoordinator(
+        settings=settings,
+        session_factory=None,  # type: ignore[arg-type]
+        broker_adapter_factory=lambda settings: None,  # type: ignore[arg-type,return-value]
+    )
+    worker = coordinator.snapshot()["watch_exec_agent_sizing"]
+    assert worker["status"] == "disabled"
+    assert worker["disabled_reason"] == "openclaw_transport_disabled"
+    result = autonomous_runtime.run_due_watch_exec_agent_sizing(
+        settings=settings, now=datetime(2026, 9, 22, 0, 1, tzinfo=UTC)
+    )
+    assert result.payload["idle"] is True
+    assert result.payload["reason"] == "openclaw_transport_disabled"
+
+
 def test_watch_sizing_cycle_refreshes_trade_feedback_before_agent_sizing(
     tmp_path,
     monkeypatch,

@@ -225,6 +225,8 @@ def run_due_watch_exec_agent_sizing(
         return _result(idle=True, reason="disabled")
     if not settings.exec_agent_enabled:
         return _result(idle=True, reason="exec_agent_disabled")
+    if not settings.openclaw_transport_enabled:
+        return _result(idle=True, reason="openclaw_transport_disabled")
 
     cycle_started = monotonic()
     cycle_at = now or datetime.now(UTC)

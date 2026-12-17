@@ -1856,14 +1856,30 @@ def test_stale_trigger_reclaim_allows_explicit_pullback_strategy_profile(
     "initial_target_status",
     ["target_sell_monitoring", "target_sell_triggered_blocked"],
 )
-@pytest.mark.parametrize("expired_cycle_budget", (False, True))
-def test_trigger_time_sell_agent_can_adjust_quantity_limit_and_stop(
+@pytest.mark.parametrize(
+    "expired_cycle_budget,transport_enabled,disabled_flag",
+    [
+        (False, True, None),
+        (True, True, None),
+        (False, False, None),
+        (False, False, "exec_agent_enabled"),
+        (False, False, "exec_agent_trigger_time_enabled"),
+        (False, False, "exec_agent_trigger_time_sell_enabled"),
+    ],
+)
+def test_trigger_time_sell_requires_agent_before_adjusting_quantity_limit_and_stop(
     monkeypatch: pytest.MonkeyPatch,
     initial_target_status: str,
     expired_cycle_budget: bool,
+    transport_enabled: bool,
+    disabled_flag: str | None,
 ) -> None:
+    overrides: dict[str, object] = {"openclaw_transport_enabled": transport_enabled}
+    if disabled_flag:
+        overrides[disabled_flag] = False
     app, engine, client, broker_adapter, captured = _build_trigger_agent_app(
         monkeypatch=monkeypatch,
+        settings_overrides=overrides,
         agent_responses=[
             {
                 "decision": "execute_now",
@@ -1970,6 +1986,17 @@ def test_trigger_time_sell_agent_can_adjust_quantity_limit_and_stop(
     )
 
     assert response.status_code == 200
+    if not transport_enabled:
+        assert response.json()["submitted_order_count"] == 0
+        assert captured == broker_adapter.order_calls == []
+        with app.state.db_session_factory() as session:
+            target = session.get(ExecutionPlanItem, target_item_id)
+            assert target.status == trigger_time_exec_agent.AGENT_DELAY_STATUS
+            decision = target.risk_context["last_trigger_time_exec_agent_interaction"]["decision"]
+            assert decision["decision"] == "delay"
+            assert decision["reason"] == "openclaw_transport_disabled"
+        engine.dispose()
+        return
     assert response.json()["submitted_order_count"] == 1
     assert len(captured) == 1
     assert captured[0]["signal_context"]["side"] == "sell"
@@ -2389,11 +2416,14 @@ def test_trigger_time_partial_target_rechecks_concurrently_tightened_stop(
     engine.dispose()
 
 
+@pytest.mark.parametrize("transport_enabled", [True, False])
 def test_trigger_time_agent_always_bypasses_protective_stop_without_metadata(
     monkeypatch: pytest.MonkeyPatch,
+    transport_enabled: bool,
 ) -> None:
     app, engine, client, broker_adapter, captured = _build_trigger_agent_app(
         monkeypatch=monkeypatch,
+        settings_overrides={"openclaw_transport_enabled": transport_enabled},
         agent_responses=[],
     )
     plan_response = client.post(

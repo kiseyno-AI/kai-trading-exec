@@ -277,6 +277,7 @@ class Settings(BaseModel):
         le=31536000,
     )
     weekly_trade_review_dir: str = "var/analytics/weekly_trade_review"
+    openclaw_transport_enabled: bool = True
     openclaw_cli_path: str = "openclaw"
     kis_app_key: str | None = Field(default=None, repr=False)
     kis_app_secret: str | None = Field(default=None, repr=False)
@@ -710,6 +711,7 @@ _ENV_FIELDS = {
     "TRADE_OUTCOME_FEEDBACK_MAX_LESSONS": "trade_outcome_feedback_max_lessons",
     "TRADE_OUTCOME_FEEDBACK_MAX_AGE_SECONDS": "trade_outcome_feedback_max_age_seconds",
     "WEEKLY_TRADE_REVIEW_DIR": "weekly_trade_review_dir",
+    "OPENCLAW_TRANSPORT_ENABLED": "openclaw_transport_enabled",
     "OPENCLAW_CLI_PATH": "openclaw_cli_path",
     "KIS_APP_KEY": "kis_app_key",
     "KIS_APP_SECRET": "kis_app_secret",
