@@ -2420,9 +2420,9 @@ def _select_stop_family_risk_metadata(
     items: list[ExecutionPlanItem],
 ) -> StopFamilyRiskMetadata | None:
     candidates = [
-        (item, _stop_price(item))
+        (item, price)
         for item in items
-        if item.intent == "stop_sell" and _stop_price(item) is not None
+        if item.intent == "stop_sell" and (price := _stop_price(item)) is not None
     ]
     stop_prices = {
         stop_price
@@ -2769,7 +2769,20 @@ def _unavailable_stop_risk_row(
 def _stop_price(item: ExecutionPlanItem | None) -> Decimal | None:
     if item is None:
         return None
-    for source in (item.risk_context or {}, item.quantity_policy or {}):
+    policy = item.quantity_policy if isinstance(item.quantity_policy, dict) else {}
+    linked = policy.get("linked_entry_item_key")
+    if item.intent == "stop_sell" and linked and item.plan is not None:
+        from app.services.core_handoff_v4 import persisted_core_plan_contract_ack
+
+        for entry in item.plan.items:
+            if (
+                entry.side == "buy" and entry.source_plan_item_id == linked
+                and isinstance(entry.risk_context, dict) and "krx_rebound_band_v1" in entry.risk_context
+            ):
+                # Missing protection marks the family ambiguous. Core then rejects
+                # the whole risk snapshot instead of pricing a holding at zero risk.
+                return item.trigger_price if persisted_core_plan_contract_ack(item.plan) else None
+    for source in (item.risk_context or {}, policy):
         value = _decimal_from_payload(source, ("effective_stop_price", "stop_price", "stop_loss_price"))
         if value is not None:
             return value

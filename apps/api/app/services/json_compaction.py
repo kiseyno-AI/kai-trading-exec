@@ -24,6 +24,9 @@ DEFAULT_DROP_KEYS = frozenset(
 )
 
 PLAN_ITEM_SUBMISSION_RISK_KEYS = (
+    "krx_rebound_v1",
+    "krx_rebound_band_v1",
+    "krx_rebound_audit_id",
     "rule_origin",
     "rule_session",
     "close_exit_at",

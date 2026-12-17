@@ -39,7 +39,7 @@ That includes:
 
 ### In `kai-trading-exec`
 - validate and accept execution plans
-- execute `core_sized` quantity revisions using lifetime fills and open-order reservations, without agent sizing or price adjustment; keep `exec_agent_sized` only for compatibility
+- execute `core_sized` quantity revisions using lifetime fills and open-order reservations, without agent sizing or changes to Core prices; keep `exec_agent_sized` only for compatibility
 - schedule next-open and intraday execution jobs
 - place, amend, cancel orders
 - watch open orders / fills / positions continuously
@@ -222,3 +222,33 @@ check protects open lots. It does not establish that past reports are valid.
 Audit reports, downstream copies and outcome links separately for each
 incident. FIFO is computed when read. Broker positions follow the balance
 source. Do not regenerate immutable evidence or model responses on startup.
+
+## KRX watch rebound
+
+When `KAI_EXEC_KRX_WATCH_REBOUND_ENABLED=true`, an unfilled Core v4
+`at_or_below` KIS stock watch whose best ask reaches or falls below its stop
+waits for a new entry. The autonomous loop keeps session, plan and lane specific
+observations in the entry risk context. The public evaluation route cannot
+supply rebound evidence. There is no new agent, scheduled job or KIS request.
+
+The floor is one third of the original trigger-to-stop distance above the
+observed low, rounded up to the next valid tick. The protective stop is a tick
+below that low. The recovery target is the original trigger. Require two fresh,
+nondecreasing asks at or above the floor 10–180 seconds apart with increasing
+turnover, then a later, lower ask within 30 minutes. A lower low or loss of the
+floor invalidates confirmation. The entry cap uses live spread and configured
+round-trip costs with the existing intraday minimum net reward/risk of at least
+1.80. Core's quantity, risk budget and entry ceiling stay binding. A partial
+fill, open order, uncertain submission or exit prevents any new repricing.
+
+The original payload, decision prices and Core reservation stay immutable.
+A qualifying observation binds the runtime stop and target together with an
+entry audit in one transaction. Intake cannot supply those runtime keys.
+The order carries the audit ID. At the broker boundary, validate the latest
+touch, quote, low, quantity revision and exposure again alongside the existing
+risk gates. The paired exits survive restarts and later sessions.
+
+To stop new rebound entries, set the flag to false and restart. This keeps
+previously tracked entries on hold and existing exit protection active.
+Do not downgrade to a build without audited exit support while any active
+plan uses a rebound band.

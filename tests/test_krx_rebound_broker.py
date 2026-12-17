@@ -1,0 +1,171 @@
+"""Final submission checks for Core-sized KRX rebound entries."""
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+import pytest
+from app.api.schemas.execution import PlaceOrderRequest
+from app.broker.base import BrokerIntradayLiquiditySnapshot, BrokerLiveMarketContext
+from app.core.config import Settings
+from app.models.runtime import ExecutionPlan, ExecutionPlanItem
+from app.services import broker_orders, core_quantity, krx_rebound_plan
+
+NOW = datetime(2026, 12, 17, 1, 32, 6, tzinfo=UTC)
+
+
+@pytest.fixture
+def rebound(monkeypatch):
+    item = ExecutionPlanItem(
+        id="entry", source_plan_item_id="signal-entry", symbol="199550",
+        side="buy", intent="intraday_watch_buy", provider="kis", asset_class="stock",
+        trigger_price=D(3760), decision_agent_name="signal-decider",
+        quantity_policy={"type": "core_sized", "revision": 2},
+        risk_context={"exchange": "KRX", "trigger_direction": "at_or_below",
+                      "chase_limit_price": "3875", "stop_price": "3675", "target_price": "4325"},
+        plan=ExecutionPlan(
+            source="kai-trading-core", mode="live", market_date=NOW.date(),
+            raw_payload={"items": [
+                {"core_item_key": "signal-entry", "quantity_policy": {"sizing_inputs": {"sizing_price": "3875"}}},
+                {"intent": "stop_sell", "trigger_price": "3675", "quantity_policy": {"linked_entry_item_key": "signal-entry"}},
+                {"intent": "target_sell", "trigger_price": "4325", "quantity_policy": {"linked_entry_item_key": "signal-entry"}},
+            ]},
+        ),
+    )
+    command = PlaceOrderRequest(
+        idempotency_key="monitoring:watch_buy:entry:core:2", execution_plan_item_id=item.id,
+        provider="kis", asset_class="stock", symbol=item.symbol, side="buy", quantity=2,
+        order_type="limit", limit_price=D(3610), time_in_force="day", exchange="KRX",
+        metadata={"core_quantity_revision": 2, "krx_rebound_audit_id": "a1"},
+    )
+    state = {"filled_quantity": 0, "open_quantity": 0, "submission_uncertain": False, "entry_closed": False}
+    band = {"floor": "3610", "cap": "3625", "target": "3760", "stop": "3575", "low": "3580", "revision": 2,
+                "ask": "3610", "ready": True, "quantity": 2, "market_date": "2026-12-17", "observed_at": NOW.isoformat(), "audit_id": "a1"}
+
+    def balance(*, db, item, exclude_order_id):
+        assert exclude_order_id == "pending"
+        return state
+
+    monkeypatch.setattr(core_quantity, "core_quantity_state", balance)
+    item.risk_context[krx_rebound_plan.TRACKER] = {
+        key: band[key] for key in ("ready", "low", "stop", "floor", "target", "observed_at")
+    }
+    monkeypatch.setattr(krx_rebound_plan, "entry_band", lambda _: band or None)
+
+    def failure(*, ask=3610, bid=3600, low=3580, when=NOW):
+        evidence = broker_orders.AutomatedKisBuyMarketEvidence(
+            is_domestic=True,
+            context=BrokerLiveMarketContext(
+                symbol=item.symbol, exchange="KRX", observed_at=when, bid=D(bid), ask=D(ask),
+                freshness_source="kis_exchange_orderbook_time",
+            ),
+            liquidity_snapshot=BrokerIntradayLiquiditySnapshot(
+                symbol=item.symbol, exchange="KRX", observed_at=when, volume=D(2000000),
+                turnover=D(5000000000), day_high=D(3980), day_low=D(low) if low is not None else None,
+                freshness_source="kis_exchange_intraday_minute_time",
+                payload={"provider": "kis", "endpoint": "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice",
+                         "tr_id": "FHKST03010200"},
+            ),
+        )
+        return broker_orders._automated_kis_buy_market_evidence_failure(
+            settings=Settings(runtime_mode="live", krx_watch_rebound_enabled=True, kis_krx_round_trip_non_spread_cost_bps=D(50)),
+            command=command, plan_item=item, evidence=evidence, reference_at=when,
+            db=object(), current_order=SimpleNamespace(id="pending"),
+        )
+
+    return failure, state, band, command, item
+
+
+def test_rebound_final_economics_uses_audited_exit_prices_and_current_spread(rebound):
+    failure, *_ = rebound
+    assert failure() is None
+    assert failure(bid=3580)[0] == "live_buy_net_reward_risk_below_minimum"
+
+
+@pytest.mark.parametrize("change", [
+    {"ask": 3605}, {"low": 3575}, {"low": None}, {"bid": 3575},
+    {"when": NOW + timedelta(seconds=31)}, {"when": NOW - timedelta(seconds=1)},
+])
+def test_rebound_requires_fresh_supported_pullback(rebound, change):
+    failure, *_ = rebound
+    assert failure(**change)[0] == "live_buy_rebound_changed"
+
+
+@pytest.mark.parametrize("field", ["open_quantity", "filled_quantity", "submission_uncertain", "entry_closed"])
+def test_rebound_never_adds_to_existing_exposure(rebound, field):
+    failure, state, *_ = rebound
+    state[field] = 1
+    assert failure()[0] == "live_buy_rebound_changed"
+
+
+@pytest.mark.parametrize("change", [
+    {"revision": 3}, {"audit_id": "other"}, {"quantity": 1}, {"market_date": "2026-12-16"},
+    {"cap": "3605"}, {"ask": "3605"}, {},
+])
+def test_invalidated_or_unapproved_rebound_is_fenced(rebound, change):
+    failure, _, band, *_ = rebound
+    if change:
+        band.update(change)
+    else:
+        band.clear()
+    assert failure()[0] == "live_buy_rebound_changed"
+
+
+def test_only_monitor_may_submit_rebound_from_latest_audit(rebound):
+    _, _, _, command, item = rebound
+    assert broker_orders._persisted_monitoring_buy_reprice_authority_matches(
+        plan_item=item, command=command, request_source=broker_orders.AUTOMATED_MONITORING_SOURCE,
+    )
+    for source in ("post:/orders", "rejected-order-retry:automated"):
+        assert "rebound" in broker_orders._validate_plan_item(
+            plan_item=item, command=command, request_source=source,
+        )
+    del command.metadata["krx_rebound_audit_id"]
+    assert "rebound" in broker_orders._validate_plan_item(
+        plan_item=item, command=command, request_source=broker_orders.AUTOMATED_MONITORING_SOURCE,
+    )
+
+
+def test_new_rebound_observation_invalidates_an_old_command_even_if_prior_exit_pair_remains(rebound):
+    failure, _, _, _, item = rebound
+    item.risk_context[krx_rebound_plan.TRACKER]["ready"] = False
+    assert failure()[0] == "live_buy_rebound_changed"
+
+
+
+def test_restart_binds_real_monitoring_command_to_current_persisted_audit(monkeypatch):
+    from app.services import monitoring
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from test_core_handoff_v4 import _build_test_app
+    from test_krx_rebound_plan import NOW as START
+    from test_krx_rebound_plan import observe, rebound_plan
+
+    now = START + timedelta(seconds=45)
+    monkeypatch.setattr(core_quantity, "utc_now", lambda: now)
+    app, engine = _build_test_app()
+    with TestClient(app) as client:
+        assert client.post("/v4/execution-plans", json=rebound_plan()).status_code == 201
+        query = select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy")
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(query)
+            for second, ask in ((0, 3605), (10, 3640), (30, 3660), (45, 3610)):
+                observe(db, entry, second, ask)
+            db.commit()
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(query)
+            metadata = monitoring._monitoring_order_metadata(
+                item=entry, observed_price=D(3610), trigger_reason=None,
+                trigger_metadata=None, triggered_at=now, deterministic_sell_quantity_cap=None,
+            )
+            assert metadata["krx_rebound_audit_id"] == krx_rebound_plan.entry_band(entry)["audit_id"]
+            command = PlaceOrderRequest(
+                idempotency_key=f"monitoring:watch_buy:{entry.id}:core:1",
+                execution_plan_item_id=entry.id, symbol=entry.symbol, side="buy", quantity=1,
+                order_type="limit", limit_price=D(3610), exchange="KRX", venue=entry.venue,
+                time_in_force=entry.time_in_force, metadata=metadata,
+            )
+            assert broker_orders._validate_plan_item(
+                plan_item=entry, command=command, request_source=broker_orders.AUTOMATED_MONITORING_SOURCE,
+            ) is None
+    engine.dispose()

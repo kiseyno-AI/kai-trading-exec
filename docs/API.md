@@ -712,6 +712,12 @@ states are terminal for this read model. Broker orders already submitted but
 still open remain nonterminal until broker truth reaches a terminal state.
 
 ### `POST /v4/execution-plans`
+
+The keys `krx_rebound_v1` and `krx_rebound_band_v1` in item risk contexts
+are reserved for Exec. Supplying either returns HTTP 422 with
+`validation_failures[].reason_code = reserved_rebound_context`. The accepted
+Core payload remains immutable. The runtime can prove a different linked
+stop/target pair only through an exact server audit for that entry.
 The independent `origin_type=rule` variant for `krx_us_rebound` uses truthful
 typed provenance and null agent fields. Its strict KRX-only contract, capability
 and private account handshake, activation cutoff, controls, immutable price
@@ -1486,6 +1492,22 @@ Current response includes:
 ## Monitoring APIs
 
 ### `POST /monitoring/evaluate`
+
+With `KAI_EXEC_KRX_WATCH_REBOUND_ENABLED=true` (default false), only the
+autonomous KIS feed can advance a breached Core-sized KRX pullback watch.
+Caller prices on this route return `krx_rebound_automatic_feed_required`
+for these watches. Monitoring results may include a `rebound` object with
+`low`, `floor`, `cap`, `stop`, `target` (decimal strings or null),
+`observed_at` and `confirmed_at` (ISO timestamps or null). These are
+observations, not an order. The top-level buy trigger is the original plan.
+
+Waiting reasons are `krx_rebound_wait`, `krx_rebound_outside_band`,
+`krx_rebound_exposure`, `krx_rebound_risk_limit`, `krx_rebound_unverified`
+and `krx_rebound_disabled`. A watch with an explicit sell limit on either leg
+is excluded from repricing with `krx_rebound_exit_limit`. A changed book or authorization at submission
+returns `live_buy_rebound_changed` and requires a new quote. Losing the
+pullback retires the provisional pair only while the entry is entirely flat
+and no order is pending or uncertain. Held exits remain protected.
 Evaluate persisted intraday `target_sell` / `stop_sell` plan items against a
 supplied set of symbol-price snapshots.
 

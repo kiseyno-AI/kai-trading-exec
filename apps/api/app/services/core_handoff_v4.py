@@ -68,6 +68,7 @@ from app.services.runtime_controls import is_transient_market_buy_filter_reason
 
 
 ENTRY_INTENTS = frozenset({"next_open_buy", "intraday_watch_buy"})
+CORE_V4_REBOUND_RUNTIME_KEYS = frozenset({"krx_rebound_v1", "krx_rebound_band_v1"})
 CORE_V4_PERSISTED_BINDING_KEY = "_core_v4_contract_binding"
 CORE_V4_PERSISTED_BINDING_VERSION = "core-v4-persisted-binding-v1"
 CORE_V4_ACTIVATION_STATE_KEY = "_core_activation_state"
@@ -199,6 +200,14 @@ def create_core_execution_plan_v4(
     adapter: BrokerAdapter,
     command: CoreExecutionPlanRequestV4,
 ) -> CreateExecutionPlanResult:
+    if any(CORE_V4_REBOUND_RUNTIME_KEYS.intersection(item.risk_context) for item in command.items):
+        return CreateExecutionPlanResult(status_code=422, payload={
+            "plan_id": command.plan_id, "accepted_item_count": 0,
+            "rejected_item_count": len(command.items), "validation_failures": [{
+                "field": "items.risk_context", "message": "rebound observations and price approval are Exec-owned",
+                "reason_code": "reserved_rebound_context",
+            }], "persisted_execution_item_ids": [],
+        })
     if isinstance(command, CoreRuleExecutionPlanRequestV4) and (
         settings.runtime_broker_provider != "kis" or adapter.provider != "kis"
     ):
@@ -2879,6 +2888,7 @@ def _persisted_item_identity_matches(
             payload_sha256=payload_sha256,
         )
         and _action_fields_match(raw_item=raw_item, risk_context=risk_context)
+        and CORE_V4_REBOUND_RUNTIME_KEYS.isdisjoint(raw_risk)
         and _payload_is_subset(expected=raw_risk, actual=risk_context)
         and _quantity_policy_matches(
             raw_policy=raw_policy,
@@ -3472,16 +3482,36 @@ def _linked_stop_contract(
     return raw_stops[0], persisted_stops[0]
 
 
+def rebound_exit_matches(entry: ExecutionPlanItem, item: ExecutionPlanItem) -> bool:
+    from app.services.krx_rebound_plan import entry_band
+
+    band = entry_band(entry)
+    if band is None or item.intent not in {"stop_sell", "target_sell"}:
+        return False
+    level = "stop" if item.intent == "stop_sell" else "target"
+    expected = _positive_decimal(band.get(level))
+    return (
+        entry.intent == "intraday_watch_buy"
+        and isinstance(entry.quantity_policy, dict)
+        and entry.quantity_policy.get("type") == "core_sized"
+        and item.symbol == entry.symbol
+        and item.execution_plan_id == entry.execution_plan_id
+        and item.limit_price is None
+        and item.id == band.get(f"{level}_id")
+        and expected is not None
+        and item.trigger_price == expected
+    )
+
+
 def _trigger_price_matches(
     *,
     plan: ExecutionPlan,
     item: ExecutionPlanItem,
     raw_item: Any,
 ) -> bool:
-    if item.trigger_price == raw_item.trigger_price:
-        return True
-    if raw_item.side != "sell" or raw_item.intent != "stop_sell":
-        return False
+    original = item.trigger_price == raw_item.trigger_price
+    if raw_item.side != "sell" or raw_item.intent not in {"stop_sell", "target_sell"}:
+        return original
     raw_policy = raw_item.quantity_policy
     linked_entry_key = _nonempty_text(
         raw_policy.get("linked_entry_item_key")
@@ -3489,7 +3519,7 @@ def _trigger_price_matches(
         else None
     )
     if linked_entry_key is None:
-        return False
+        return original
     linked_entries = [
         sibling
         for sibling in plan.items
@@ -3497,7 +3527,13 @@ def _trigger_price_matches(
         and sibling.source_plan_item_id == linked_entry_key
     ]
     if len(linked_entries) != 1:
-        return False
+        return original
+    entry = linked_entries[0]
+    if isinstance(entry.risk_context, dict) and "krx_rebound_band_v1" in entry.risk_context:
+        # Check even a restored raw level. The two audited exits are one contract.
+        return rebound_exit_matches(entry, item)
+    if original or raw_item.intent != "stop_sell":
+        return original
     entry_policy = (
         linked_entries[0].quantity_policy
         if isinstance(linked_entries[0].quantity_policy, dict)
