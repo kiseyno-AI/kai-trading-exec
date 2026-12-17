@@ -5908,6 +5908,7 @@ def _persist_runtime_safety_fence(
             "market_regime_final_boundary_changed",
             "market_regime_final_evidence_unavailable",
             "final_broker_snapshot_unavailable",
+            "live_buy_rebound_changed",
             "live_buy_cumulative_liquidity_unavailable",
             "live_buy_recent_liquidity_unavailable",
             "live_buy_recent_liquidity_invalid",
@@ -5971,7 +5972,7 @@ def _persist_runtime_safety_fence(
     if plan_item is not None:
         if (
             block_reason in {
-                "live_buy_stop_geometry_invalid", "live_buy_liquidity_usage_unavailable",
+                "live_buy_stop_geometry_invalid", "live_buy_rebound_changed", "live_buy_liquidity_usage_unavailable",
                 "live_buy_recent_liquidity_unavailable", "live_buy_cumulative_liquidity_unavailable",
             }
             and request_metadata.get("source") == AUTOMATED_MONITORING_SOURCE
@@ -6200,7 +6201,7 @@ def _runtime_safety_fenced_order_matches_command(
 
     metadata = order.request_metadata if isinstance(order.request_metadata, dict) else {}
     if order.last_error_code == "account_drawdown_snapshot_unavailable" or (
-        order.last_error_code == "live_buy_stop_geometry_invalid"
+        order.last_error_code in {"live_buy_stop_geometry_invalid", "live_buy_rebound_changed"}
         and order.idempotency_key.startswith(f"monitoring:watch_buy:{order.execution_plan_item_id}:core:")
     ):
         fence = metadata.get("runtime_safety_fence")
@@ -7082,6 +7083,9 @@ def _validate_plan_item(
     command: PlaceOrderRequest,
     request_source: str = "post:/orders",
 ) -> str | None:
+    rebound_required = _rebound_command_required(plan_item, command)
+    if rebound_required and plan_item is None:
+        return "rebound entry requires an audited watch"
     if (
         plan_item is not None and command.side == "buy"
         and isinstance(plan_item.risk_context, dict) and "rule_origin" in plan_item.risk_context
@@ -7128,14 +7132,12 @@ def _validate_plan_item(
         command=command,
         request_source=request_source,
     )
-    server_owned_price_transform = bool(
-        server_owned_command_transform
-        or _persisted_monitoring_buy_reprice_authority_matches(
-            plan_item=plan_item,
-            command=command,
-            request_source=request_source,
-        )
+    monitoring_reprice = _persisted_monitoring_buy_reprice_authority_matches(
+        plan_item=plan_item, command=command, request_source=request_source,
     )
+    if rebound_required and not monitoring_reprice:
+        return "rebound entry requires a new monitored touch bound to its current audit"
+    server_owned_price_transform = server_owned_command_transform or monitoring_reprice
     expected_time_in_force = plan_item.time_in_force or "day"
     if (
         expected_time_in_force != command.time_in_force
@@ -7300,6 +7302,8 @@ def _persisted_monitoring_buy_reprice_authority_matches(
         or not is_watch_buy_intent(plan_item.intent)
     ):
         return False
+    if _rebound_command_required(plan_item, command):
+        return _rebound_command_band(plan_item, command) is not None
     policy = (
         plan_item.quantity_policy
         if isinstance(plan_item.quantity_policy, dict)
@@ -8095,6 +8099,45 @@ def _bind_automated_kis_sell_limit(
     )
 
 
+def _rebound_command_required(item: ExecutionPlanItem | None, command: PlaceOrderRequest) -> bool:
+    if command.side != "buy":
+        return False
+    if "krx_rebound_audit_id" in (getattr(command, "metadata", None) or {}):
+        return True
+    if item is None or _json_dict(getattr(item, "quantity_policy", None)).get("type") != "core_sized":
+        return False
+    from app.services.krx_rebound_plan import has_rebound
+
+    return has_rebound(item)
+
+
+def _rebound_command_band(item: ExecutionPlanItem | None, command: PlaceOrderRequest) -> dict | None:
+    from app.services.krx_rebound_plan import TRACKER, entry_band
+
+    if (
+        item is None or command.execution_plan_item_id != item.id
+        or command.provider != "kis" or command.exchange != "KRX" or command.asset_class != "stock"
+        or item.intent not in INTRADAY_WATCH_BUY_INTENTS
+        or _json_dict(item.quantity_policy).get("type") != "core_sized"
+    ):
+        return None
+    band = entry_band(item)
+    tracker = (item.risk_context or {}).get(TRACKER)
+    metadata = command.metadata or {}
+    # A prior audit can still protect a position after a newer touch invalidates entry.
+    if (
+        band is None or metadata.get("krx_rebound_audit_id") != band["audit_id"]
+        or not isinstance(tracker, dict) or tracker.get("ready") is not True
+        or any(tracker.get(k) != band[k] for k in ("low", "floor", "target", "stop", "observed_at"))
+        or not (metadata.get("core_quantity_revision") == band["revision"] == item.quantity_policy["revision"])
+        or command.order_type != "limit" or command.limit_price is None
+        or not Decimal(band["floor"]) <= command.limit_price <= min(Decimal(band["ask"]), Decimal(band["cap"]))
+        or type(command.quantity) is not int or not 0 < command.quantity <= band["quantity"]
+    ):
+        return None
+    return band
+
+
 def _automated_kis_buy_market_evidence_failure(
     *,
     settings: Settings,
@@ -8112,6 +8155,11 @@ def _automated_kis_buy_market_evidence_failure(
 ) -> tuple[str, str] | None:
     if diagnostics is not None:
         diagnostics.clear()
+    rebound = None
+    if _rebound_command_required(plan_item, command):
+        rebound = _rebound_command_band(plan_item, command)
+        if not settings.krx_watch_rebound_enabled or rebound is None or evidence is None or not evidence.is_domestic:
+            return ("live_buy_rebound_changed", "rebound entry requires current audited price and quantity authority")
     if evidence is None:
         return None
     if evidence.failure is not None:
@@ -8233,6 +8281,27 @@ def _automated_kis_buy_market_evidence_failure(
             "live_buy_transaction_cost_evidence_missing",
             "automated KIS buy requires a valid executable bid/ask spread for cost validation",
         )
+    if rebound is not None:
+        from app.services.core_quantity import core_quantity_state
+
+        touch_at = datetime.fromisoformat(rebound["observed_at"])
+        snapshot = evidence.liquidity_snapshot
+        if (
+            db is None or current_order is None or plan_item is None
+            or touch_at.tzinfo is None
+            or rebound["market_date"] != evaluated_at.astimezone(market_timezone).date().isoformat()
+            or touch_at.astimezone(market_timezone).date() != plan_item.plan.market_date
+            or observed_at < touch_at
+            or evaluated_at - touch_at > timedelta(seconds=settings.monitoring_max_quote_age_seconds)
+            or not Decimal(rebound["floor"]) <= executable_ask <= command.limit_price
+            or context.bid is None or context.bid <= Decimal(rebound["stop"])
+            or snapshot is None or not isinstance(snapshot.day_low, Decimal) or not snapshot.day_low.is_finite()
+            or snapshot.day_low < Decimal(rebound["low"])
+        ):
+            return ("live_buy_rebound_changed", "fresh book and session low no longer support the audited rebound")
+        state = core_quantity_state(db=db, item=plan_item, exclude_order_id=current_order.id)
+        if state["submission_uncertain"] or state["entry_closed"] or state["filled_quantity"] or state["open_quantity"]:
+            return ("live_buy_rebound_changed", "rebound requires an unfilled entry with no other pending orders")
     execution_reference = max(
         executable_ask,
         command.limit_price or executable_ask,
@@ -8256,7 +8325,10 @@ def _automated_kis_buy_market_evidence_failure(
             plan_item=plan_item,
             execution_reference=execution_reference,
         )
-        if core_sized:
+        if rebound is not None:
+            target = Decimal(rebound["target"])
+            stop = Decimal(rebound["stop"])
+        elif core_sized:
             from app.services.core_quantity import core_price_contract_level
 
             target = core_price_contract_level(plan_item, 'target_sell')

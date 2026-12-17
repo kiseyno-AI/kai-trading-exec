@@ -39,6 +39,7 @@ from app.broker.base import (
     NormalizedBrokerOrderStatus,
 )
 from app.core.config import Settings
+from app.services.krx_rebound_plan import entry_band, has_rebound, review_rebound
 from app.models.runtime import (
     BrokerOrder,
     BrokerOrderEvent,
@@ -318,6 +319,7 @@ BLOCKED_WATCH_BUY_APPROVAL_REASONS = frozenset(
         "hourly_market_observation_missing",
         "hourly_market_observation_stale",
         "live_buy_stop_geometry_invalid",
+        "live_buy_rebound_changed",
         "stale_trigger_reclaim_required",
         "late_entry_cutoff",
         "watch_buy_very_weak_liquidity",
@@ -3561,6 +3563,30 @@ def _evaluate_monitoring_cycle(
                         else "untrusted_quote_provenance"
                     ),
                     message=quote_rejection_reason,
+                )
+                continue
+
+        if (
+            _is_watch_buy_item(item) and price is not None
+            and isinstance(item.quantity_policy, dict) and item.quantity_policy.get("type") == "core_sized"
+        ):
+            # Operator-supplied evaluation prices cannot establish a rebound or
+            # replay a stored touch. Only the autonomous feed owns its timestamps.
+            wait_reason = None
+            if quote_freshness_at is not None:
+                bid_untrusted = _live_automated_quote_trust_reason_for_side(
+                    settings=settings, provider=item.provider or "kis", side="sell", price=price,
+                )
+                wait_reason = review_rebound(
+                    db=db, settings=settings, item=item, now=quote_freshness_at,
+                    price=price.model_copy(update={"bid": None}) if bid_untrusted else price,
+                )
+            elif has_rebound(item):
+                wait_reason = "krx_rebound_automatic_feed_required"
+            if wait_reason:
+                result_by_item_id[item.id] = _monitoring_result_payload(
+                    item=item, observed_price=observed_price, outcome="monitoring",
+                    block_reason=wait_reason, message="Waiting for a fresh eligible KRX rebound pullback",
                 )
                 continue
 
@@ -14509,6 +14535,19 @@ def _resolve_watch_buy_order(
         from app.services.core_quantity import executable_core_quantity
 
         quantity = executable_core_quantity(db=db, item=item)
+        rebound = entry_band(item)
+        if has_rebound(item):
+            if (
+                rebound is None or price is None or price.ask != observed_price
+                or rebound["revision"] != item.quantity_policy["revision"]
+                or _provided_price_observed_at(price) != datetime.fromisoformat(rebound["observed_at"])
+                or observed_price != Decimal(rebound["ask"])
+            ):
+                return WatchBuyOrderApproval(
+                    quantity=None, reason="live_buy_rebound_changed",
+                    message="a new verified pullback is required before entry",
+                )
+            quantity = min(quantity, rebound["quantity"])
         if quantity <= 0:
             return WatchBuyOrderApproval(
                 quantity=None, reason='core_quantity_exhausted',
@@ -14649,6 +14688,8 @@ def _resolve_watch_buy_order(
         core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
         sizing_snapshot = snapshot if uses_order_relative_liquidity(settings=settings, plan_item=item) else None
         remaining = executable_core_quantity(db=db, item=item)
+        if rebound is not None:
+            remaining = min(remaining, rebound["quantity"])
         if remaining <= 0:
             return WatchBuyOrderApproval(
                 quantity=None, reason='core_quantity_exhausted',
@@ -15758,6 +15799,9 @@ def _watch_buy_stop_price(item: ExecutionPlanItem) -> Decimal | None:
     if isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized':
         from app.services.core_quantity import core_price_contract_level
 
+        band = entry_band(item)
+        if band is not None:
+            return Decimal(band["stop"])
         return core_price_contract_level(item, 'stop_sell')
     return _first_positive_decimal_from_item(
         item,
@@ -15775,6 +15819,9 @@ def _watch_buy_target_price(item: ExecutionPlanItem) -> Decimal | None:
     if isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized':
         from app.services.core_quantity import core_price_contract_level
 
+        band = entry_band(item)
+        if band is not None:
+            return Decimal(band["target"])
         return core_price_contract_level(item, 'target_sell')
     return _first_positive_decimal_from_item(
         item,
@@ -18376,6 +18423,9 @@ def _monitoring_order_metadata(
     }
     if isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized':
         metadata['core_quantity_revision'] = item.quantity_policy['revision']
+        band = entry_band(item)
+        if band is not None:
+            metadata["krx_rebound_audit_id"] = band["audit_id"]
     strategy_family_identity = _strategy_entry_family_identity(item)
     if strategy_family_identity is not None:
         metadata[STRATEGY_ENTRY_FAMILY_METADATA_KEY] = strategy_family_identity
@@ -18492,6 +18542,12 @@ def _monitoring_result_payload(
         payload["stop_loss_price"] = _serialize_decimal(_watch_buy_stop_price(item))
         payload["current_price"] = _serialize_decimal(observed_price)
         payload["direction"] = _watch_buy_direction(item)
+        if has_rebound(item):
+            tracker = _loaded_risk_context(item).get("krx_rebound_v1")
+            if isinstance(tracker, dict):
+                payload["rebound"] = {key: tracker.get(key) for key in (
+                    "low", "floor", "cap", "stop", "target", "confirmed_at", "observed_at",
+                )}
         monitoring = _watch_buy_monitoring_context(item)
         tactical_action = monitoring.get("tactical_action")
         if tactical_action is None:

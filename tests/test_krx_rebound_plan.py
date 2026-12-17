@@ -1,0 +1,145 @@
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+
+from app.api.schemas.execution import MonitoringPriceRequest
+from app.core.config import Settings
+from app.models.runtime import ExecutionPlanItem
+from app.services.core_handoff_v4 import persisted_core_plan_contract_ack
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from test_core_handoff_v4 import _build_test_app, _refresh_material_fingerprint
+from test_core_quantity import core_plan
+
+NOW = datetime(2026, 9, 10, 2, tzinfo=UTC)
+
+
+def rebound_plan():
+    payload = core_plan()
+    entry, target, stop = payload["items"]
+    entry.update(intent="intraday_watch_buy", trigger_price="3760", limit_price="3875")
+    entry["risk_context"].update(trigger_direction="at_or_below", chase_limit_price="3875")
+    entry["quantity_policy"]["sizing_inputs"]["sizing_price"] = "3875"
+    target["trigger_price"], stop["trigger_price"] = "4325", "3675"
+    _refresh_material_fingerprint(payload)
+    return payload
+
+
+def quote(second, ask, *, low=3580, spread=10):
+    at = NOW + timedelta(seconds=second)
+    sources = {key: {"observed_at": at.isoformat(), "source": "broker_current_price_payload"}
+               for key in ("day_low", "turnover")}
+    for side in ("ask", "bid"):
+        sources[side] = {"observed_at": at.isoformat(), "freshness_source": "kis_exchange_orderbook_time"}
+    return MonitoringPriceRequest(
+        symbol="005930", price=ask, observed_at=at, freshness_source="kis_exchange_orderbook_time",
+        ask=ask, bid=ask-spread, day_low=low, turnover=70000000+second,
+        provenance={"field_sources": sources},
+    )
+
+
+def observe(db, entry, second, ask, **kwargs):
+    from app.services.krx_rebound_plan import review_rebound
+
+    price = quote(second, ask, **kwargs)
+    db.flush()
+    return review_rebound(
+        db=db, item=entry, price=price, now=price.observed_at,
+        settings=Settings(krx_watch_rebound_enabled=True, database_url="sqlite:///:memory:", runtime_mode="mock"),
+    )
+
+
+def test_rebound_waits_for_new_pullback_and_persists_paired_exits_without_changing_core_contract():
+    app, engine = _build_test_app()
+    with TestClient(app) as client:
+        response = client.post("/v4/execution-plans", json=rebound_plan())
+        assert response.status_code == 201, response.text
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            ack = persisted_core_plan_contract_ack(entry.plan)
+            assert ack
+            assert observe(db, entry, 0, 3605) == "krx_rebound_wait"
+            assert observe(db, entry, 10, 3640) == "krx_rebound_wait"
+            assert observe(db, entry, 30, 3660) == "krx_rebound_wait"
+            db.commit()
+        with app.state.db_session_factory() as db:
+            from app.services.krx_rebound_plan import entry_band
+
+            entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            assert observe(db, entry, 40, 3620) == "krx_rebound_outside_band"
+            assert observe(db, entry, 45, 3610) is None
+            db.commit()
+            db.expire_all()
+            assert entry.trigger_price == D(3760)
+            assert D(entry_band(entry)["cap"]) == D(3610)
+            assert {i.intent: i.trigger_price for i in entry.plan.items if i.side == "sell"} == {
+                "stop_sell": D(3575), "target_sell": D(3760),
+            }
+            assert persisted_core_plan_contract_ack(entry.plan) == ack
+            assert observe(db, entry, 45, 3610) == "krx_rebound_wait"
+    engine.dispose()
+
+
+def test_autonomous_loop_cannot_use_the_original_watch_or_an_old_touch_after_breach(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import core_quantity, monitoring
+
+    settings = Settings(krx_watch_rebound_enabled=True, database_url="sqlite:///:memory:", runtime_mode="mock",
+                        monitoring_max_broker_actions_per_cycle=0)
+    app, engine = _build_test_app(settings=settings)
+    monkeypatch.setattr(core_quantity, "utc_now", lambda: NOW)
+    with TestClient(app) as client:
+        assert client.post("/v4/execution-plans", json=rebound_plan()).status_code == 201
+        with app.state.db_session_factory() as db:
+            for second, ask in [(0, 3605), (20, 3640), (40, 3660), (50, 3620), (60, 3610)]:
+                price = quote(second, ask)
+                result = monitoring.run_autonomous_monitoring_cycle(
+                    settings=settings, db=db, adapter=SimpleNamespace(provider="kis"),
+                    prices=[price], symbols=[price.symbol], now=price.observed_at,
+                )
+                db.commit()
+                row, = result.payload["items"]
+                if second < 60:
+                    assert str(row.get("block_reason")).startswith("krx_rebound_"), row
+                else:
+                    assert row["outcome"] == "deferred", row
+                    assert D(row["stop_loss_price"]) == D(3575)
+                    assert D(row["target_price"]) == D(3760)
+    engine.dispose()
+
+
+def test_disabled_rollout_preserves_locked_protection_and_cannot_replay_buy():
+    from app.core.config import load_settings
+    from app.services.krx_rebound_plan import entry_band, review_rebound
+
+    settings = load_settings({})
+    app, engine = _build_test_app()
+    with TestClient(app) as client:
+        assert client.post("/v4/execution-plans", json=rebound_plan()).status_code == 201
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            for second, ask in [(0, 3605), (10, 3640), (30, 3660), (45, 3610)]:
+                observe(db, entry, second, ask)
+            band = entry_band(entry)
+            assert band and D(band["stop"]) == 3575
+            price = quote(55, 3610)
+            assert review_rebound(db=db, item=entry, settings=settings, price=price,
+                                  now=price.observed_at) == "krx_rebound_disabled"
+            assert entry_band(entry) == band and persisted_core_plan_contract_ack(entry.plan)
+    engine.dispose()
+
+
+def test_invalid_distance_cannot_interrupt_another_watch_or_replace_exits():
+    app, engine = _build_test_app()
+    with TestClient(app) as client:
+        payload = rebound_plan()
+        payload["items"][0]["quantity_policy"]["sizing_inputs"]["risk_distance"] = "NaN"
+        _refresh_material_fingerprint(payload)
+        assert client.post("/v4/execution-plans", json=payload).status_code == 201
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            for second, ask in [(0, 3605), (10, 3640), (30, 3660)]:
+                observe(db, entry, second, ask)
+            assert observe(db, entry, 45, 3610) == "krx_rebound_unverified"
+            assert [i.trigger_price for i in entry.plan.items[1:]] == [4325, 3675]
+    engine.dispose()
