@@ -1570,7 +1570,8 @@ def test_runtime_status_reports_disabled_openclaw_without_disabling_agent_gates(
     })
     app, engine = build_test_app(settings=settings)
     try:
-        agent = TestClient(app).get("/runtime/status").json()["exec_agent"]
+        status = TestClient(app).get("/runtime/status").json()
+        agent = status["exec_agent"]
         assert settings.exec_agent_enabled is True
         assert agent["status"] == "disabled"
         assert agent["enabled"] is False
@@ -1579,6 +1580,8 @@ def test_runtime_status_reports_disabled_openclaw_without_disabling_agent_gates(
         assert agent["trigger_time"] == {"configured": True, "effective": False}
         assert agent["watch_sizing"] == {"configured": True, "effective": False}
         assert agent["reason_codes"] == ["openclaw_transport_disabled"]
+        sizing = status["liveness"]["autonomous"]["watch_exec_agent_sizing"]
+        assert sizing["disabled_reason"] == "openclaw_transport_disabled"
     finally:
         engine.dispose()
 

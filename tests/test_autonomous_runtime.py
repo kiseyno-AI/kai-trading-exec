@@ -217,7 +217,9 @@ def test_disabled_openclaw_does_not_schedule_or_run_legacy_watch_sizing() -> Non
         session_factory=None,  # type: ignore[arg-type]
         broker_adapter_factory=lambda settings: None,  # type: ignore[arg-type,return-value]
     )
-    assert coordinator.snapshot()["watch_exec_agent_sizing"]["status"] == "disabled"
+    worker = coordinator.snapshot()["watch_exec_agent_sizing"]
+    assert worker["status"] == "disabled"
+    assert worker["disabled_reason"] == "openclaw_transport_disabled"
     result = autonomous_runtime.run_due_watch_exec_agent_sizing(
         settings=settings, now=datetime(2026, 9, 22, 0, 1, tzinfo=UTC)
     )

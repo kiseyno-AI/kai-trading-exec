@@ -244,17 +244,18 @@ def trigger_time_decision_geometry_error(
 
 
 def trigger_time_exec_agent_enabled(*, settings: Settings, item: ExecutionPlanItem) -> bool:
+    """Route legacy triggers through their gate, including transport-off delays."""
     from app.services.core_quantity import core_owned_entry_family
 
-    if core_owned_entry_family(item):
+    if core_owned_entry_family(item) or deterministic_emergency_stop_required(item):
         return False
+    if not settings.openclaw_transport_enabled:
+        return item.side in {"buy", "sell"}
     if not getattr(settings, "exec_agent_enabled", False):
         return False
     if not getattr(settings, "exec_agent_trigger_time_enabled", True):
         return False
     if item.side == "sell" and not getattr(settings, "exec_agent_trigger_time_sell_enabled", True):
-        return False
-    if deterministic_emergency_stop_required(item):
         return False
     return item.side in {"buy", "sell"}
 

@@ -626,6 +626,9 @@ class AutonomousRuntimeCoordinator:
     def snapshot(self) -> dict[str, object]:
         krx_calendar = self._krx_calendar_snapshot()
         with self._lock:
+            watch_sizing = self._watch_exec_agent_sizing_state.snapshot()
+            if not self.settings.openclaw_transport_enabled:
+                watch_sizing["disabled_reason"] = "openclaw_transport_disabled"
             workset = self._monitoring_runtime_snapshot
             runtime_snapshot = None
             if workset is not None:
@@ -649,7 +652,7 @@ class AutonomousRuntimeCoordinator:
                     "price_source": self._monitoring_price_source_state.snapshot(),
                     "runtime_snapshot": runtime_snapshot,
                 },
-                "watch_exec_agent_sizing": self._watch_exec_agent_sizing_state.snapshot(),
+                "watch_exec_agent_sizing": watch_sizing,
                 "nxt_eligible_sync": self._nxt_eligible_sync_state.snapshot(),
                 "krx_calendar": krx_calendar,
             }

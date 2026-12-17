@@ -48,7 +48,9 @@ Current foundation response includes:
     `exec_agent.reason_codes` can include `exec_agent_disabled` and
     `openclaw_transport_disabled`. Disabling the transport keeps legacy
     triggers requiring approval on hold. Core quantities and deterministic
-    protective exits use their existing checks.
+    protective exits use their existing checks. When the transport is off,
+    `liveness.autonomous.watch_exec_agent_sizing.disabled_reason` also reports
+    `openclaw_transport_disabled`.
 - `core_quantity_account`: `as_of` UTC, `account_submission_uncertain`,
   `account_local_unacknowledged_buy_notional_krw`, and `limits`
   (`max_symbol_budget_krw`, `max_total_budget_krw`, `risk_fraction`,

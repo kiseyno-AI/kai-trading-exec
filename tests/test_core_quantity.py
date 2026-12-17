@@ -161,6 +161,7 @@ def test_core_owned_short_term_intake_and_protective_exits_never_call_agents(mon
         assert response.status_code == 201, response.json()
         with app.state.db_session_factory() as db:
             entries = db.scalars(select(ExecutionPlanItem)).all()
+            assert {item.intent for item in entries} == {'next_open_buy', 'stop_sell', 'target_sell'}
             assert all(not trigger_time_exec_agent.trigger_time_exec_agent_enabled(settings=app.state.settings, item=item) for item in entries)
     engine.dispose()
 
