@@ -1,6 +1,6 @@
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
@@ -38,7 +38,7 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
              settings_overrides=None, market_context=None, risk_overrides=None, cap_audits=None,
              stock_baseline=None, stock_history=None, price_cycles=None,
              decision_agent_name='signal-decider', sector_loads=None,
-             market_snapshot=None, core_fetches=None, watch_symbols=None, protective_sell=False):
+             market_snapshot=None, core_fetches=None, watch_symbols=None, protective_sell=False, crosses=None):
     settings = Settings(**{
         "database_url": f"sqlite:///{tmp_path / 'monitor.db'}", "runtime_mode": "live",
         "automation_enabled": True, "watch_buy_liquidity_policy": policy,
@@ -206,6 +206,10 @@ def _monitor(monkeypatch, tmp_path, *, quantity=10, turnover="50000000", tier=No
                 })
                 assert response.status_code == 200, response.json()
                 results.append(response.json())
+                if crosses is not None:
+                    with app.state.db_session_factory() as db:
+                        item = db.scalars(select(ExecutionPlanItem)).one()
+                        crosses.append(item.risk_context["watch_buy_trigger_cross"])
             readback = client.get("/execution-plans").json()
             if cap_audits is not None:
                 with app.state.db_session_factory() as db:
@@ -348,6 +352,61 @@ def test_final_liquidity_rejection_keeps_monitoring_with_cooldown(monkeypatch, t
     assert results[2]["items"][0]["block_reason"] == reason
     assert len(final_calls) == 2
     assert all(result["submitted_order_count"] == 0 for result in results)
+
+
+def test_pre_dispatch_failure_needs_a_new_qualifying_quote(monkeypatch, tmp_path):
+    crosses = []
+    cutoff = NOW.astimezone(timezone(timedelta(hours=9))).isoformat()
+    results, final_calls, _ = _monitor(
+        monkeypatch, tmp_path, final_reason="account_drawdown_snapshot_unavailable", crosses=crosses,
+        risk_overrides={"chase_limit_price": "102", "watch_buy_trigger_cross": {
+            "direction": "at_or_below", "observed_at": NOW.isoformat(),
+            "retry_requires_quote_after": cutoff,
+        }},
+        price_cycles=[{
+            "seconds": seconds, "ask": ask,
+            "market_context": _core_live_breadth_context(
+                up_count=650, down_count=250, observed_at=NOW + timedelta(seconds=seconds),
+            ),
+        } for seconds, ask in [(0, "100"), (4, "101"), (5, "100"), (6, "100")]],
+    )
+    assert all(result["items"][0]["outcome"] == "waiting" for result in results[:2])
+    assert [cross["retry_requires_quote_after"] for cross in crosses[:2]] == [cutoff, cutoff]
+    assert crosses[2]["observed_at"] == (NOW + timedelta(seconds=5)).isoformat()
+    assert all("retry_requires_quote_after" not in cross for cross in crosses[2:])
+    assert results[2]["items"][0]["block_reason"] == "account_drawdown_snapshot_unavailable"
+    assert results[3]["items"][0]["block_reason"] == "retry_cooldown"
+    assert len(final_calls) == 1
+
+
+def test_core_stop_holds_entries_without_account_reads_until_a_fresh_recovery(monkeypatch, tmp_path):
+    reads = []
+    original = monitoring._load_watch_buy_account_snapshot
+
+    def read_snapshot(**kwargs):
+        reads.append(core_quantity.utc_now())
+        return original(**kwargs)
+
+    monkeypatch.setattr(monitoring, "_load_watch_buy_account_snapshot", read_snapshot)
+    crosses = []
+    results, final_calls, _ = _monitor(
+        monkeypatch, tmp_path, crosses=crosses,
+        risk_overrides={"stop_price": "80"}, price_overrides={"day_low": "93.9"},
+        price_cycles=[{
+            "seconds": seconds, "ask": ask, "bid": bid, "price": "100",
+            "market_context": _core_live_breadth_context(
+                up_count=650, down_count=250, observed_at=NOW + timedelta(seconds=seconds),
+            ),
+        } for seconds, ask, bid in [
+            (0, "94", "93.9"), (1, "95", "94.9"), (1, "100", "99.9"), (2, "100", "99.9"),
+        ]],
+    )
+    assert [row["items"][0]["block_reason"] for row in results[:2]] == ["live_buy_stop_geometry_invalid"] * 2
+    assert all(row["items"][0]["status"] == "watch_buy_triggered_blocked" for row in results[:2])
+    assert results[2]["items"][0]["outcome"] == "waiting"
+    assert crosses[2]["retry_requires_quote_after"] == (NOW + timedelta(seconds=1)).isoformat()
+    assert "retry_requires_quote_after" not in crosses[3]
+    assert len(final_calls) == 1 and reads == [NOW + timedelta(seconds=2)]
 
 
 def test_new_policy_does_not_accept_untrusted_executable_quotes(monkeypatch, tmp_path):

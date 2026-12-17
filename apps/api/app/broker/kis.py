@@ -566,7 +566,11 @@ class KisBrokerAdapter(BrokerAdapter):
             "SLL_TYPE": "01" if request.side == "sell" else "",
             "CNDT_PRIC": "",
         }
-        hashkey = self._issue_hashkey(access_token, request_payload)
+        # KIS makes the hashkey optional. Skip the extra POST only for new domestic stock buys.
+        hashkey = (
+            None if request.side == "buy" and request.asset_class == "stock"
+            else self._issue_hashkey(access_token, request_payload)
+        )
         headers = self.build_headers(
             access_token,
             transaction_id=tr_id,

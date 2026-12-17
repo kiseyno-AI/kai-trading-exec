@@ -16,6 +16,8 @@ from app.broker.base import (
     BrokerConfig,
     BrokerErrorClassification,
     BrokerLiveMarketContext,
+    BrokerOrderPlacementRequest,
+    NormalizedBrokerOrderStatus,
 )
 from app.broker.kis import KisBrokerAdapter
 from app.core.config import Settings
@@ -38,7 +40,7 @@ PRICE = Decimal("5650")
 def _place(tmp_path, monkeypatch, *, policy="order_relative_v1", quantity=24, minute_age=60, quote_age=0,
            cumulative="31339855", recent="3114390", evidence="valid", target="6200", ask=PRICE,
            pending_quantity=0, invalid_usage=False, explicit_gate=False, cost_bps=None, clock=None, before_call=None,
-           drawdown=False):
+           drawdown=False, pullback=False):
     clock_at = lambda: clock["now"] if clock is not None else NOW
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'relative-liquidity.db'}", runtime_mode="live",
@@ -121,6 +123,9 @@ def _place(tmp_path, monkeypatch, *, policy="order_relative_v1", quantity=24, mi
             row.update(core_item_key=entry_key, source_plan_item_id=entry_key, intent="intraday_watch_buy",
                        trigger_price="5600", limit_price="5650")
             row["risk_context"].update(chase_limit_price="5700", trigger_direction="at_or_above")
+            if pullback:
+                row["trigger_price"] = "5650"
+                row["risk_context"]["trigger_direction"] = "at_or_below"
             if explicit_gate:
                 context = _structured_dynamic_gate_context(observed_at=NOW - timedelta(hours=12))
                 gate = context["delegated_gates"][0]
@@ -144,6 +149,9 @@ def _place(tmp_path, monkeypatch, *, policy="order_relative_v1", quantity=24, mi
             action="allow", source_observed_at=NOW, evaluated_at=NOW, market_date=NOW.date(),
         ), now=NOW)
         item = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+        item.risk_context = {**item.risk_context, "watch_buy_trigger_cross": {
+            "direction": "at_or_above", "observed_at": NOW.isoformat(),
+        }}
         broker_orders.set_plan_item_status(db=db, plan_item=item, status="watch_buy_triggered",
                                           source="monitoring:intraday_target_stop_monitor", reason="test trigger")
         if pending_quantity:
@@ -396,11 +404,15 @@ def test_existing_quote_price_cost_and_explicit_gate_authority_remain_enforced(t
     engine.dispose()
 
 
-def _throttle_watch_account(*, app, adapter, command, **_):
+def _core_watch_command(*, app, adapter, command, **_):
     command.idempotency_key = f"monitoring:watch_buy:{command.execution_plan_item_id}:core:1"
     command.metadata["monitoring_worker"] = "intraday_target_stop_monitor"
     app.state.relative_liquidity_command = command.model_copy(deep=True)
     adapter.account_snapshot = replace(adapter.account_snapshot, unrealized_pnl=Decimal("0"))
+
+
+def _throttle_watch_account(*, adapter, **fixture):
+    _core_watch_command(adapter=adapter, **fixture)
     adapter.account_snapshot_error = BrokerAdapterError(
         "private", code="EGW00215", classification=BrokerErrorClassification.TRANSIENT,
     )
@@ -421,14 +433,147 @@ def _fresh_watch_touch(app, adapter, clock):
         )
 
 
-@pytest.mark.parametrize("ledger", [True, False])
-def test_core_watch_rechecks_throttled_account_on_each_fresh_touch(tmp_path, monkeypatch, ledger):
-    def setup(**fixture):
-        _throttle_watch_account(**fixture)
-        if not ledger:
-            fixture["adapter"].account_snapshot_error = BrokerAdapterError(
-                "admission unavailable", classification=BrokerErrorClassification.RATE_LIMIT,
+@pytest.mark.parametrize(("exchange", "side", "endpoint"), [
+    ("KRX", "buy", "order-cash"), ("NXT", "buy", "order-cash"),
+    ("KRX", "sell", "order-cash"), ("NASD", "buy", "order"), ("NASD", "sell", "order"),
+])
+def test_only_new_domestic_cash_buys_skip_the_optional_hashkey(exchange, side, endpoint):
+    http = RecordingHttpClient({
+        "HASH": "sample-hash", "rt_cd": "0", "output": {"ODNO": "test-ack", "ORD_TMD": "100001"},
+    })
+    adapter = KisBrokerAdapter(settings=Settings(
+        runtime_mode="live", kis_app_key="key", kis_app_secret="secret", kis_account_number="12345678",
+        kis_use_hashkey=True, kis_us_preflight_buying_power_enabled=False,
+    ), http_client=http)
+    domestic = exchange != "NASD"
+    adapter.place_order("token", BrokerOrderPlacementRequest(
+        symbol="005930" if domestic else "AAPL", exchange=exchange, side=side, quantity=1,
+        asset_class="stock" if domestic else "us_equity", idempotency_key="one-order",
+        order_type="limit", limit_price=PRICE, time_in_force="day",
+    ))
+    paths = [call["url"].split("/")[-1] for call in http.calls]
+    if domestic and side == "buy":
+        assert paths == [endpoint]
+        assert "hashkey" not in http.calls[0]["headers"]
+        assert http.calls[0]["headers"]["tr_id"] == "TTTC0012U"
+    else:
+        assert paths == ["hashkey", endpoint]
+        assert http.calls[-1]["headers"]["hashkey"] == "sample-hash"
+        assert http.calls[0]["payload"] == http.calls[1]["payload"]
+
+
+def test_account_read_failure_keeps_core_watch_without_reserving_or_replaying(tmp_path, monkeypatch):
+    clock = {"now": NOW}
+    app, engine, adapter, _, first = _place(
+        tmp_path, monkeypatch, clock=clock, drawdown=True, before_call=_throttle_watch_account,
+    )
+    assert not adapter.order_calls
+    assert first.status_code == 409 and first.payload["block_reason"] == "account_drawdown_snapshot_unavailable"
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert order.status == "rejected" and order.last_error_retryable
+        assert order.request_metadata["runtime_safety_fence"]["broker_call_started"] is False
+        wire = broker_orders.serialize_broker_order(order)
+        assert wire["broker_name"] == wire["venue"] == "kis" and wire["asset_class"] == "stock"
+        assert wire["source_identity"]["source_plan_item_id"] == "core-plan-1:intraday_watch_buy"
+        assert all(wire[key] is None for key in ("broker_order_id", "submitted_at", "last_broker_sync_at"))
+        assert wire["request_metadata"]["runtime_safety_fence"]["block_reason"] == "account_drawdown_snapshot_unavailable"
+        assert order.plan_item.status == "watch_buy_triggered_blocked"
+        assert order.plan_item.risk_context["watch_buy_trigger_cross"]["retry_requires_quote_after"] == NOW.isoformat()
+        state = core_quantity.core_quantity_state(db=db, item=order.plan_item)
+        assert state["open_quantity"] == 0 and not state["submission_uncertain"]
+        blocked = next(e for e in order.events if e.event_type == "submission_blocked")
+        assert blocked.payload["broker_call_started"] is False
+        assert "private" not in json.dumps(blocked.payload)
+
+    adapter.account_snapshot_error = None
+    new_price = PRICE - Decimal(5)
+    app.state.relative_liquidity_command.limit_price = new_price
+    context = adapter.get_live_market_context
+    monkeypatch.setattr(adapter, "get_live_market_context", lambda *args, **kwargs: replace(
+        context(*args, **kwargs), ask=new_price, bid=new_price - Decimal(5),
+    ))
+    recovered = _fresh_watch_touch(app, adapter, clock)
+    assert recovered.status_code == 201, recovered.payload
+    assert len(adapter.order_calls) == 1
+    assert adapter.order_calls[0].limit_price == new_price
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert order.status == "submitted"
+    engine.dispose()
+
+
+def test_final_stop_holds_the_watch_even_when_the_quote_drops_after_sizing(tmp_path, monkeypatch):
+    clock = {"now": NOW}
+    app, engine, adapter, _, first = _place(
+        tmp_path, monkeypatch, ask=Decimal(5500), pullback=True, clock=clock, before_call=_core_watch_command,
+    )
+    assert first.status_code == 409 and first.payload["block_reason"] == "live_buy_stop_geometry_invalid"
+    assert not adapter.order_calls
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert order.plan_item.status == "watch_buy_triggered_blocked"
+        assert order.request_metadata["runtime_safety_fence"]["broker_call_started"] is False
+        assert order.plan_item.risk_context["watch_buy_trigger_cross"]["retry_requires_quote_after"] == NOW.isoformat()
+    context = adapter.get_live_market_context
+    monkeypatch.setattr(adapter, "get_live_market_context", lambda *args, **kwargs: replace(
+        context(*args, **kwargs), ask=PRICE, bid=PRICE - Decimal(5),
+    ))
+    recovered = _fresh_watch_touch(app, adapter, clock)
+    assert recovered.status_code == 201, recovered.payload
+    assert len(adapter.order_calls) == 1
+    engine.dispose()
+
+
+@pytest.mark.parametrize("failure", ["cash_rejected", "cash_unknown"])
+def test_cash_post_errors_are_never_replayed(tmp_path, monkeypatch, failure):
+    calls = []
+
+    def cash_error(app, adapter, command, **_):
+        _core_watch_command(app=app, adapter=adapter, command=command)
+        http = RecordingHttpClient({})
+        sender = KisBrokerAdapter(settings=app.state.settings, http_client=http)
+
+        def send(**kwargs):
+            calls.append(kwargs["url"].split("/")[-1])
+            assert "hashkey" not in kwargs["headers"]
+            if failure == "cash_unknown":
+                raise TimeoutError
+            raise BrokerAdapterError(
+                "rejected", code="EGW00318", response_payload={"rt_cd": "1", "msg_cd": "EGW00318"},
+                normalized_status=NormalizedBrokerOrderStatus.REJECTED,
             )
+
+        monkeypatch.setattr(http, "post_json", send)
+        monkeypatch.setattr(adapter, "place_order", sender.place_order)
+
+    app, engine, adapter, _, first = _place(tmp_path, monkeypatch, before_call=cash_error)
+    assert calls == ["order-cash"]
+    assert not first.payload.get("block_reason")
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert order.status == ("manual_review_required" if failure == "cash_unknown" else "rejected")
+        assert not order.request_metadata.get("runtime_safety_fence")
+        duplicate = broker_orders.place_broker_order(
+            settings=app.state.settings, db=db, adapter=adapter, command=app.state.relative_liquidity_command,
+            request_source="monitoring:intraday_target_stop_monitor", now=NOW,
+        )
+        assert duplicate.payload.get("duplicate") is True
+    assert calls == ["order-cash"]
+    engine.dispose()
+
+
+@pytest.mark.parametrize("failure", [
+    BrokerAdapterError("ledger", code="EGW00215", classification=BrokerErrorClassification.TRANSIENT),
+    BrokerAdapterError("admission unavailable", classification=BrokerErrorClassification.RATE_LIMIT),
+    BrokerAdapterError("connection failed", classification=BrokerErrorClassification.NETWORK),
+    BrokerAdapterError("temporary", classification=BrokerErrorClassification.TRANSIENT),
+    TimeoutError(),
+])
+def test_core_watch_rechecks_transient_account_read_on_each_fresh_touch(tmp_path, monkeypatch, failure):
+    def setup(**fixture):
+        _core_watch_command(**fixture)
+        fixture["adapter"].account_snapshot_error = failure
 
     clock = {"now": NOW}
     app, engine, adapter, _, first = _place(
@@ -454,7 +599,44 @@ def test_core_watch_rechecks_throttled_account_on_each_fresh_touch(tmp_path, mon
     engine.dispose()
 
 
-@pytest.mark.parametrize("case", ["loss", "other_rejection", "broker_id", "uncertain"])
+@pytest.mark.parametrize(("error", "reason"), [
+    (BrokerAdapterError("ledger", code="EGW00215", classification=BrokerErrorClassification.TRANSIENT),
+     "kis_ledger_rate_limited"),
+    (BrokerAdapterError("limit", classification=BrokerErrorClassification.RATE_LIMIT),
+     "kis_account_snapshot_rate_limited"),
+    (BrokerAdapterError("network", classification=BrokerErrorClassification.NETWORK),
+     "kis_account_snapshot_transient"),
+])
+def test_final_account_fence_is_before_dispatch(tmp_path, monkeypatch, error, reason):
+    evaluate = broker_orders._evaluate_final_account_drawdown_boundary
+    attempts = []
+
+    def final_read(**kwargs):
+        attempts.append(kwargs["command"].idempotency_key)
+        if len(attempts) == 1:
+            kwargs.update(snapshot=None, snapshot_error=broker_orders._kis_account_snapshot_error(error))
+        return evaluate(**kwargs)
+
+    monkeypatch.setattr(broker_orders, "_evaluate_final_account_drawdown_boundary", final_read)
+    clock = {"now": NOW}
+    app, engine, adapter, _, blocked = _place(
+        tmp_path, monkeypatch, clock=clock, drawdown=True, before_call=_core_watch_command,
+    )
+    assert blocked.status_code == 409 and not adapter.order_calls
+    assert blocked.payload["block_reason"] == "account_drawdown_snapshot_unavailable"
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert reason in order.last_error_message
+        assert order.request_metadata["runtime_safety_fence"]["broker_call_started"] is False
+        assert order.plan_item.risk_context["watch_buy_trigger_cross"]["retry_requires_quote_after"] == NOW.isoformat()
+        assert {"submit_requested", "submission_blocked"} <= {event.event_type for event in order.events}
+    assert _fresh_watch_touch(app, adapter, clock).status_code == 201
+    assert len(adapter.order_calls) == 1
+    assert attempts == [app.state.relative_liquidity_command.idempotency_key] * 2
+    engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["loss", "other_rejection", "broker_id", "uncertain", "dispatch", "source", "fills"])
 def test_core_watch_does_not_reuse_non_throttle_or_possible_submission(tmp_path, monkeypatch, case):
     def setup(**fixture):
         _throttle_watch_account(**fixture)
@@ -480,6 +662,15 @@ def test_core_watch_does_not_reuse_non_throttle_or_possible_submission(tmp_path,
         order = db.scalars(select(BrokerOrder)).one()
         if case == "broker_id":
             order.broker_order_id = "broker-accepted"
+        elif case == "source":
+            order.request_metadata = {**order.request_metadata, "source": "operator"}
+        elif case == "dispatch":
+            metadata = order.request_metadata
+            order.request_metadata = {**metadata, "runtime_safety_fence": {
+                **metadata["runtime_safety_fence"], "broker_call_started": True,
+            }}
+        elif case == "fills":
+            order.fills.append(ExecutionFill(symbol=order.symbol, side="buy", quantity=1, price=PRICE, filled_at=NOW))
         elif case == "uncertain":
             order.status = "manual_review_required"
             order.last_error_code = "submit_outcome_unknown"
