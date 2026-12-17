@@ -71,6 +71,7 @@ class AccountDrawdownDecision:
     sells_risk_reduction_allowed: bool
     summary: dict[str, object]
     payload: dict[str, object]
+    ledger_read_throttled: bool = False
 
 
 @dataclass(frozen=True)
@@ -1179,6 +1180,7 @@ def account_drawdown_uncertain_decision(
     order_idempotency_key: str,
     execution_plan_item_id: str | None,
     reason: str,
+    ledger_read_throttled: bool = False,
     now: datetime | None = None,
 ) -> AccountDrawdownDecision:
     observed_at = now or datetime.now(UTC)
@@ -1195,6 +1197,7 @@ def account_drawdown_uncertain_decision(
     }
     return AccountDrawdownDecision(
         allowed=False,
+        ledger_read_throttled=ledger_read_throttled,
         gate_name="account_drawdown_snapshot_unavailable",
         reason=reason,
         current_metric=None,

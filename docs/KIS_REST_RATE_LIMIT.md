@@ -15,6 +15,14 @@ Only a domestic balance or open-orders GET with an unambiguous HTTP 500
 `EGW00215`, no Retry-After header, a configured GET retry and the shared
 limiter can retry that rejection. The single recheck uses the remaining
 original budget. Without a shared limiter this retry is disabled.
+
+If account admission is still throttled before a live KRX Core watch has
+created a broker submission, the decision stays blocked. The next fresh
+trigger can re-enter the existing safety checks with the same plan,
+quantity revision, account scope and monitoring key. The retry requires
+explicit evidence that no order call started. It does not release an actual
+drawdown latch or reuse an uncertain submission.
+
 Quotes, token calls and order POSTs preserve the ledger timestamp without
 waiting on it. Pagination and read retries must obtain fresh grants.
 

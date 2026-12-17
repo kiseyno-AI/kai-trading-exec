@@ -284,6 +284,7 @@ RETRYABLE_WATCH_BUY_APPROVAL_REASONS = frozenset(
     {
         "core_quantity_exhausted",
         "account_snapshot_unavailable",
+        "account_drawdown_snapshot_unavailable",
         "exec_agent_sizing_pending",
         "invalid_stop_distance",
         "krx_calendar_unavailable",
