@@ -137,6 +137,22 @@ lineage fails closed instead of borrowing another family's position. Signal
 entries have no implicit time exit, while short-term entries are capped at three
 inclusive holding sessions (the fill session is session one).
 
+Before submission Exec stores the original command and any final price bind.
+Broker acknowledgments cannot replace those commands. Reconciliation keeps
+local strategy metadata, decision lineage, trusted origin and account scopes
+even when missing or malformed. Transport fields cannot supply new ownership.
+A Core-sized KRX position with one fully filled buy, no prior flat boundary
+and no competing fills can prove quantity for stop and target protection even when only the
+observation time is known. The broker order, cumulative amounts, route,
+reconciled holding and original family must agree. For older rows missing the
+original command, both local submission events must corroborate the family.
+A balance refresh may follow the quote, but must be confirmed by evaluation
+time. Any intervening fill invalidates this proof. No clock grace is allowed.
+This evidence grants no entry authority, exact FIFO chronology, or timed exit.
+When a holding limit applies, the stop monitor records why the time exit is
+deferred until execution time is proven.
+Broker holdings, open orders and sell reservations are still checked at dispatch.
+
 The optional `krx_us_rebound` rule lane uses a separate typed v4 origin with
 real run/evaluation/input identifiers and null agent provenance. It yields to
 potential original-lane entries and owned holdings, preserves session ownership

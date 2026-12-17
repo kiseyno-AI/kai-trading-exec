@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from collections.abc import Iterable
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session, load_only, undefer
 
 from app.broker.base import (
@@ -2336,13 +2336,8 @@ def _exposures_payload(
     )
 
 
-def _load_stop_metadata(
-    *,
-    settings: Settings,
-    db: Session,
-    position_scope: PortfolioPositionScope | None,
-) -> tuple[dict[str, list[StopFamilyRiskMetadata]], dict[str, object]]:
-    items = db.scalars(
+def _active_stop_items(settings: Settings) -> Select[tuple[ExecutionPlanItem]]:
+    return (
         select(ExecutionPlanItem)
         .join(ExecutionPlanItem.plan)
         .where(
@@ -2351,7 +2346,28 @@ def _load_stop_metadata(
             ExecutionPlanItem.status.in_(ACTIVE_MONITORING_STATUSES),
         )
         .order_by(ExecutionPlanItem.updated_at.desc())
-    ).all()
+    )
+
+
+def _load_stop_metadata(
+    *,
+    settings: Settings,
+    db: Session,
+    position_scope: PortfolioPositionScope | None,
+) -> tuple[dict[str, list[StopFamilyRiskMetadata]], dict[str, object]]:
+    return _stop_metadata_from_items(
+        settings=settings,
+        position_scope=position_scope,
+        items=db.scalars(_active_stop_items(settings)).all(),
+    )
+
+
+def _stop_metadata_from_items(
+    *,
+    settings: Settings,
+    position_scope: PortfolioPositionScope | None,
+    items: Iterable[ExecutionPlanItem],
+) -> tuple[dict[str, list[StopFamilyRiskMetadata]], dict[str, object]]:
     eligible_by_symbol: dict[str, list[ExecutionPlanItem]] = {}
     missing_or_invalid_scope_count = 0
     other_route_count = 0

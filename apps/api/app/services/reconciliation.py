@@ -5426,26 +5426,26 @@ def _merge_reconcile_request_metadata(
     incoming: dict[str, Any],
 ) -> dict[str, Any]:
     merged = dict(incoming)
-    # Broker reconciliation is never a decision-authority source. An incoming
-    # value cannot create lineage for an order that did not capture it before
-    # submission.
-    merged.pop("decision_lineage", None)
-    if not isinstance(existing, dict):
-        return merged
-    for key in ("source", "metadata", "route", "time_in_force"):
-        if key in existing and key not in merged:
-            merged[key] = _json_safe_value(existing[key])
-    for key in ("exchange", "execution_scope"):
-        if key in existing:
-            merged[key] = _json_safe_value(existing[key])
-    if "decision_lineage" in existing:
-        # Reconciliation metadata is broker transport evidence, not authority to
-        # rewrite the immutable decision snapshot captured before submission.
-        # Preserve even malformed/partial historical values so a retry cannot
-        # silently heal them and fail open into mutable plan attribution.
-        merged["decision_lineage"] = _json_safe_value(
-            existing["decision_lineage"]
-        )
+    local = existing if isinstance(existing, dict) else {}
+    # Exit attribution requires matching routed and original strategy families.
+    # A poll must preserve both snapshots, including absent or malformed local
+    # evidence, so it cannot invent ownership or silently repair a mismatch.
+    for key in (
+        "original_command",
+        "final_broker_command",
+        "metadata",
+        "decision_lineage",
+        "trusted_order_origin",
+        "execution_scope",
+        "broker_account_scope",
+    ):
+        if key in local:
+            merged[key] = _json_safe_value(local[key])
+        else:
+            merged.pop(key, None)
+    for key in ("source", "route", "time_in_force", "exchange"):
+        if key in local:
+            merged[key] = _json_safe_value(local[key])
     return merged
 
 

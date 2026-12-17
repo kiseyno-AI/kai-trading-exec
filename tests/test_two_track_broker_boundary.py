@@ -7143,3 +7143,284 @@ def test_short_term_crosscheck_is_audit_only_for_signal_watch_buy(tmp_path) -> N
     assert item.status == original_status
     assert item.quantity_policy == original_quantity_policy
     assert item.risk_context["short_term_decider_crosscheck"]["action"] == "reject"
+
+
+def _bounded_krx_position(session, settings, intent):
+    observed = (datetime.now(UTC) - timedelta(days=1)).replace(hour=2, minute=0)
+    buy = _family_item(
+        settings=settings, item_id="bounded-buy", index=0, side="buy",
+        intent="intraday_watch_buy", lane="signal-decider", family="entry",
+    )
+    buy.quantity_policy = {**buy.quantity_policy, "type": "core_sized", "target_quantity": 5}
+    sell = _family_item(
+        settings=settings, item_id="price-exit", index=1, side="sell", intent=intent,
+        lane="signal-decider", family="entry",
+        trigger_price=Decimal("120" if intent == "target_sell" else "90"),
+    )
+    position = _held_position(settings=settings, quantity=5)
+    position.updated_from = "reconciliation"
+    plan = ExecutionPlan(
+        external_plan_id="bounded-krx", source="kai-trading-core",
+        market_date=observed.astimezone(ZoneInfo("Asia/Seoul")).date(),
+        mode=settings.runtime_mode, status="accepted", items=[buy, sell],
+    )
+    session.add_all([position, plan])
+    session.flush()
+    order = _persist_exact_family_buy_fill(
+        settings=settings, session=session, item=buy, exchange="KRX", quantity=5,
+        price=Decimal("100"), filled_at=observed, suffix="bounded",
+    )
+    order.submitted_at = observed - timedelta(milliseconds=50)
+    order.last_broker_sync_at = observed
+    order.raw_broker_payload = {"order": {
+        "odno": order.broker_order_id, "ord_dt": plan.market_date.strftime("%Y%m%d"),
+        "pdno": buy.symbol, "sll_buy_dvsn_cd": "02", "excg_id_dvsn_cd": "KRX",
+        "ord_qty": "5", "tot_ccld_qty": "5", "tot_ccld_amt": "500",
+        "rmn_qty": "0", "rjct_qty": "0",
+    }}
+    session.flush()
+    fill = order.fills[0]
+    fill.quote_notional = Decimal("500")
+    fill.settlement_currency = "KRW"
+    fill.payload = {
+        "fill_time_precision": "observed_upper_bound",
+        "fill_time_source": "reconciliation_observed_at",
+        "price_derivation": "cumulative_notional_delta",
+        "previous_quantity": 0, "cumulative_quantity": 5, "quantity": 5,
+        "cumulative_quote_notional": "500", "cumulative_average_fill_price": "100",
+        "symbol": order.symbol, "side": "buy",
+    }
+    # Old reconcile results dropped original_command. The submit event is immutable.
+    order.request_metadata = {k: v for k, v in order.request_metadata.items() if k != "original_command"}
+    for kind in ("submit_requested", "submission_price_cap_bound"):
+        session.add(BrokerOrderEvent(
+            broker_order_pk=order.id, event_type=kind, event_source="submission",
+            observed_at=order.submitted_at, request_payload={
+                "metadata": order.request_metadata["metadata"], "execution_plan_item_id": buy.id,
+                "idempotency_key": order.idempotency_key, "symbol": buy.symbol, "side": "buy",
+                "provider": "kis", "venue": "kis", "exchange": "KRX", "asset_class": "stock",
+                "quantity": 5, "order_type": "limit",
+                "limit_price": "105" if kind == "submit_requested" else "100",
+            },
+        ))
+    session.commit()
+    return position, order, sell
+
+
+@pytest.mark.parametrize("intent", ["stop_sell", "target_sell"])
+def test_single_completed_krx_buy_supports_price_exit_without_exact_clock(tmp_path, intent):
+    settings = _settings(tmp_path, "bounded-krx.db")
+    adapter = _adapter(holdings=[BrokerAccountHolding(
+        symbol="005930", quantity=5, sellable_quantity=5, average_price=Decimal("100"),
+    )])
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    _resume(app)
+    with app.state.db_session_factory() as db:
+        position, order, sell = _bounded_krx_position(db, settings, intent)
+        if intent == "target_sell":
+            # Newly reconciled orders retain their immutable submit command.
+            order.request_metadata = {
+                **order.request_metadata,
+                "original_command": order.events[0].request_payload,
+            }
+        adapter.order_placement.request_metadata.update({
+            "original_command": {"symbol": "forged"},
+            "final_broker_command": {"symbol": "forged"},
+        })
+        command = _sell_command(sell)
+        _bind_monitoring_authority(sell, command)
+        db.commit()
+        # The cycle timestamps the quote before refreshing the broker balance.
+        now = datetime.now(UTC) - timedelta(minutes=1)
+        assert monitoring_service._normalize_utc(position.last_reconciled_at) > now
+        remaining, _ = monitoring_service._remaining_quantities_by_entry_family(
+            settings=settings, db=db, positions_by_symbol={position.symbol: position},
+            through=now, rearmed_plan_item_ids=set(),
+        )
+        key = monitoring_service._plan_item_family_route_inventory_key(sell)
+        assert key and remaining.get((sell.symbol, *key)) == 5
+        if intent == "stop_sell":
+            from app.services.core_quantity import runtime_core_quantity_account
+
+            risk = runtime_core_quantity_account(db=db, settings=settings, scope_available=True)["portfolio_risk"]
+            assert risk["status"] == "complete"
+            family = risk["positions"][0]["families"][0]
+            assert family["held_quantity"] == 5
+            assert Decimal(family["stop_loss_price"]) == sell.trigger_price
+        # Position evidence is insufficient for a new entry or a time-based exit.
+        assert monitoring_service._post_entry_family_inventories(
+            settings=settings, db=db, symbol=sell.symbol, position_quantity=5, through=now,
+        ) == ([], True)
+        result = broker_orders_service.place_broker_order(
+            settings=settings, db=db, adapter=adapter, command=command, request_source=MONITORING_SOURCE,
+        )
+        assert result.status_code < 300, result.payload
+        assert order.fills[0].payload["fill_time_precision"] == "observed_upper_bound"
+        placed = db.scalar(select(BrokerOrder).where(BrokerOrder.side == "sell"))
+        assert placed.request_metadata["original_command"]["symbol"] == sell.symbol
+        # The paper stub provided no local live quote for a final price bind.
+        assert "final_broker_command" not in placed.request_metadata
+        assert len(adapter.order_calls) == 1
+        assert adapter.order_calls[0].side == "sell" and adapter.order_calls[0].quantity == 5
+    engine.dispose()
+
+
+@pytest.mark.parametrize("conflict", [
+    "wrong_family", "missing_event", "wrong_account", "wrong_submit_price",
+    "unexpected_remainder", "wrong_total", "partial_fill", "wrong_date",
+    "future_reconciliation", "quarantine", "time_exit", "incomplete_reservations",
+])
+def test_bounded_krx_exit_rejects_unproven_ownership_or_reservations(tmp_path, conflict):
+    settings = _settings(tmp_path, "bounded-krx-negative.db")
+    adapter = _adapter(
+        holdings=[BrokerAccountHolding(
+            symbol="005930", quantity=5, sellable_quantity=5, average_price=Decimal("100"),
+        )],
+        open_orders_complete=conflict != "incomplete_reservations",
+    )
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    _resume(app)
+    with app.state.db_session_factory() as db:
+        intent = "max_holding_close_sell" if conflict == "time_exit" else "stop_sell"
+        position, order, sell = _bounded_krx_position(db, settings, intent)
+        if conflict == "wrong_family":
+            order.request_metadata = {**order.request_metadata, "original_command": {"metadata": {}}}
+        elif conflict == "missing_event":
+            db.delete(order.events[0])
+        elif conflict == "wrong_account":
+            position.account_scope = "another-account"
+        elif conflict == "wrong_submit_price":
+            event = next(e for e in order.events if e.event_type == "submit_requested")
+            event.request_payload = {**event.request_payload, "limit_price": "90"}
+        elif conflict in ("unexpected_remainder", "wrong_total", "wrong_date"):
+            row = dict(order.raw_broker_payload["order"])
+            row.update({
+                "unexpected_remainder": {"rmn_qty": "1"},
+                "wrong_total": {"tot_ccld_amt": "501"},
+                "wrong_date": {"ord_dt": "20000101"},
+            }[conflict])
+            order.raw_broker_payload = {"order": row}
+        elif conflict == "partial_fill":
+            fill = order.fills[0]
+            fill.payload = {**fill.payload, "previous_quantity": 1}
+        elif conflict == "future_reconciliation":
+            position.last_reconciled_at = datetime.now(UTC) + timedelta(hours=1)
+        elif conflict == "quarantine":
+            position.raw_payload = {**position.raw_payload, "_position_sync": {"monitoring_eligible": False}}
+        command = _sell_command(sell)
+        _bind_monitoring_authority(sell, command)
+        db.commit()
+        db.expire_all()
+        if conflict not in ("time_exit", "incomplete_reservations"):
+            assert monitoring_service._post_entry_family_inventories(
+                settings=settings, db=db, symbol=sell.symbol, position_quantity=5,
+                through=datetime.now(UTC), exit_position=position,
+            ) == ([], True)
+        result = broker_orders_service.place_broker_order(
+            settings=settings, db=db, adapter=adapter, command=command, request_source=MONITORING_SOURCE,
+        )
+        assert result.status_code >= 400
+        assert adapter.order_calls == []
+    engine.dispose()
+
+
+@pytest.mark.parametrize("timed", [False, True])
+def test_bounded_krx_maintenance_arms_only_price_exits_with_provisional_date(tmp_path, timed):
+    settings = _settings(tmp_path, "bounded-krx-maintenance.db")
+    adapter = _adapter()
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    with app.state.db_session_factory() as db:
+        position, order, stop = _bounded_krx_position(db, settings, "stop_sell")
+        entry = order.plan_item
+        if timed:
+            entry.risk_context = {**entry.risk_context, "max_holding_close_policy": {"sessions": 2}}
+        target = _family_item(
+            settings=settings, item_id="bounded-target", index=2, side="sell", intent="target_sell",
+            lane="signal-decider", family="entry", trigger_price=Decimal("120"),
+        )
+        entry.plan.items.append(target)
+        exits = [stop, target]
+        for item in exits:
+            item.status = f"{item.intent}_pending_config"
+            item.quantity_policy = {**item.quantity_policy, "type": "position_exit_from_entry"}
+        entry.plan.raw_payload = {"items": [
+            {"intent": i.intent, "trigger_price": str(i.trigger_price), "quantity_policy": i.quantity_policy}
+            for i in exits
+        ]}
+        db.commit()
+        for _ in range(2):
+            monitoring_service._maintain_post_entry_exit_monitors(
+                settings=settings, db=db, positions_by_symbol={position.symbol: position},
+                prices={}, triggered_at=datetime.now(UTC), krx_trading_day=lambda day: None,
+            )
+            db.flush()
+            assert [i.status for i in exits] == ["stop_sell_monitoring", "target_sell_monitoring"]
+            assert [i.trigger_price for i in exits] == [Decimal("90"), Decimal("120")]
+            for item in exits:
+                assert item.risk_context["entry_market_date_status"] == "provisional"
+                assert item.risk_context["entry_market_date_precision"] == "upper_bound_or_unknown"
+            assert len(entry.plan.items) == 3
+            deferred = [
+                e for e in stop.risk_context["monitoring_events"]
+                if e["event"] == "post_entry_max_holding_deferred"
+            ]
+            assert len(deferred) == int(timed)
+            if timed:
+                assert deferred[0]["reason"] == "execution_time_unproven"
+            assert not adapter.order_calls
+    engine.dispose()
+
+
+@pytest.mark.parametrize("offset", [0, 10])
+def test_bounded_krx_inventory_rejects_other_fill_at_or_after_quote(tmp_path, offset):
+    settings = _settings(tmp_path, "bounded-krx-intervening.db")
+    app, engine = build_test_app(settings=settings, broker_adapter=_adapter())
+    with app.state.db_session_factory() as db:
+        position, order, sell = _bounded_krx_position(db, settings, "stop_sell")
+        now = datetime.now(UTC)
+        _persist_exact_family_buy_fill(
+            settings=settings, session=db, item=order.plan_item, exchange="KRX",
+            quantity=1, price=Decimal("100"), filled_at=now, suffix="after-quote",
+        )
+        db.flush()
+        assert monitoring_service._post_entry_family_inventories(
+            settings=settings, db=db, symbol=sell.symbol, position_quantity=5,
+            through=now - timedelta(seconds=offset), exit_position=position,
+        ) == ([], True)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("conflict", [None, "average", "notional", "holding"])
+def test_bounded_krx_reloaded_average_keeps_broker_notional_authoritative(tmp_path, conflict):
+    settings = _settings(tmp_path, "bounded-krx-average.db")
+    app, engine = build_test_app(settings=settings, broker_adapter=_adapter())
+    with app.state.db_session_factory() as db:
+        position, order, stop = _bounded_krx_position(db, settings, "stop_sell")
+        fill = order.fills[0]
+        average = Decimal(209900) / 3
+        position.quantity = order.quantity = fill.quantity = 3
+        position.average_price = average if conflict != "holding" else Decimal("69966.6668")
+        fill.price = average
+        order.limit_price = Decimal(70000)
+        fill.quote_notional = Decimal(209900)
+        order.raw_broker_payload = {"order": {
+            **order.raw_broker_payload["order"],
+            "ord_qty": "3", "tot_ccld_qty": "3", "tot_ccld_amt": "209900",
+        }}
+        fill.payload = {
+            **fill.payload, "quantity": 3, "cumulative_quantity": 3,
+            "cumulative_quote_notional": "209901" if conflict == "notional" else "209900",
+            "cumulative_average_fill_price": "69967" if conflict == "average" else str(average),
+        }
+        for event in order.events:
+            event.request_payload = {**event.request_payload, "quantity": 3, "limit_price": "70000"}
+        db.commit()
+        db.expire_all()
+        assert fill.price == Decimal("69966.6667")
+        inventories, linked = monitoring_service._post_entry_family_inventories(
+            settings=settings, db=db, symbol=stop.symbol, position_quantity=3,
+            through=datetime.now(UTC), exit_position=position,
+        )
+        assert linked
+        assert [row.remaining_quantity for row in inventories] == ([3] if conflict is None else [])
+    engine.dispose()

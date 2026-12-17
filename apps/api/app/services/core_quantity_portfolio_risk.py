@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from pydantic import ValidationError
 from sqlalchemy import and_, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, undefer
 
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlan, ExecutionPlanItem, ExecutionPosition, FifoInventoryIsolation
 from app.services.broker_order_state import CAPITAL_RESERVING_ORDER_STATUSES
@@ -15,8 +15,8 @@ from app.services.execution_jobs import (
     BROKER_ORDER_RETRY_JOB_TYPE, CLAIMABLE_PLAN_ITEM_STATUSES_BY_JOB_TYPE, NEXT_OPEN_BUY_JOB_TYPE,
 )
 from app.services.portfolio_risk import (
-    ACTIVE_MONITORING_STATUSES, STOP_MONITOR_INTENTS, PortfolioPositionScope,
-    _load_positions, _load_stop_metadata, _plan_item_position_scope_classification,
+    PortfolioPositionScope, _active_stop_items, _load_positions,
+    _plan_item_position_scope_classification, _stop_metadata_from_items,
 )
 from app.services.position_identity import PositionIdentityConflictError, build_position_identity
 from app.services.runtime_transitions import LIVE_WATCH_ENTRY_STATUSES
@@ -87,11 +87,15 @@ def _positions(*, settings, db, scope, now):
     _bounded(db, select(FifoInventoryIsolation.id).where(
         FifoInventoryIsolation.mode == settings.runtime_mode, FifoInventoryIsolation.isolated_through_at <= now,
     ), MAX_FILL_ROWS_PER_SYMBOL)
-    _bounded(db, select(ExecutionPlanItem.id).join(ExecutionPlan).where(
-        ExecutionPlan.mode == settings.runtime_mode, ExecutionPlanItem.intent.in_(STOP_MONITOR_INTENTS),
-        ExecutionPlanItem.status.in_(ACTIVE_MONITORING_STATUSES),
-    ))
-    stops, stop_scope = _load_stop_metadata(settings=settings, db=db, position_scope=scope)
+    # Bound and validate the same rows, across all held symbols and all entry dates.
+    held_symbols = {position.symbol for position in held}
+    items = _bounded(
+        db,
+        _active_stop_items(settings)
+        .where(ExecutionPlanItem.symbol.in_(held_symbols))
+        .options(undefer(ExecutionPlanItem.risk_context)),
+    )
+    stops, stop_scope = _stop_metadata_from_items(settings=settings, position_scope=scope, items=items)
     if stop_scope['status'] != 'ok':
         raise _UnprovenRisk('stop_scope_unproven')
     result = []
@@ -102,6 +106,7 @@ def _positions(*, settings, db, scope, now):
         ), MAX_FILL_ROWS_PER_SYMBOL)
         inventories, _ = _post_entry_family_inventories(
             settings=settings, db=db, symbol=position.symbol, position_quantity=position.quantity, through=now,
+            exit_position=position,
         )
         if not inventories or sum(row.remaining_quantity for row in inventories) != position.quantity:
             raise _UnprovenRisk('holding_family_inventory_unproven')

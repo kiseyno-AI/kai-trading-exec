@@ -119,6 +119,37 @@ def test_prior_session_inventory_uses_remaining_fills_and_separate_family_stops(
     assert not db.dirty and not db.new
 
 
+@pytest.mark.parametrize('legacy_symbol,cap,reason', [
+    ('027710', 512, None),
+    ('027710', 2, None),  # Only the two held symbols consume the stop row limit.
+    ('005930', 512, 'stop_scope_unproven'),
+    ('1234A0', 512, 'stop_scope_unproven'),
+    ('1234A0', 2, 'portfolio_risk_row_limit_exceeded'),
+])
+def test_legacy_sell_with_missing_route_only_affects_held_symbols(runtime_db, monkeypatch, legacy_symbol, cap, reason):
+    settings, db = runtime_db
+    first, _ = family(settings, 'first')
+    second, stop = family(settings, 'second')
+    other = position(settings, 3)
+    second.symbol = stop.symbol = other.symbol = '1234A0'
+    _, legacy = family(settings, 'legacy')
+    legacy.symbol = legacy_symbol
+    legacy.risk_context = {}
+    legacy.plan.items = [legacy]
+    db.add_all([first.plan, second.plan, legacy.plan, position(settings, 4), other,
+                order(settings, first, 'buy-a', 4), order(settings, second, 'buy-b', 3)])
+    db.commit()
+    monkeypatch.setattr('app.services.core_quantity_portfolio_risk.MAX_ROWS', cap)
+
+    risk = runtime_core_quantity_account(db=db, settings=settings, scope_available=True)['portfolio_risk']
+    assert risk['reason'] == reason
+    if reason:
+        assert risk['status'] == 'unavailable'
+    else:
+        assert risk['status'] == 'complete'
+        assert [(row['symbol'], row['quantity']) for row in risk['positions']] == [('005930', 4), ('1234A0', 3)]
+
+
 def test_pending_and_conditional_quantities_share_one_commitment(runtime_db):
     settings, db = runtime_db
     buy, stop = family(settings, 'current-entry', expires=NOW + timedelta(hours=2))

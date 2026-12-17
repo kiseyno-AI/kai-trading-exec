@@ -73,6 +73,10 @@ Current foundation response includes:
     STOP actually covers its entire remaining family; a smaller fixed-share or
     percentage STOP does not establish full coverage. Missing, ambiguous,
     manual, or unlinked protection is unavailable rather than zero risk.
+    The stop scan covers every currently held symbol across all plan dates.
+    Unrelated stale stop records do not block sizing. An intact single Core KRX
+    buy may establish ownership through a fully reconciled cumulative fill
+    without establishing its execution time.
     The reported stop price is the executable monitor's `trigger_price`;
     conflicting stop-price hints in risk or quantity metadata are unavailable.
   - `commitments[]` contains `commitment_key`, `execution_plan_id`,

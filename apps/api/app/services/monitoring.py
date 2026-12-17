@@ -104,6 +104,7 @@ from app.services.reconciliation import (
     sync_execution_positions_from_broker_snapshot,
 )
 from app.services.broker_orders import (
+    _single_reconciled_krx_exit_ledger,
     ACCOUNT_DRAWDOWN_RECOVERY_INELIGIBLE_PLAN_STATUSES,
     PLAN_ITEM_NONCLAIMABLE_STATUSES,
     STRATEGY_ENTRY_FAMILY_METADATA_KEY,
@@ -8762,6 +8763,7 @@ def _coverage_family_inventories(
             settings=settings,
             db=db,
             symbol=symbol,
+            exit_position=position,
             position_quantity=position.quantity,
             through=through,
         )
@@ -10875,6 +10877,7 @@ def _post_entry_family_inventories(
     symbol: str,
     position_quantity: int,
     through: datetime,
+    exit_position: ExecutionPosition | None = None,
 ) -> tuple[list[PostEntryFamilyInventory], bool]:
     """Return fill-proven inventory owned by each exact entry family.
 
@@ -10990,10 +10993,39 @@ def _post_entry_family_inventories(
         and len(open_quantities_by_route) == 1
         and bool(current_generation_fills)
         and scope_quality_available
-        and all(
-            isinstance(fill.payload, dict)
-            and fill.payload.get("fill_time_precision") == "exact"
-            for fill in current_generation_fills
+        and (
+            all(
+                isinstance(fill.payload, dict)
+                and fill.payload.get("fill_time_precision") == "exact"
+                for fill in current_generation_fills
+            )
+            or (
+                exit_position is not None
+                and active_route_scope is not None
+                and _single_reconciled_krx_exit_ledger(
+                    fills=list(raw_fills),
+                    position=exit_position,
+                    through=normalized_through,
+                    evaluated_at=datetime.now(UTC),
+                    latest_flat_boundary=isolation_cursor.latest_boundary_through(
+                        route_scope=active_route_scope,
+                        symbol=symbol,
+                        observed_at=normalized_through,
+                    ),
+                ) is not None
+                # A balance refreshed after the quote cannot prove an intact lot
+                # if a later trade intervened, even with the same net quantity.
+                and db.scalar(
+                    select(ExecutionFill.id)
+                    .join(BrokerOrder, BrokerOrder.id == ExecutionFill.broker_order_pk)
+                    .where(
+                        *_active_kis_order_filters(settings=settings),
+                        ExecutionFill.symbol == symbol,
+                        ExecutionFill.filled_at > normalized_through,
+                    )
+                    .limit(1)
+                ) is None
+            )
         )
         and not _family_generation_has_opposing_fill_ambiguity(
             current_generation_fills
@@ -11130,6 +11162,7 @@ def _maintain_post_entry_exit_monitors(
             settings=settings,
             db=db,
             symbol=symbol,
+            exit_position=position,
             position_quantity=position.quantity,
             through=triggered_at,
         )
@@ -11206,10 +11239,16 @@ def _maintain_post_entry_exit_monitors(
         ) in entry_slices:
             if entry_item.plan is None or family_quantity <= 0 or entry_price <= 0:
                 continue
+            # A cumulative observation proves ownership here, never execution time.
+            bounded_entry = (
+                inventory_entry_fill is not None
+                and isinstance(inventory_entry_fill.payload, dict)
+                and inventory_entry_fill.payload.get("fill_time_precision") == "observed_upper_bound"
+            )
             entry_anchor = _entry_market_date(
                 entry_item=entry_item,
                 entry_order=entry_order,
-                inventory_entry_fill=inventory_entry_fill,
+                inventory_entry_fill=None if bounded_entry else inventory_entry_fill,
                 fallback_at=triggered_at,
             )
             max_holding_sessions = _post_entry_max_holding_sessions(
@@ -11257,6 +11296,26 @@ def _maintain_post_entry_exit_monitors(
                 triggered_at=triggered_at,
             )
             maintenance_count += target_maintenance_count
+            if bounded_entry:
+                if max_holding_sessions is not None:
+                    prior = _loaded_risk_context(stop_item).get("monitoring_events")
+                    if not isinstance(prior, list) or not any(
+                        isinstance(event, dict)
+                        and event.get("event") == "post_entry_max_holding_deferred"
+                        and event.get("entry_execution_plan_item_id") == entry_item.id
+                        for event in prior
+                    ):
+                        _record_monitoring_event(
+                            item=stop_item,
+                            event={
+                                "event": "post_entry_max_holding_deferred",
+                                "reason": "execution_time_unproven",
+                                "entry_execution_plan_item_id": entry_item.id,
+                                "recorded_at": triggered_at.isoformat(),
+                            },
+                        )
+                        maintenance_count += 1
+                continue
             if max_holding_sessions is not None:
                 _, max_holding_maintenance_count = _ensure_post_entry_max_holding_monitor(
                     db=db,
@@ -16565,6 +16624,7 @@ def _remaining_quantities_by_entry_family(
             settings=settings,
             db=db,
             symbol=symbol,
+            exit_position=position,
             position_quantity=position.quantity,
             through=through,
         )
