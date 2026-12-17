@@ -4,7 +4,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, DecimalException, ROUND_DOWN
+from decimal import Decimal, DecimalException, ROUND_DOWN, ROUND_HALF_UP
 from hashlib import sha256
 from http.client import IncompleteRead
 import hmac
@@ -642,15 +642,28 @@ def _single_reconciled_krx_exit_ledger(
         and fill.settlement_currency == "KRW" and fill.base_quantity is None
         and quantity > 0 and quantity == fill.quantity == order.quantity
         and _positive_decimal(payload.get("quantity")) == _positive_decimal(payload.get("cumulative_quantity")) == quantity
-        and _positive_decimal(payload.get("cumulative_average_fill_price")) == position.average_price == fill.price
-        and order.limit_price is not None and 0 < fill.price <= order.limit_price
-        and _positive_decimal(payload.get("cumulative_quote_notional")) == fill.quote_notional == fill.price * quantity
         and row.get("odno") == order.broker_order_id and row.get("pdno") == position.symbol
         and row.get("ord_dt") == item.plan.market_date.strftime("%Y%m%d")
         and row.get("sll_buy_dvsn_cd") == "02" and row.get("excg_id_dvsn_cd") == "KRX"
         and row.get("rmn_qty") == row.get("rjct_qty") == "0" and row.get("cncl_yn", "") in ("", "N")
         and _positive_decimal(row.get("ord_qty")) == _positive_decimal(row.get("tot_ccld_qty")) == quantity
+        and fill.quote_notional is not None
         and _positive_decimal(row.get("tot_ccld_amt")) == fill.quote_notional
+        and fill.quote_notional == fill.quote_notional.to_integral_value()
+    ):
+        return None
+    # KIS reports whole KRW totals. A rounded NUMERIC(18,4) price times
+    # quantity need not reproduce that total. Compare each at its own scale.
+    average = fill.quote_notional / quantity
+    stored_price = average.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    if not (
+        order.limit_price is not None and 0 < average <= order.limit_price
+        and _positive_decimal(payload.get("cumulative_average_fill_price")) == average
+        and fill.price in (average, stored_price)
+        and position.average_price in (average, stored_price)
+        # Reconciliation derives this JSON value from the unrounded VWAP.
+        and _positive_decimal(payload.get("cumulative_quote_notional"))
+        in (fill.quote_notional, average * quantity)
     ):
         return None
     identity = _corroborated_krx_buy_family(order)

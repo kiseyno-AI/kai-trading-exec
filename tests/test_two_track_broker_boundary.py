@@ -7388,3 +7388,39 @@ def test_bounded_krx_inventory_rejects_other_fill_at_or_after_quote(tmp_path, of
             through=now - timedelta(seconds=offset), exit_position=position,
         ) == ([], True)
     engine.dispose()
+
+
+@pytest.mark.parametrize("conflict", [None, "average", "notional", "holding"])
+def test_bounded_krx_reloaded_average_keeps_broker_notional_authoritative(tmp_path, conflict):
+    settings = _settings(tmp_path, "bounded-krx-average.db")
+    app, engine = build_test_app(settings=settings, broker_adapter=_adapter())
+    with app.state.db_session_factory() as db:
+        position, order, stop = _bounded_krx_position(db, settings, "stop_sell")
+        fill = order.fills[0]
+        average = Decimal(209900) / 3
+        position.quantity = order.quantity = fill.quantity = 3
+        position.average_price = average if conflict != "holding" else Decimal("69966.6668")
+        fill.price = average
+        order.limit_price = Decimal(70000)
+        fill.quote_notional = Decimal(209900)
+        order.raw_broker_payload = {"order": {
+            **order.raw_broker_payload["order"],
+            "ord_qty": "3", "tot_ccld_qty": "3", "tot_ccld_amt": "209900",
+        }}
+        fill.payload = {
+            **fill.payload, "quantity": 3, "cumulative_quantity": 3,
+            "cumulative_quote_notional": "209901" if conflict == "notional" else "209900",
+            "cumulative_average_fill_price": "69967" if conflict == "average" else str(average),
+        }
+        for event in order.events:
+            event.request_payload = {**event.request_payload, "quantity": 3, "limit_price": "70000"}
+        db.commit()
+        db.expire_all()
+        assert fill.price == Decimal("69966.6667")
+        inventories, linked = monitoring_service._post_entry_family_inventories(
+            settings=settings, db=db, symbol=stop.symbol, position_quantity=3,
+            through=datetime.now(UTC), exit_position=position,
+        )
+        assert linked
+        assert [row.remaining_quantity for row in inventories] == ([3] if conflict is None else [])
+    engine.dispose()
