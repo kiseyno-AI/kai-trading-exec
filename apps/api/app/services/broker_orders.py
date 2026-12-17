@@ -513,6 +513,155 @@ def _validated_order_strategy_family_identity(
     return persisted_identity, None
 
 
+def _corroborated_krx_buy_family(order: BrokerOrder) -> dict[str, object] | None:
+    """Older KIS queries replaced the command. Require both local submission events."""
+    metadata = order.request_metadata
+    if not isinstance(metadata, dict):
+        return None
+    if "original_command" in metadata:
+        identity, _ = _validated_order_strategy_family_identity(order)
+        return identity
+
+    identity = _strategy_entry_family_identity(order.plan_item)
+    routed = metadata.get("metadata")
+    if (
+        identity is None
+        or not isinstance(routed, dict)
+        or routed.get(STRATEGY_ENTRY_FAMILY_METADATA_KEY) != identity
+    ):
+        return None
+    expected = {
+        "execution_plan_item_id": order.execution_plan_item_id,
+        "idempotency_key": order.idempotency_key,
+        "provider": "kis",
+        "asset_class": "stock",
+        "venue": "kis",
+        "exchange": "KRX",
+        "symbol": order.symbol,
+        "side": "buy",
+        "order_type": "limit",
+        "quantity": order.quantity,
+    }
+    for kind in ("submit_requested", "submission_price_cap_bound"):
+        events = [event for event in order.events if event.event_type == kind]
+        if len(events) != 1:
+            return None
+        event = events[0]
+        command = event.request_payload
+        if (
+            event.event_source != "submission"
+            or event.observed_at is None
+            or _normalize_utc_datetime(event.observed_at) > _normalize_utc_datetime(order.last_broker_sync_at)
+            or not isinstance(command, dict)
+            or any(command.get(k) != v for k, v in expected.items())
+            or type(command.get("quantity")) is not int
+            or not isinstance(command.get("metadata"), dict)
+            or command["metadata"].get(STRATEGY_ENTRY_FAMILY_METADATA_KEY) != identity
+        ):
+            return None
+        # The IOC bind may improve the requested cap, never raise it.
+        cap = _positive_decimal(command.get("limit_price"))
+        if cap is None or cap < order.limit_price:
+            return None
+        if kind == "submission_price_cap_bound" and cap != order.limit_price:
+            return None
+    return identity
+
+
+def _single_reconciled_krx_exit_ledger(
+    *,
+    fills: list[ExecutionFill],
+    position: ExecutionPosition | None,
+    through: datetime,
+    latest_flat_boundary: datetime | None,
+) -> StrategyFamilyLedgerReplay | None:
+    """Prove a single intact lot for price protection, without inferring fill time."""
+    if position is None or len(fills) != 1 or latest_flat_boundary is not None:
+        return None
+    fill = fills[0]
+    order = fill.broker_order
+    item = order.plan_item if order is not None else None
+    if order is None or item is None or item.plan is None:
+        return None
+    raw = position.raw_payload
+    if raw is not None and not isinstance(raw, dict):
+        return None
+    sync = (raw or {}).get("_position_sync", {})
+    if (
+        not isinstance(sync, dict)
+        or sync.get("manual_review_required")
+        or sync.get("monitoring_eligible") is False
+        or (position.base_quantity is not None and position.base_quantity != position.quantity)
+    ):
+        return None
+    route = fifo_route_scope_from_order(order)
+    if not (
+        route is not None
+        and route.provider == position.provider == order.broker_name == item.provider == "kis"
+        and route.exchange == position.exchange == "KRX"
+        and route.venue == "KIS"
+        and route.asset_class == order.asset_class == item.asset_class == "stock"
+        and route.account_scope == position.account_scope
+        and order.mode == item.plan.mode == position.mode
+        and order.symbol == item.symbol == position.symbol == fill.symbol
+        and order.side == item.side == fill.side == "buy"
+        and order.status == item.status == "filled"
+        and item.plan.source == "kai-trading-core"
+        and is_watch_buy_intent(item.intent)
+        and isinstance(item.quantity_policy, dict)
+        and item.quantity_policy.get("type") == "core_sized"
+        and order.broker_order_id
+        and order.submitted_at and order.last_broker_sync_at
+        and position.updated_from == "reconciliation" and position.last_reconciled_at
+    ):
+        return None
+    submitted = _normalize_utc_datetime(order.submitted_at)
+    observed = _normalize_utc_datetime(fill.filled_at)
+    reconciled = _normalize_utc_datetime(position.last_reconciled_at)
+    # The cycle records its quote time before refreshing the broker balance.
+    # The buy must predate the quote. The balance can be fresher than the quote.
+    if not (
+        observed <= _normalize_utc_datetime(through)
+        and submitted <= observed <= _normalize_utc_datetime(order.last_broker_sync_at)
+        <= reconciled <= datetime.now(UTC)
+        and submitted.astimezone(ZoneInfo("Asia/Seoul")).date() == item.plan.market_date
+    ):
+        return None
+    payload = fill.payload
+    row = order.raw_broker_payload.get("order") if isinstance(order.raw_broker_payload, dict) else None
+    quantity = Decimal(position.quantity)
+    if not (
+        isinstance(row, dict) and isinstance(payload, dict)
+        and payload.get("fill_time_precision") == "observed_upper_bound"
+        and payload.get("fill_time_source") == "reconciliation_observed_at"
+        and payload.get("price_derivation") == "cumulative_notional_delta"
+        and payload.get("side") == "buy" and payload.get("symbol") == position.symbol
+        and type(payload.get("previous_quantity")) is int and payload["previous_quantity"] == 0
+        and not payload.get("settlement_currency_conflict")
+        and fill.settlement_currency == "KRW" and fill.base_quantity is None
+        and quantity > 0 and quantity == fill.quantity == order.quantity
+        and _positive_decimal(payload.get("quantity")) == _positive_decimal(payload.get("cumulative_quantity")) == quantity
+        and _positive_decimal(payload.get("cumulative_average_fill_price")) == position.average_price == fill.price
+        and order.limit_price is not None and 0 < fill.price <= order.limit_price
+        and _positive_decimal(payload.get("cumulative_quote_notional")) == fill.quote_notional == fill.price * quantity
+        and row.get("odno") == order.broker_order_id and row.get("pdno") == position.symbol
+        and row.get("ord_dt") == item.plan.market_date.strftime("%Y%m%d")
+        and row.get("sll_buy_dvsn_cd") == "02" and row.get("excg_id_dvsn_cd") == "KRX"
+        and row.get("rmn_qty") == row.get("rjct_qty") == "0" and row.get("cncl_yn", "") in ("", "N")
+        and _positive_decimal(row.get("ord_qty")) == _positive_decimal(row.get("tot_ccld_qty")) == quantity
+        and _positive_decimal(row.get("tot_ccld_amt")) == fill.quote_notional
+    ):
+        return None
+    identity = _corroborated_krx_buy_family(order)
+    if identity is None or identity["decision_lane"] not in ("signal-decider", "short-term-decider"):
+        return None
+    key = (str(identity["entry_family_key"]), str(identity["decision_lane"]))
+    return StrategyFamilyLedgerReplay(
+        family_balances={key: quantity}, family_bought={key: quantity},
+        family_sold={}, total_position=quantity,
+    )
+
+
 def _is_automated_monitoring_order(
     *,
     command: PlaceOrderRequest,
@@ -4959,6 +5108,9 @@ def _place_broker_order_serialized(
             if isinstance(placement.request_metadata, dict)
             else {}
         )
+        # Broker acknowledgments cannot replace local submission evidence.
+        for key in ("original_command", "final_broker_command"):
+            placement_request_metadata.pop(key, None)
         order_request_metadata = _merge_order_request_metadata(
             base={**pre_ack_request_metadata, **placement_request_metadata},
             command=routed_command,
@@ -12873,44 +13025,54 @@ def _evaluate_automated_family_sell_boundary(
         for order in scoped_orders.matching_orders
         for fill in post_boundary_fills_by_order.get(order.id, [])
     ]
+    ledger = None
     if any(
         not isinstance(fill.payload, dict)
         or fill.payload.get("fill_time_precision") != "exact"
         for fill in scoped_post_boundary_fills
     ):
-        return _manual_review_strategy_boundary_result(
-            db=db,
-            plan_item=plan_item,
-            block_reason="strategy_family_ledger_indeterminate",
-            message=(
-                "post-boundary strategy family inventory contains a fill "
-                "without exact execution-time precision"
-            ),
+        if plan_item.intent in ("stop_sell", "target_sell") and local_positions:
+            ledger = _single_reconciled_krx_exit_ledger(
+                fills=all_scoped_raw_fills,
+                position=local_positions[0],
+                through=ledger_through,
+                latest_flat_boundary=latest_flat_boundary,
+            )
+        if ledger is None:
+            return _manual_review_strategy_boundary_result(
+                db=db,
+                plan_item=plan_item,
+                block_reason="strategy_family_ledger_indeterminate",
+                message=(
+                    "post-boundary strategy family inventory contains a fill "
+                    "without exact execution-time precision"
+                ),
+            )
+    if ledger is None:
+        ambiguous_buckets = ambiguous_fifo_chronology_buckets(
+            scoped_post_boundary_fills
         )
-    ambiguous_buckets = ambiguous_fifo_chronology_buckets(
-        scoped_post_boundary_fills
-    )
-    if any(
-        fifo_chronology_is_ambiguous_at(
-            ambiguous_buckets=ambiguous_buckets,
-            isolation_cursor=isolation_cursor,
-            route_scope=route_scope,
-            symbol=normalized_symbol,
-            observed_at=fill.filled_at,
-        )
-        for fill in scoped_post_boundary_fills
-    ):
-        return _manual_review_strategy_boundary_result(
-            db=db,
-            plan_item=plan_item,
-            block_reason="strategy_family_ledger_indeterminate",
-            message="post-boundary strategy family fill chronology is ambiguous",
-        )
+        if any(
+            fifo_chronology_is_ambiguous_at(
+                ambiguous_buckets=ambiguous_buckets,
+                isolation_cursor=isolation_cursor,
+                route_scope=route_scope,
+                symbol=normalized_symbol,
+                observed_at=fill.filled_at,
+            )
+            for fill in scoped_post_boundary_fills
+        ):
+            return _manual_review_strategy_boundary_result(
+                db=db,
+                plan_item=plan_item,
+                block_reason="strategy_family_ledger_indeterminate",
+                message="post-boundary strategy family fill chronology is ambiguous",
+            )
 
-    ledger = _replay_exact_strategy_family_ledger(
-        orders=scoped_orders.matching_orders,
-        fills_by_order=post_boundary_fills_by_order,
-    )
+        ledger = _replay_exact_strategy_family_ledger(
+            orders=scoped_orders.matching_orders,
+            fills_by_order=post_boundary_fills_by_order,
+        )
     if ledger.error_kind is not None:
         return _manual_review_strategy_boundary_result(
             db=db,

@@ -523,6 +523,26 @@ def test_reconcile_full_fill_is_idempotent_and_updates_position_snapshot() -> No
     engine.dispose()
 
 
+@pytest.mark.parametrize("existing", [None, {}, {"original_command": None, "metadata": {}}])
+def test_reconciliation_cannot_create_missing_strategy_ownership(
+    existing: dict[str, object] | None,
+) -> None:
+    forged = {"strategy_entry_family_v1": {"entry_family_key": "forged"}}
+    merged = reconciliation_service._merge_reconcile_request_metadata(
+        existing=existing,
+        incoming={
+            "metadata": forged,
+            "original_command": {"metadata": forged},
+            "final_broker_command": {"metadata": forged},
+            "trusted_order_origin": "forged",
+            "execution_scope": {"exchange": "NXT"},
+            "broker_account_scope": {"account_scope": "forged"},
+            "endpoint": "inquire-daily-ccld",
+        },
+    )
+    assert merged == {**(existing or {}), "endpoint": "inquire-daily-ccld"}
+
+
 def test_full_reconciliation_preserves_order_and_fill_decision_lineage() -> None:
     settings = Settings(database_url="sqlite:///:memory:", runtime_mode="paper")
     engine, db = _session(settings)
@@ -553,10 +573,23 @@ def test_full_reconciliation_preserves_order_and_fill_decision_lineage() -> None
     lineage = decision_lineage_for_plan_item(item)
     assert lineage is not None
     assert lineage["status"] == "complete"
+    family = {
+        "policy_version": 1,
+        "entry_family_key": "lineage-reconcile-entry",
+        "decision_lane": "signal",
+    }
+    command_metadata = {"strategy_entry_family_v1": family}
+    origin = {
+        "metadata": command_metadata,
+        "original_command": {"symbol": "005930", "metadata": command_metadata},
+        "final_broker_command": {"symbol": "005930", "metadata": command_metadata},
+        "trusted_order_origin": "watch",
+        "broker_account_scope": {"account_scope": "local"},
+    }
     order = _order(
         settings=settings,
         broker_order_id="lineage-reconcile-order",
-        request_metadata={"decision_lineage": lineage},
+        request_metadata={"decision_lineage": lineage, **origin},
     )
     order.plan_item = item
     db.add_all([plan, item, order])
@@ -584,6 +617,7 @@ def test_full_reconciliation_preserves_order_and_fill_decision_lineage() -> None
                 "request_metadata": {
                     "provider": "kis",
                     "endpoint": "/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
+                    "metadata": {"strategy_entry_family_v1": {"entry_family_key": "forged"}},
                     "decision_lineage": {
                         "schema_version": "forged",
                         "status": "complete",
@@ -602,6 +636,10 @@ def test_full_reconciliation_preserves_order_and_fill_decision_lineage() -> None
     )
 
     assert result["status"] == "filled"
+    db.refresh(order)
+    for key, value in origin.items():
+        assert order.request_metadata[key] == value
+    assert broker_orders_service._persisted_order_strategy_family_identity(order) == (family, None)
     assert decision_lineage_for_order(order) == lineage
     fill = db.scalar(select(ExecutionFill))
     assert fill is not None
@@ -1908,6 +1946,7 @@ def test_reconciliation_error_redacts_kis_account_fields_from_persisted_event() 
     )
     engine, db = _session(settings)
     order = _order(settings=settings, broker_order_id="redaction-error-1")
+    original_command = {"symbol": "005930", "metadata": {"strategy_entry_family_v1": None}}
     existing_lineage = {
         "schema_version": "execution-decision-lineage-v1",
         "status": "partial",
@@ -1916,6 +1955,7 @@ def test_reconciliation_error_redacts_kis_account_fields_from_persisted_event() 
     order.request_metadata = {
         **order.request_metadata,
         "decision_lineage": existing_lineage,
+        "original_command": original_command,
     }
     db.add(order)
     db.commit()
@@ -1937,6 +1977,7 @@ def test_reconciliation_error_redacts_kis_account_fields_from_persisted_event() 
                 code="RECONCILE_REJECTED",
                 request_metadata={
                     "route": {"CANO": "12345678", "exchange": "KRX"},
+                    "original_command": {"symbol": "forged"},
                     "request_marker": "preserved",
                 },
                 response_metadata={
@@ -1989,6 +2030,7 @@ def test_reconciliation_error_redacts_kis_account_fields_from_persisted_event() 
         "broker_error_details_redacted["
     )
     assert order.request_metadata["decision_lineage"] == existing_lineage
+    assert order.request_metadata["original_command"] == original_command
     engine.dispose()
 
 
