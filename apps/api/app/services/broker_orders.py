@@ -39,6 +39,7 @@ from app.broker.error_safety import (
     safe_broker_error_message,
     sanitize_broker_error_payload,
 )
+from app.broker.kis import kis_ledger_rate_limited
 from app.core.config import Settings
 from app.models.runtime import (
     BrokerOrder,
@@ -82,6 +83,7 @@ from app.services.execution_failures import record_actionable_execution_failure
 from app.services.execution_liquidity import (
     RECENT_WINDOW_SECONDS,
     evaluate_order_liquidity,
+    liquidity_account_time_failure,
     uses_order_relative_liquidity,
 )
 from app.services.execution_lineage import (
@@ -3150,6 +3152,7 @@ def _place_broker_order_serialized(
             db=db, adapter=adapter, current_order=order,
             execution_scope=current_execution_scope,
             account_snapshot=symbol_exposure_snapshot,
+            account_snapshot_error=symbol_exposure_snapshot_error,
         )
         if market_evidence_failure is not None:
             block_reason, message = market_evidence_failure
@@ -3776,6 +3779,7 @@ def _place_broker_order_serialized(
                 db=db, adapter=adapter, current_order=order,
                 execution_scope=current_execution_scope,
                 account_snapshot=symbol_exposure_snapshot,
+                account_snapshot_error=symbol_exposure_snapshot_error,
             )
             if market_evidence_failure is not None:
                 block_reason, message = market_evidence_failure
@@ -4490,6 +4494,7 @@ def _place_broker_order_serialized(
                 db=db, adapter=adapter, current_order=order,
                 execution_scope=current_execution_scope,
                 account_snapshot=symbol_exposure_snapshot,
+                account_snapshot_error=symbol_exposure_snapshot_error,
             )
         )
         if immediate_market_evidence_failure is not None:
@@ -8044,6 +8049,7 @@ def _automated_kis_buy_market_evidence_failure(
     current_order: BrokerOrder | None = None,
     execution_scope: dict[str, object] | None = None,
     account_snapshot: BrokerAccountSnapshot | None = None,
+    account_snapshot_error: str | None = None,
 ) -> tuple[str, str] | None:
     if diagnostics is not None:
         diagnostics.clear()
@@ -8281,6 +8287,7 @@ def _automated_kis_buy_market_evidence_failure(
                 liquidity_snapshot=evidence.liquidity_snapshot, evaluated_at=evaluated_at,
                 db=db, adapter=adapter, current_order=current_order,
                 execution_scope=execution_scope, account_snapshot=account_snapshot,
+                account_snapshot_error=account_snapshot_error,
                 diagnostics=diagnostics,
             )
             if liquidity_failure is not None:
@@ -8328,6 +8335,7 @@ def _order_relative_buy_liquidity_failure(
     current_order: BrokerOrder | None,
     execution_scope: dict[str, object] | None,
     account_snapshot: BrokerAccountSnapshot | None,
+    account_snapshot_error: str | None,
     diagnostics: dict[str, object] | None,
 ) -> tuple[str, str] | None:
     """Recheck observed capacity under the caller's existing account lock."""
@@ -8370,18 +8378,21 @@ def _order_relative_buy_liquidity_failure(
     )
     recent = snapshot.recent_turnover if valid_window and snapshot is not None else None
     usage = None
-    usage_reason = "liquidity_usage_unavailable"
+    usage_reason: str | None = "liquidity_usage_unavailable"
     if valid_window and db is not None and adapter is not None and current_order is not None:
         # The authenticated snapshot was loaded before locks. Its original time
         # must still be valid at each final boundary; this performs no I/O.
-        account_at = account_snapshot.observed_at if account_snapshot is not None else None
-        if (
-            isinstance(account_at, datetime) and account_at.tzinfo is not None
-            and account_at.utcoffset() is not None
-            and -timedelta(seconds=settings.monitoring_max_quote_future_skew_seconds)
-            <= evaluated_at - account_at
-            <= timedelta(seconds=settings.exec_agent_max_account_snapshot_age_seconds)
-        ):
+        if account_snapshot_error == "kis_ledger_rate_limited":
+            usage_reason = "liquidity_usage_ledger_rate_limited"
+        elif account_snapshot_error == "kis_account_snapshot_rate_limited":
+            usage_reason = "liquidity_usage_account_snapshot_rate_limited"
+        elif account_snapshot_error is not None or account_snapshot is None:
+            usage_reason = "liquidity_usage_account_snapshot_unavailable"
+        else:
+            usage_reason = liquidity_account_time_failure(
+                settings=settings, observed_at=account_snapshot.observed_at, evaluated_at=evaluated_at,
+            )
+        if usage_reason is None:
             usage, usage_reason = load_liquidity_usage(
                 db=db, settings=settings, adapter=adapter, current_order=current_order,
                 execution_scope=execution_scope, snapshot=account_snapshot,
@@ -8415,6 +8426,8 @@ def _order_relative_buy_liquidity_failure(
             "recent_filled_notional": usage.recent_filled_notional if usage is not None else None,
             "pending_notional": usage.pending_notional if usage is not None else None,
         }
+    if decision.reason == "liquidity_usage_unavailable" and usage_reason:
+        return f"live_buy_{decision.reason}", f"cannot verify prior fills and open buy reservations ({usage_reason})"
     if decision.status != "allowed":
         return f"live_buy_{decision.reason}", "automated buy lacks sufficient verified order-relative liquidity"
     return None
@@ -9488,6 +9501,14 @@ def _requires_automated_kis_symbol_exposure_boundary(
     )
 
 
+def _kis_account_snapshot_error(exc: Exception) -> str:
+    if kis_ledger_rate_limited(exc):
+        return "kis_ledger_rate_limited"
+    if isinstance(exc, BrokerAdapterError) and exc.classification == BrokerErrorClassification.RATE_LIMIT:
+        return "kis_account_snapshot_rate_limited"
+    return safe_broker_error_message(exc)
+
+
 def _load_automated_kis_symbol_exposure_snapshot(
     *,
     adapter: BrokerAdapter,
@@ -9513,7 +9534,7 @@ def _load_automated_kis_symbol_exposure_snapshot(
             None,
         )
     except Exception as exc:
-        return None, safe_broker_error_message(exc)
+        return None, _kis_account_snapshot_error(exc)
 
 
 def _requires_automated_kis_opposite_order_boundary(
@@ -14136,13 +14157,15 @@ def _evaluate_new_buy_account_gate(
                 exchange=command.exchange or "KRX",
             )
     except Exception as exc:
+        detail = (
+            _kis_account_snapshot_error(exc)
+            if kis_execution and command.asset_class == "stock"
+            else safe_broker_error_message(exc)
+        )
         return account_drawdown_uncertain_decision(
             order_idempotency_key=command.idempotency_key,
             execution_plan_item_id=plan_item.id if plan_item is not None else command.execution_plan_item_id,
-            reason=(
-                "broker account snapshot unavailable before new buy: "
-                f"{safe_broker_error_message(exc)}"
-            ),
+            reason=f"broker account snapshot unavailable before new buy: {detail}",
             now=decision_observed_at(),
         )
 

@@ -6,7 +6,8 @@ requests, authentication requests and GET retries enter the same budget at the
 actual HTTP transport. Existing caller pacing remains in addition to this gate.
 
 All domestic trading GETs under `/uapi/domestic-stock/v1/trading/` also share a
-one-second minimum between ledger admissions across Core and Exec. The
+1.1-second minimum between ledger admissions across Core and Exec. This
+adds a 100ms transport margin to the original one-second floor. The
 broker can reject a balance request with `EGW00215` even when the generic
 REST budget has capacity. This floor is an internal precaution. The ledger
 timestamp and the general grant are checked and written under the same lock.
@@ -53,8 +54,11 @@ without reserving future capacity. Each waiter rechecks actual monotonic time,
 so cancelled or late wakeups do not accumulate a burst. Admission carries a
 10ms immutable send window; followers wait the full configured interval after
 that window. Slow durable writes or delayed async delivery must obtain a fresh
-window instead of sending against an old timestamp. Persistently slow storage
-fails closed after three writes. An existing empty/truncated state cannot reset
+window instead of sending against an old timestamp. After three expired durable writes the
+waiter releases both locks and may re-enter admission once, using the same
+deadline and the last persisted interval. A second batch of expired grants,
+a failed write, invalid state or an exhausted deadline sends nothing.
+This check occurs before any HTTP dispatch. An existing empty/truncated state cannot reset
 the budget; directory locking serializes first initialization. A failed first
 initializer may discard only its own never-written empty inode while holding
 both initialization and file locks; pre-existing or written state is preserved.

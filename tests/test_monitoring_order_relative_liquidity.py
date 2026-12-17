@@ -1,4 +1,5 @@
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -229,6 +230,41 @@ def test_small_core_order_below_legacy_turnover_floor_still_needs_final_evidence
     check = next(event for event in events if event["event"] == "watch_buy_liquidity_precheck")
     assert check["liquidity_policy"] == "order_relative_v1"
     assert check["order_liquidity"]["status"] == "pending_final"
+
+
+def test_core_buy_uses_one_account_snapshot_for_sizing_and_cash_per_touch(monkeypatch, tmp_path):
+    reads = []
+    original = monitoring._load_watch_buy_account_snapshot
+
+    def read_snapshot(**kwargs):
+        reads.append(1)
+        return original(**kwargs)
+
+    monkeypatch.setattr(monitoring, "_load_watch_buy_account_snapshot", read_snapshot)
+    _, final_calls, _ = _monitor(monkeypatch, tmp_path, cycles=[(0, "50000000"), (60, "50000000")])
+    assert len(final_calls) == 2
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize("observed_at", [
+    None, NOW - timedelta(seconds=301), NOW + timedelta(seconds=6), NOW.replace(tzinfo=None),
+])
+def test_core_cash_still_requires_current_complete_order_coverage(monkeypatch, tmp_path, observed_at):
+    reads = []
+    original = monitoring._load_watch_buy_account_snapshot
+
+    def read_snapshot(**kwargs):
+        reads.append(1)
+        snapshot = original(**kwargs)
+        if observed_at is not None:
+            return replace(snapshot, observed_at=observed_at)
+        return replace(snapshot, open_orders_complete=False)
+
+    monkeypatch.setattr(monitoring, "_load_watch_buy_account_snapshot", read_snapshot)
+    results, final_calls, _ = _monitor(monkeypatch, tmp_path)
+    assert final_calls == []
+    assert results[0]["items"][0]["block_reason"] == "account_snapshot_unavailable"
+    assert len(reads) == (2 if observed_at is not None else 1)
 
 
 def test_large_core_order_is_blocked_by_order_relative_day_capacity(monkeypatch, tmp_path):

@@ -27,6 +27,7 @@ _CACHE: dict[str, object] = {
     "error": None,
     "identity": None,
 }
+_SECTOR_TIMEOUT_RECHECK = timedelta(seconds=10)
 _SECTOR_CACHE_LOCK = threading.Lock()
 _SECTOR_CACHE: dict[tuple[object, ...], dict[str, object]] = {}
 
@@ -182,10 +183,12 @@ def load_live_sector_regime_context(
         settings=settings,
         cache_key=cache_key,
         checked_at=checked_at,
+        allow_refresh=True,
     )
     if cached is not None:
         return cached
 
+    timed_out = False
     try:
         payload = _fetch_live_sector_projection(
             settings=settings,
@@ -199,10 +202,10 @@ def load_live_sector_regime_context(
             fetched_at=checked_at,
         )
     except (HTTPError, URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
-        LOGGER.warning(
-            "live_sector_context_fetch_failed",
-            extra={"symbol": normalized_symbol, "error": str(exc)},
+        timed_out = isinstance(exc, TimeoutError) or (
+            isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)
         )
+        LOGGER.warning("live_sector_context_fetch_failed kind=%s", "timeout" if timed_out else type(exc).__name__)
         context = _unavailable_sector_context(
             symbol=normalized_symbol,
             source_market_date=normalized_source_date,
@@ -213,6 +216,7 @@ def load_live_sector_regime_context(
 
     with _SECTOR_CACHE_LOCK:
         _SECTOR_CACHE[cache_key] = {
+            "timed_out": timed_out,
             "loaded_at": checked_at,
             "context": dict(context),
         }
@@ -880,6 +884,7 @@ def _load_cached_sector_context(
     cache_key: tuple[object, ...],
     checked_at: datetime,
     diagnostics: dict[str, object] | None = None,
+    allow_refresh: bool = False,
 ) -> dict[str, object] | None:
     with _SECTOR_CACHE_LOCK:
         entry = _SECTOR_CACHE.get(cache_key)
@@ -921,6 +926,10 @@ def _load_cached_sector_context(
             except Exception:
                 diagnostics["sector_cache_diagnostics_error"] = True
         if age < timedelta(0) or age >= ttl:
+            return None
+        # Core can finish a projection after our HTTP timeout. Let a later pre-lock
+        # read join that work or pick up its cache. Locked reads remain cache-only.
+        if allow_refresh and entry.get("timed_out") and age >= _SECTOR_TIMEOUT_RECHECK:
             return None
         status = str(context.get("sector_context_status") or "").strip().lower()
         if status == "ready":

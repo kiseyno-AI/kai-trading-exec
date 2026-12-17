@@ -145,6 +145,13 @@ class JsonHttpClient(Protocol):
     ) -> JsonHttpResponse: ...
 
 
+def kis_ledger_rate_limited(exc: Exception) -> bool:
+    if not isinstance(exc, BrokerAdapterError):
+        return False
+    codes = (exc.code, *(exc.response_payload.get(key) for key in ("msg_cd", "error_code", "code")))
+    return "EGW00215" in codes and all(code in (None, "EGW00215") for code in codes)
+
+
 class UrllibJsonHttpClient:
     def __init__(
         self,
@@ -185,40 +192,66 @@ class UrllibJsonHttpClient:
             headers=headers,
             method="GET",
         )
+        # The daily fills query shares a URL with the open-order query.
+        path = request.selector.partition("?")[0]
+        account_read = path == KIS_BALANCE_PATH or (
+            path == KIS_OPEN_ORDERS_PATH and params.get("CCLD_DVSN") == "02"
+        )
+        started_ns = time.monotonic_ns()
+        retry_deadline_ns = None
         for attempt in range(self._get_network_retry_attempts + 1):
             try:
                 return self._request_json(
                     request=request,
                     timeout_seconds=timeout_seconds,
+                    retry_deadline_ns=retry_deadline_ns,
                 )
             except BrokerAdapterError as exc:
                 # KIS also uses HTTP 500 for business and credential failures.
-                # Retry only a bare server failure on the domestic balance GET.
                 http_error = exc.__cause__
-                retry_balance = False
-                if request.selector.partition("?")[0] == KIS_BALANCE_PATH and isinstance(http_error, HTTPError):
-                    retry_balance = (
-                        attempt == 0
-                        and exc.classification == BrokerErrorClassification.TRANSIENT
+                retry_account = False
+                throttle = False
+                if account_read and isinstance(http_error, HTTPError):
+                    throttle = (
+                        self._shared_rate_limiter is not None
+                        and http_error.code == 500
+                        and kis_ledger_rate_limited(exc)
+                    )
+                    bare_balance_error = (
+                        path == KIS_BALANCE_PATH
                         and http_error.code in {500, 502, 503, 504}
                         and exc.code is None
                         and not exc.response_payload
+                    )
+                    retry_account = (
+                        attempt == 0
+                        and exc.classification == BrokerErrorClassification.TRANSIENT
+                        and (throttle or bare_balance_error)
                         and not any(key.lower() == "retry-after" for key in (http_error.headers or {}))
                     )
                     code = exc.code or exc.response_payload.get("error_code") or exc.response_payload.get("code")
                     LOGGER.warning(
-                        "kis_domestic_balance_http_error status=%d code=%s attempt=%d",
+                        "kis_domestic_%s_http_error status=%d code=%s attempt=%d",
+                        "balance" if path == KIS_BALANCE_PATH else "open_orders",
                         http_error.code,
                         code if isinstance(code, str) and re.fullmatch(r"[A-Z]{3,5}[0-9]{3,6}", code) else "unavailable",
                         attempt + 1,
                     )
                 should_retry = (
                     exc.retryable
-                    and (exc.classification == BrokerErrorClassification.NETWORK or retry_balance)
+                    and retry_deadline_ns is None
+                    and (exc.classification == BrokerErrorClassification.NETWORK or retry_account)
                     and attempt < self._get_network_retry_attempts
                 )
                 if not should_retry:
                     raise
+                if throttle:
+                    # A throttle cannot start a new admission window or retry chain.
+                    budget = max(timeout_seconds, KIS_LEDGER_ADMISSION_MIN_TIMEOUT_SECONDS)
+                    retry_deadline_ns = started_ns + int(budget * 1e9)
+                    delay = max(self._get_network_retry_backoff_seconds, self._min_request_interval_seconds)
+                    if time.monotonic_ns() + delay * 1e9 >= retry_deadline_ns:
+                        raise
                 if self._get_network_retry_backoff_seconds > 0:
                     time.sleep(
                         self._get_network_retry_backoff_seconds * (attempt + 1)
@@ -246,6 +279,7 @@ class UrllibJsonHttpClient:
         *,
         request: Request,
         timeout_seconds: float,
+        retry_deadline_ns: int | None = None,
     ) -> JsonHttpResponse:
         self._wait_for_request_slot()
         if self._shared_rate_limiter is not None:
@@ -257,10 +291,16 @@ class UrllibJsonHttpClient:
             if ledger_read and not isinstance(timeout_seconds, bool) and timeout_seconds > 0:
                 admission_timeout = max(timeout_seconds, KIS_LEDGER_ADMISSION_MIN_TIMEOUT_SECONDS)
             try:
+                if retry_deadline_ns is not None:
+                    admission_timeout = self._shared_rate_limiter.remaining_seconds(retry_deadline_ns)
                 self._shared_rate_limiter.wait(
                     timeout_seconds=admission_timeout,
                     ledger_read=ledger_read,
                 )
+                if retry_deadline_ns is not None:
+                    timeout_seconds = min(
+                        timeout_seconds, self._shared_rate_limiter.remaining_seconds(retry_deadline_ns)
+                    )
             except KISRequestRateLimitError as exc:
                 raise BrokerAdapterError(
                     "Shared KIS REST request budget is unavailable",

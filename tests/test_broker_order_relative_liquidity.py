@@ -10,7 +10,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.api.schemas.execution import PlaceOrderRequest
-from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError, BrokerConfig, BrokerLiveMarketContext
+from app.broker.base import (
+    BrokerAccountSnapshot,
+    BrokerAdapterError,
+    BrokerConfig,
+    BrokerErrorClassification,
+    BrokerLiveMarketContext,
+)
 from app.broker.kis import KisBrokerAdapter
 from app.core.config import Settings
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlan, ExecutionPlanItem
@@ -254,6 +260,15 @@ def test_serialization_wait_evaluates_evidence_on_the_live_clock(
         assert result.status_code == 409, result.payload
         assert result.payload["block_reason"] == reason
         assert adapter.order_calls == []
+        if reason == "live_buy_liquidity_usage_unavailable":
+            with app.state.db_session_factory() as db:
+                event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+                audit = event.payload["final_evidence"]["liquidity_policy"]
+                assert audit["usage_reason"] == {
+                    -301: "liquidity_usage_account_snapshot_stale",
+                    6: "liquidity_usage_account_snapshot_future_skew",
+                    None: "liquidity_usage_account_snapshot_unavailable",
+                }[account_offset]
         engine.dispose()
         return
     assert result.status_code == 201, result.payload
@@ -267,6 +282,41 @@ def test_serialization_wait_evaluates_evidence_on_the_live_clock(
         audit = order.request_metadata["liquidity_policy"]
         assert audit["status"] == "allowed"
         assert audit["evaluated_at"] == (NOW + timedelta(seconds=15)).isoformat()
+    engine.dispose()
+
+
+@pytest.mark.parametrize("fail_on,code,classification,reason", [
+    (2, "EGW00215", BrokerErrorClassification.TRANSIENT, "liquidity_usage_ledger_rate_limited"),
+    (3, "EGW00215", BrokerErrorClassification.RATE_LIMIT, "liquidity_usage_ledger_rate_limited"),
+    (2, None, BrokerErrorClassification.RATE_LIMIT, "liquidity_usage_account_snapshot_rate_limited"),
+    (2, "PRIVATE_ECHO", BrokerErrorClassification.UNKNOWN, "liquidity_usage_account_snapshot_unavailable"),
+])
+def test_account_snapshot_error_is_distinct_from_insufficient_capacity(
+    tmp_path, monkeypatch, fail_on, code, classification, reason,
+):
+    def fail_during_liquidity_check(**fixture):
+        adapter = fixture["adapter"]
+        get_snapshot = adapter.get_account_snapshot
+
+        def snapshot(*args, **kwargs):
+            if adapter.account_snapshot_calls + 1 == fail_on:
+                raise BrokerAdapterError("PRIVATE_ECHO", code=code, classification=classification)
+            return get_snapshot(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, "get_account_snapshot", snapshot)
+
+    app, engine, adapter, _, result = _place(tmp_path, monkeypatch, before_call=fail_during_liquidity_check)
+    assert result.status_code == 409
+    assert result.payload["block_reason"] == "live_buy_liquidity_usage_unavailable"
+    assert reason in result.payload["message"]
+    assert adapter.order_calls == []
+    with app.state.db_session_factory() as db:
+        event = db.scalar(select(BrokerOrderEvent).where(BrokerOrderEvent.event_type == "submission_blocked"))
+        audit = event.payload["final_evidence"]["liquidity_policy"]
+        assert audit["window_status"] == "ready"
+        assert audit["usage_reason"] == reason
+        assert audit["pending_notional"] is None and audit["day_filled_notional"] is None
+        assert "PRIVATE_ECHO" not in json.dumps(event.payload)
     engine.dispose()
 
 

@@ -1670,3 +1670,59 @@ def test_account_sector_enrichment_requires_complete_account_truth(
     assert enriched["sector_mapping_missing_symbols"] == []
     assert enriched["holdings_complete"] is False
     assert enriched["open_orders_complete"] is False
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_sector_timeout_can_recover_before_final_lock_without_retrying_inside_it(
+    monkeypatch: pytest.MonkeyPatch, wrapped: bool,
+) -> None:
+    calls = []
+
+    def fetch(**kwargs):
+        calls.append(kwargs["symbol"])
+        if len(calls) == 1:
+            if wrapped:
+                raise live_market_context.URLError(TimeoutError())
+            raise TimeoutError()
+        return _live_sector_projection()
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fetch)
+    _clear_sector_cache()
+    options = dict(
+        settings=Settings(market_context_enabled=True, market_context_base_url="http://core.test",
+                          market_context_cache_ttl_seconds=60),
+        symbol="005930", source_market_date="2026-11-04",
+    )
+    start = datetime(2026, 11, 5, 1, 0, 10, tzinfo=UTC)
+    for delay in (0, 9):
+        result = load_live_sector_regime_context(**options, now=start + timedelta(seconds=delay))
+        assert result["sector_context_reason"] == "live_sector_context_fetch_failed"
+        assert "sector_context" not in result
+    later = start + timedelta(seconds=12)
+    assert load_cached_live_sector_regime_context(**options, now=later)["sector_context_status"] == "unavailable"
+    assert calls == ["005930"]
+    recovered = load_live_sector_regime_context(**options, now=later)
+    assert recovered["sector_context_status"] == "ready"
+    assert load_cached_live_sector_regime_context(**options, now=later) == recovered
+    assert load_live_sector_regime_context(**options, now=later + timedelta(seconds=15)) == recovered
+    assert calls == ["005930", "005930"]
+
+
+def test_invalid_sector_response_keeps_normal_failure_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs["symbol"])
+        raise ValueError("invalid projection")
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fail)
+    _clear_sector_cache()
+    settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test",
+                        market_context_cache_ttl_seconds=60)
+    for second in (10, 25):
+        result = load_live_sector_regime_context(
+            settings=settings, symbol="005930", source_market_date="2026-11-04",
+            now=datetime(2026, 11, 5, 1, 0, second, tzinfo=UTC),
+        )
+        assert result["sector_context_status"] == "unavailable"
+    assert calls == ["005930"]
