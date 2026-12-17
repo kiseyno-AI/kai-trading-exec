@@ -16,6 +16,7 @@ from app.broker.base import (
     BrokerConfig,
     BrokerErrorClassification,
     BrokerLiveMarketContext,
+    NormalizedBrokerOrderStatus,
 )
 from app.broker.kis import KisBrokerAdapter
 from app.core.config import Settings
@@ -144,6 +145,9 @@ def _place(tmp_path, monkeypatch, *, policy="order_relative_v1", quantity=24, mi
             action="allow", source_observed_at=NOW, evaluated_at=NOW, market_date=NOW.date(),
         ), now=NOW)
         item = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+        item.risk_context = {**item.risk_context, "watch_buy_trigger_cross": {
+            "direction": "at_or_above", "observed_at": NOW.isoformat(),
+        }}
         broker_orders.set_plan_item_status(db=db, plan_item=item, status="watch_buy_triggered",
                                           source="monitoring:intraday_target_stop_monitor", reason="test trigger")
         if pending_quantity:
@@ -396,11 +400,15 @@ def test_existing_quote_price_cost_and_explicit_gate_authority_remain_enforced(t
     engine.dispose()
 
 
-def _throttle_watch_account(*, app, adapter, command, **_):
+def _core_watch_command(*, app, adapter, command, **_):
     command.idempotency_key = f"monitoring:watch_buy:{command.execution_plan_item_id}:core:1"
     command.metadata["monitoring_worker"] = "intraday_target_stop_monitor"
     app.state.relative_liquidity_command = command.model_copy(deep=True)
     adapter.account_snapshot = replace(adapter.account_snapshot, unrealized_pnl=Decimal("0"))
+
+
+def _throttle_watch_account(*, adapter, **fixture):
+    _core_watch_command(adapter=adapter, **fixture)
     adapter.account_snapshot_error = BrokerAdapterError(
         "private", code="EGW00215", classification=BrokerErrorClassification.TRANSIENT,
     )
@@ -421,14 +429,116 @@ def _fresh_watch_touch(app, adapter, clock):
         )
 
 
-@pytest.mark.parametrize("ledger", [True, False])
-def test_core_watch_rechecks_throttled_account_on_each_fresh_touch(tmp_path, monkeypatch, ledger):
-    def setup(**fixture):
-        _throttle_watch_account(**fixture)
-        if not ledger:
-            fixture["adapter"].account_snapshot_error = BrokerAdapterError(
-                "admission unavailable", classification=BrokerErrorClassification.RATE_LIMIT,
+@pytest.mark.parametrize("failure", ["http", "timeout", "malformed"])
+def test_hashkey_failure_keeps_core_watch_without_reserving_or_replaying(tmp_path, monkeypatch, failure):
+    calls = []
+
+    def fail_hashkey(app, adapter, command, **_):
+        _core_watch_command(app=app, adapter=adapter, command=command)
+        http = RecordingHttpClient({})
+        sender = KisBrokerAdapter(settings=app.state.settings, http_client=http)
+
+        def fail(**kwargs):
+            calls.append(kwargs["url"].split("/")[-1])
+            if failure == "http":
+                raise BrokerAdapterError(
+                    "private", classification=BrokerErrorClassification.TRANSIENT,
+                    code="EGW00318", response_payload={"rt_cd": "1", "msg_cd": "EGW00318"},
+                    retryable=True, normalized_status=NormalizedBrokerOrderStatus.RETRY_PENDING,
+                )
+            if failure == "timeout":
+                raise TimeoutError
+            return RecordingHttpClient({}).post_json(**kwargs)
+
+        monkeypatch.setattr(http, "post_json", fail)
+        monkeypatch.setattr(adapter, "place_order", sender.place_order)
+
+    clock = {"now": NOW}
+    app, engine, adapter, _, first = _place(tmp_path, monkeypatch, clock=clock, before_call=fail_hashkey)
+    assert calls == ["hashkey"]
+    assert first.status_code == 409 and first.payload["block_reason"] == "kis_hashkey_unavailable"
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert order.status == "rejected" and order.last_error_retryable
+        assert order.request_metadata["runtime_safety_fence"]["broker_call_started"] is False
+        assert order.plan_item.status == "watch_buy_triggered_blocked"
+        assert order.plan_item.risk_context["watch_buy_trigger_cross"]["retry_requires_quote_after"] == NOW.isoformat()
+        state = core_quantity.core_quantity_state(db=db, item=order.plan_item)
+        assert state["open_quantity"] == 0 and not state["submission_uncertain"]
+        blocked = next(e for e in order.events if e.event_type == "submission_blocked")
+        assert blocked.payload["broker_call_started"] is False
+        if failure == "http":
+            assert blocked.payload["provider_error_code"] == "EGW00318"
+        assert "private" not in json.dumps(blocked.payload)
+
+    monkeypatch.delattr(adapter, "place_order")
+    new_price = PRICE - Decimal(5)
+    app.state.relative_liquidity_command.limit_price = new_price
+    context = adapter.get_live_market_context
+    monkeypatch.setattr(adapter, "get_live_market_context", lambda *args, **kwargs: replace(
+        context(*args, **kwargs), ask=new_price, bid=new_price - Decimal(5),
+    ))
+    recovered = _fresh_watch_touch(app, adapter, clock)
+    assert recovered.status_code == 201, recovered.payload
+    assert len(adapter.order_calls) == 1
+    assert adapter.order_calls[0].limit_price == new_price
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert order.status == "submitted"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("failure", ["cash_rejected", "cash_unknown"])
+def test_cash_post_errors_are_never_hashkey_failures(tmp_path, monkeypatch, failure):
+    calls = []
+
+    def cash_error(app, adapter, command, **_):
+        _core_watch_command(app=app, adapter=adapter, command=command)
+        http = RecordingHttpClient({"HASH": "mock-hash"})
+        sender = KisBrokerAdapter(settings=app.state.settings, http_client=http)
+        respond = http.post_json
+
+        def send(**kwargs):
+            calls.append(kwargs["url"].split("/")[-1])
+            if len(calls) == 1:
+                return respond(**kwargs)
+            if failure == "cash_unknown":
+                raise TimeoutError
+            raise BrokerAdapterError(
+                "rejected", code="EGW00318", response_payload={"rt_cd": "1", "msg_cd": "EGW00318"},
+                normalized_status=NormalizedBrokerOrderStatus.REJECTED,
             )
+
+        monkeypatch.setattr(http, "post_json", send)
+        monkeypatch.setattr(adapter, "place_order", sender.place_order)
+
+    app, engine, adapter, _, first = _place(tmp_path, monkeypatch, before_call=cash_error)
+    assert calls == ["hashkey", "order-cash"]
+    assert first.payload.get("block_reason") != "kis_hashkey_unavailable"
+    with app.state.db_session_factory() as db:
+        order = db.scalars(select(BrokerOrder)).one()
+        assert order.status == ("manual_review_required" if failure == "cash_unknown" else "rejected")
+        assert not order.request_metadata.get("runtime_safety_fence")
+        duplicate = broker_orders.place_broker_order(
+            settings=app.state.settings, db=db, adapter=adapter, command=app.state.relative_liquidity_command,
+            request_source="monitoring:intraday_target_stop_monitor", now=NOW,
+        )
+        assert duplicate.payload.get("duplicate") is True
+    assert calls == ["hashkey", "order-cash"]
+    engine.dispose()
+
+
+@pytest.mark.parametrize("failure", [
+    BrokerAdapterError("ledger", code="EGW00215", classification=BrokerErrorClassification.TRANSIENT),
+    BrokerAdapterError("admission unavailable", classification=BrokerErrorClassification.RATE_LIMIT),
+    BrokerAdapterError("connection failed", classification=BrokerErrorClassification.NETWORK),
+    BrokerAdapterError("temporary", classification=BrokerErrorClassification.TRANSIENT),
+    TimeoutError(),
+])
+def test_core_watch_rechecks_transient_account_read_on_each_fresh_touch(tmp_path, monkeypatch, failure):
+    def setup(**fixture):
+        _core_watch_command(**fixture)
+        fixture["adapter"].account_snapshot_error = failure
 
     clock = {"now": NOW}
     app, engine, adapter, _, first = _place(

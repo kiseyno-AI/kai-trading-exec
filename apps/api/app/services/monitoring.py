@@ -285,6 +285,7 @@ RETRYABLE_WATCH_BUY_APPROVAL_REASONS = frozenset(
         "core_quantity_exhausted",
         "account_snapshot_unavailable",
         "account_drawdown_snapshot_unavailable",
+        "kis_hashkey_unavailable",
         "exec_agent_sizing_pending",
         "invalid_stop_distance",
         "krx_calendar_unavailable",
@@ -3426,7 +3427,7 @@ def _evaluate_monitoring_cycle(
                 block_reason="retry_cooldown",
                 message=(
                     "watch buy retry cooldown is active after "
-                    "account_snapshot_unavailable"
+                    f"{(_latest_monitoring_event(item) or {}).get('reason')}"
                 ),
             )
             continue
@@ -13831,6 +13832,14 @@ def _watch_buy_trigger_reason(
     triggered_at: datetime,
     allow_persisted_trigger: bool = True,
 ) -> tuple[str | None, dict[str, object] | None]:
+    prior = _loaded_risk_context(item).get("watch_buy_trigger_cross")
+    if isinstance(prior, dict) and "retry_requires_quote_after" in prior:
+        cutoff = _parse_event_datetime(prior["retry_requires_quote_after"])
+        observed_at = _provided_price_observed_at(price)
+        if cutoff is None or observed_at is None or observed_at <= cutoff:
+            return None, None
+        allow_persisted_trigger = False
+
     metadata = _watch_buy_intraday_cross_metadata(
         item=item,
         price=price,

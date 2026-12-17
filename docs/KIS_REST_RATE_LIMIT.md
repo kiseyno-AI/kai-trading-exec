@@ -16,12 +16,18 @@ Only a domestic balance or open-orders GET with an unambiguous HTTP 500
 limiter can retry that rejection. The single recheck uses the remaining
 original budget. Without a shared limiter this retry is disabled.
 
-If account admission is still throttled before a live KRX Core watch has
-created a broker submission, the decision stays blocked. The next fresh
-trigger can re-enter the existing safety checks with the same plan,
-quantity revision, account scope and monitoring key. The retry requires
-explicit evidence that no order call started. It does not release an actual
-drawdown latch or reuse an uncertain submission.
+Live KRX Core quantity watches stay active when a temporary account read
+fails before submission or when the KIS adapter fails inside the domestic
+hashkey request. The adapter distinguishes that stage from the cash order
+POST even when both return the same provider error. Exec records a
+`submission_blocked` event with `broker_call_started=false` for the order,
+an explicit reason (`kis_hashkey_unavailable` for the hashkey), and the
+filtered provider code when available. This attempt reserves no capital.
+A later qualifying quote must be newer than the recorded cutoff. It must
+pass the current price, account, quantity, market and execution checks again.
+The same plan, account scope, quantity revision and monitoring key apply.
+Existing loss latches, actual rejections and uncertain cash order submissions
+retain their original handling. There is no automatic POST replay.
 
 Quotes, token calls and order POSTs preserve the ledger timestamp without
 waiting on it. Pagination and read retries must obtain fresh grants.

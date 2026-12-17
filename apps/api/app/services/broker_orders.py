@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException, ROUND_DOWN
 from hashlib import sha256
+from http.client import IncompleteRead
 import hmac
 import json
 import logging
@@ -39,7 +40,7 @@ from app.broker.error_safety import (
     safe_broker_error_message,
     sanitize_broker_error_payload,
 )
-from app.broker.kis import kis_ledger_rate_limited
+from app.broker.kis import KisCashHashkeyError, kis_ledger_rate_limited
 from app.core.config import Settings
 from app.models.runtime import (
     BrokerOrder,
@@ -559,6 +560,33 @@ def _is_trusted_automated_watch_buy(
             for prefix in ACCOUNT_DRAWDOWN_RECOVERY_AUTOMATED_SOURCE_PREFIXES
         )
     )
+
+
+def _core_quantity_watch_attempt(
+    *, settings: Settings, adapter: BrokerAdapter, command: PlaceOrderRequest,
+    plan_item: ExecutionPlanItem | None, request_source: str,
+) -> bool:
+    return bool(
+        request_source == AUTOMATED_MONITORING_SOURCE
+        and command.exchange == "KRX"
+        and plan_item is not None
+        and _is_trusted_automated_watch_buy(
+            adapter=adapter, command=command, plan_item=plan_item, request_source=request_source,
+        )
+        and isinstance(plan_item.quantity_policy, dict) and plan_item.quantity_policy.get("type") == "core_sized"
+        and command.idempotency_key == (
+            f"monitoring:watch_buy:{plan_item.id}:core:{plan_item.quantity_policy.get('revision')}"
+        )
+        and is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
+    )
+
+
+def _require_new_watch_touch(plan_item: ExecutionPlanItem, observed_at: datetime) -> None:
+    # Keep the original trigger for audit, but do not trade on it again.
+    context = _json_dict(plan_item.risk_context)
+    cross = _json_dict(context.get("watch_buy_trigger_cross"))
+    cross["retry_requires_quote_after"] = observed_at.isoformat()
+    plan_item.risk_context = {**context, "watch_buy_trigger_cross": cross}
 
 
 def _bind_server_owned_watch_buy_identity(
@@ -4671,6 +4699,20 @@ def _place_broker_order_serialized(
             ),
         )
     except BrokerAdapterError as exc:
+        # Only the adapter knows whether the failing POST was for a hashkey.
+        # Never infer non-dispatch from an error code or missing order number.
+        if broker_call_started and isinstance(exc, KisCashHashkeyError) and _core_quantity_watch_attempt(
+            settings=settings, adapter=adapter, command=routed_command,
+            plan_item=plan_item, request_source=request_source,
+        ):
+            return _persist_runtime_safety_fence(
+                settings=settings, db=db, order=order, plan_item=plan_item,
+                command=routed_command, control_state=control_state,
+                block_reason_override="kis_hashkey_unavailable",
+                message_override="KIS hashkey unavailable before cash order dispatch",
+                plan_item_status_override="watch_buy_triggered_blocked",
+                provider_error_code=safe_broker_error_code(exc.code, provider=adapter.provider),
+            )
         observed_at = exc.observed_at or datetime.now(UTC)
         event_observed_at = _response_event_observed_at(
             observed_at=observed_at,
@@ -5854,6 +5896,7 @@ def _persist_runtime_safety_fence(
     preserve_plan_item_status: bool = False,
     retryable_override: bool = True,
     permanent_rejection: bool = False,
+    provider_error_code: str | None = None,
     final_evidence: dict[str, object] | None = None,
 ) -> PlaceBrokerOrderResult:
     evidence_payload = (
@@ -5933,6 +5976,7 @@ def _persist_runtime_safety_fence(
             request_payload=_order_command_payload(command),
             payload={
                 "block_reason": block_reason,
+                **({"provider_error_code": provider_error_code} if provider_error_code else {}),
                 "broker_call_started": False,
                 "safety": runtime_safety_payload(control_state, settings=settings),
                 **evidence_payload,
@@ -5941,6 +5985,17 @@ def _persist_runtime_safety_fence(
         )
     )
     if plan_item is not None:
+        if (
+            block_reason in {
+                "kis_hashkey_unavailable", "live_buy_liquidity_usage_unavailable",
+                "live_buy_recent_liquidity_unavailable", "live_buy_cumulative_liquidity_unavailable",
+            }
+            and request_metadata.get("source") == AUTOMATED_MONITORING_SOURCE
+            and command.exchange == "KRX" and is_watch_buy_intent(plan_item.intent)
+            and _json_dict(plan_item.quantity_policy).get("type") == "core_sized"
+            and is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
+        ):
+            _require_new_watch_touch(plan_item, observed_at)
         if transient_market_fence:
             restored_status = _transient_market_fence_restore_status(
                 order=order,
@@ -6151,15 +6206,13 @@ def _runtime_safety_fenced_order_matches_command(
 ) -> bool:
     """Allow a known pre-broker safety fence to resume under the same key.
 
-    The row is reusable only because the runtime fence is recorded before
-    ``adapter.place_order`` starts. Economic fields and durable approval
-    lineage must still match, while monitoring timestamps/prices are allowed
-    to change on the later fresh trigger. The persisted command is replayed
-    after this check so volatile metadata can never mutate the fenced order.
+    A fence proves no cash order crossed the broker boundary. Core watch
+    touches may be repriced and resized under the same revision, but must
+    pass every live check again.
     """
 
     metadata = order.request_metadata if isinstance(order.request_metadata, dict) else {}
-    if order.last_error_code == "account_drawdown_snapshot_unavailable":
+    if order.last_error_code in {"account_drawdown_snapshot_unavailable", "kis_hashkey_unavailable"}:
         fence = metadata.get("runtime_safety_fence")
         if (
             request_source != AUTOMATED_MONITORING_SOURCE
@@ -6169,6 +6222,7 @@ def _runtime_safety_fenced_order_matches_command(
             or fence.get("broker_call_started") is not False
             or order.execution_plan_item_id != command.execution_plan_item_id
             or order.last_broker_sync_at is not None
+            or order.fills
         ):
             return False
     original_command = metadata.get("original_command")
@@ -9516,11 +9570,21 @@ def _requires_automated_kis_symbol_exposure_boundary(
     )
 
 
+_RETRYABLE_KIS_ACCOUNT_READ_ERRORS = frozenset({
+    "kis_ledger_rate_limited", "kis_account_snapshot_rate_limited", "kis_account_snapshot_transient",
+})
+
+
 def _kis_account_snapshot_error(exc: Exception) -> str:
     if kis_ledger_rate_limited(exc):
         return "kis_ledger_rate_limited"
     if isinstance(exc, BrokerAdapterError) and exc.classification == BrokerErrorClassification.RATE_LIMIT:
         return "kis_account_snapshot_rate_limited"
+    if isinstance(exc, (TimeoutError, ConnectionError, IncompleteRead)) or (
+        isinstance(exc, BrokerAdapterError)
+        and exc.classification in {BrokerErrorClassification.NETWORK, BrokerErrorClassification.TRANSIENT}
+    ):
+        return "kis_account_snapshot_transient"
     return safe_broker_error_message(exc)
 
 
@@ -11643,6 +11707,7 @@ def _evaluate_final_account_drawdown_boundary(
                 "final account-loss boundary cannot verify the broker snapshot: "
                 f"{snapshot_error or 'snapshot unavailable'}"
             ),
+            retryable_account_read=snapshot_error in _RETRYABLE_KIS_ACCOUNT_READ_ERRORS,
             now=observed_at,
         )
     if settings.runtime_mode == "live" and not snapshot_is_fresh_for_recovery(
@@ -14181,10 +14246,7 @@ def _evaluate_new_buy_account_gate(
             order_idempotency_key=command.idempotency_key,
             execution_plan_item_id=plan_item.id if plan_item is not None else command.execution_plan_item_id,
             reason=f"broker account snapshot unavailable before new buy: {detail}",
-            ledger_read_throttled=(
-                kis_execution and isinstance(exc, BrokerAdapterError)
-                and (kis_ledger_rate_limited(exc) or exc.classification == BrokerErrorClassification.RATE_LIMIT)
-            ),
+            retryable_account_read=detail in _RETRYABLE_KIS_ACCOUNT_READ_ERRORS,
             now=decision_observed_at(),
         )
 
@@ -14738,21 +14800,15 @@ def _persist_account_gate_block(
         ),
         **({"route": _route_payload(route_decision)} if route_decision is not None else {}),
     }
-    # Only a verified pre-submit ledger throttle can re-enter the existing
-    # watch fence. Actual drawdown and unknown broker outcomes retain their policy.
+    # An unavailable read cannot authorize an order. Keep the verified watch
+    # eligible for a new check without releasing a real drawdown latch.
     retryable_read = (
-        not preserve_current_plan_status and not final_boundary_recheck
+        not preserve_current_plan_status
         and decision.gate_name == "account_drawdown_snapshot_unavailable"
-        and decision.ledger_read_throttled
-        and request_source == AUTOMATED_MONITORING_SOURCE
-        and command.provider == adapter.provider == "kis"
-        and command.side == "buy" and command.asset_class == "stock" and command.exchange == "KRX"
-        and plan_item is not None and is_watch_buy_intent(plan_item.intent)
-        and isinstance(plan_item.quantity_policy, dict) and plan_item.quantity_policy.get("type") == "core_sized"
-        and command.idempotency_key == (
-            f"monitoring:watch_buy:{plan_item.id}:core:{plan_item.quantity_policy.get('revision')}"
+        and decision.retryable_account_read
+        and _core_quantity_watch_attempt(
+            settings=settings, adapter=adapter, command=command, plan_item=plan_item, request_source=request_source,
         )
-        and is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
         and (existing_order is None or (
             existing_order.broker_order_id is None and existing_order.submitted_at is None
             and existing_order.last_broker_sync_at is None
@@ -14846,10 +14902,12 @@ def _persist_account_gate_block(
         )
     )
     if plan_item is not None and not preserve_current_plan_status:
+        if retryable_read:
+            _require_new_watch_touch(plan_item, observed_at)
         set_plan_item_status(
             db=db,
             plan_item=plan_item,
-            status="watch_buy_triggered_blocked" if plan_item.status.startswith("watch_") else "new_buy_blocked",
+            status="watch_buy_triggered_blocked" if retryable_read or plan_item.status.startswith("watch_") else "new_buy_blocked",
             source="account_drawdown_gate",
             reason=decision.reason,
             payload={

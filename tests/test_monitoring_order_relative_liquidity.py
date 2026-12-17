@@ -350,6 +350,21 @@ def test_final_liquidity_rejection_keeps_monitoring_with_cooldown(monkeypatch, t
     assert all(result["submitted_order_count"] == 0 for result in results)
 
 
+def test_pre_dispatch_failure_needs_a_new_qualifying_quote(monkeypatch, tmp_path):
+    results, final_calls, _ = _monitor(
+        monkeypatch, tmp_path, final_reason="kis_hashkey_unavailable",
+        risk_overrides={"watch_buy_trigger_cross": {
+            "direction": "at_or_below", "observed_at": NOW.isoformat(),
+            "retry_requires_quote_after": NOW.isoformat(),
+        }},
+        cycles=[(0, "50000000"), (5, "50000000"), (6, "50000000")],
+    )
+    assert results[0]["items"][0]["outcome"] == "waiting"
+    assert results[1]["items"][0]["block_reason"] == "kis_hashkey_unavailable"
+    assert results[2]["items"][0]["block_reason"] == "retry_cooldown"
+    assert len(final_calls) == 1
+
+
 def test_new_policy_does_not_accept_untrusted_executable_quotes(monkeypatch, tmp_path):
     results, final_calls, _readback = _monitor(
         monkeypatch, tmp_path, price_overrides={"freshness_source": "local_receipt_time"},
