@@ -1546,6 +1546,22 @@ Current response includes:
 
 ### `POST /monitoring/evaluate`
 
+Live KRX buy-only monitoring reads [KIS quote 2](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_price_2/chk_inquire_price_2.py#L38-L68)
+in the usual quote slot. A low-liquidity designation, liquidation or active
+short-term overheating designation or extension excludes new entries. The
+respective reasons are `single_price_low_liquidity`, `single_price_liquidation`
+and `single_price_short_overheat`. Advance notices alone do not qualify.
+The broker adapter checks the same KST day's evidence at automated entry.
+A cold cache needs one read. Unavailable evidence waits for a new observation
+for that symbol (`live_buy_single_price_unavailable`). Sell and mixed watches
+keep their original quote route. Existing exit protection is unchanged.
+
+An indicative ask may start a breach watch. Only a fresh broker trade low
+may set its floor and protective stop. Missing evidence keeps the watch
+unconfirmed. Replacing a legacy low discards earlier confirmation and records
+an audit for the unfilled watch. The final broker low must match the bound
+low exactly. No rebasing occurs on an open, uncertain or partially filled order.
+
 With `KAI_EXEC_KRX_WATCH_REBOUND_ENABLED=true` (default false), only the
 autonomous KIS feed can advance a breached Core-sized KRX pullback watch.
 Caller prices on this route return `krx_rebound_automatic_feed_required`

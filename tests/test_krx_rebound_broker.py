@@ -83,7 +83,7 @@ def test_rebound_final_economics_uses_audited_exit_prices_and_current_spread(reb
 
 
 @pytest.mark.parametrize("change", [
-    {"ask": 3605}, {"low": 3575}, {"low": None}, {"bid": 3575},
+    {"ask": 3605}, {"low": 3575}, {"low": 3585}, {"low": None}, {"bid": 3575},
     {"when": NOW + timedelta(seconds=31)}, {"when": NOW - timedelta(seconds=1)},
 ])
 def test_rebound_requires_fresh_supported_pullback(rebound, change):

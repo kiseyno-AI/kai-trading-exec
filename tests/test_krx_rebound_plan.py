@@ -201,3 +201,45 @@ def test_explicit_sell_limits_never_follow_a_lower_entry_with_an_unexecutable_st
                 assert [i.trigger_price for i in entry.plan.items[1:]] == [4325, 3675]
                 assert persisted_core_plan_contract_ack(entry.plan)
         engine.dispose()
+
+
+def test_single_price_quote_blocks_watch_and_repairs_only_an_unfilled_legacy_low():
+    from types import SimpleNamespace
+
+    from app.models.runtime import ExecutionPlanItemAudit
+    from app.services import monitoring
+
+    settings = Settings(krx_watch_rebound_enabled=True, database_url="sqlite:///:memory:", runtime_mode="mock",
+                        monitoring_max_broker_actions_per_cycle=0)
+    app, engine = _build_test_app(settings=settings)
+    with TestClient(app) as client:
+        assert client.post("/v4/execution-plans", json=rebound_plan()).status_code == 201
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            assert observe(db, entry, 0, 3605) == "krx_rebound_wait"
+            ctx = entry.risk_context
+            old = {**ctx["krx_rebound_v1"], "low": "3000", "stop": "2995"}
+            old.pop("low_source", None)
+            entry.risk_context = {**ctx, "krx_rebound_v1": old}
+            db.commit()
+            for second in (20, 40, 60):
+                price = quote(second, 3640)
+                price.provenance["single_price_reason"] = "single_price_low_liquidity"
+                result = monitoring.run_autonomous_monitoring_cycle(
+                    settings=settings, db=db, adapter=SimpleNamespace(provider="kis"),
+                    prices=[price], symbols=[price.symbol], now=price.observed_at,
+                )
+                db.commit()
+                row, = result.payload["items"]
+                assert row["block_reason"] == "single_price_low_liquidity"
+                assert not result.payload["submitted_order_count"]
+            state = entry.risk_context["krx_rebound_v1"]
+            assert state["low"] == "3580" and "first_at" not in state and not state["ready"]
+            assert state["low_observed_at"] == (NOW + timedelta(seconds=20)).isoformat()
+            assert [i.trigger_price for i in entry.plan.items[1:]] == [4325, 3675]
+            assert persisted_core_plan_contract_ack(entry.plan)
+            audit, = db.scalars(select(ExecutionPlanItemAudit).where(
+                ExecutionPlanItemAudit.event_type == "krx_rebound_low_rebased",
+            ))
+            assert audit.payload["previous_low"] == "3000" and audit.payload["low"] == "3580"
+    engine.dispose()

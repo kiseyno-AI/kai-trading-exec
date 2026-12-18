@@ -22,7 +22,7 @@ from app.broker.base import (
     BrokerErrorClassification,
     BrokerLiveMarketContext,
 )
-from app.broker.kis import KIS_OVERSEAS_QUOTE_EMPTY_CODE
+from app.broker.kis import KIS_ENTRY_PRICE_PATH, KIS_OVERSEAS_QUOTE_EMPTY_CODE, KisBrokerAdapter
 from app.core.config import Settings
 from app.models.runtime import ExecutionPlan, ExecutionPlanItem, ExecutionPosition
 from app.services.broker_auth import ensure_authenticated_broker_session
@@ -355,11 +355,18 @@ class KisCurrentQuoteMonitoringPriceSource:
                                 ),
                             )
                         expected_exchange = exchange_by_symbol[symbol]
-                        quote = broker_adapter.get_current_price(
-                            access_token,
-                            symbol=symbol,
-                            exchange=expected_exchange,
-                        )
+                        # Do not change price sources for held exits, including mixed watches.
+                        if (
+                            settings.runtime_mode == "live" and expected_exchange == "KRX"
+                            and isinstance(broker_adapter, KisBrokerAdapter)
+                            and expected_context.get("side") == "buy"
+                            and all(c["side"] == "buy" for c in _order_contexts_from_execution_context(expected_context))
+                        ):
+                            quote = broker_adapter.get_current_price(access_token, symbol=symbol, krx_buy_watch=True)
+                        else:
+                            quote = broker_adapter.get_current_price(
+                                access_token, symbol=symbol, exchange=expected_exchange,
+                            )
                         if quote is not None and (
                             quote.symbol.strip().upper() != symbol
                             or quote.exchange.strip().upper() != expected_exchange
@@ -947,6 +954,8 @@ def _merge_live_market_context(
 ) -> dict[str, object]:
     merged = dict(base)
     provenance = dict(merged.get("provenance") or {})
+    if quote.payload.get("endpoint") == KIS_ENTRY_PRICE_PATH and quote.payload.get("single_price_reason"):
+        provenance["single_price_reason"] = quote.payload["single_price_reason"]
     field_sources = dict(provenance.get("field_sources") or {})
     provenance["current_price"] = {
         "source": "broker_current_price_payload",

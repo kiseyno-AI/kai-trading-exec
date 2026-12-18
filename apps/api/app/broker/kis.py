@@ -71,6 +71,9 @@ KIS_ORDER_CASH_PATH = "/uapi/domestic-stock/v1/trading/order-cash"
 KIS_CANCELABLE_ORDERS_PATH = "/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl"
 KIS_ORDER_CANCEL_PATH = "/uapi/domestic-stock/v1/trading/order-rvsecncl"
 KIS_CURRENT_PRICE_PATH = "/uapi/domestic-stock/v1/quotations/inquire-price"
+KIS_ENTRY_PRICE_PATH = "/uapi/domestic-stock/v1/quotations/inquire-price-2"
+KIS_ENTRY_PRICE_TR_ID = "FHPST01010000"
+KIS_SINGLE_PRICE_UNAVAILABLE = "live_buy_single_price_unavailable"
 KIS_BALANCE_PATH = "/uapi/domestic-stock/v1/trading/inquire-balance"
 KIS_DOMESTIC_CASH_CAPACITY_PATH = "/uapi/domestic-stock/v1/trading/inquire-psbl-order"
 KIS_OPEN_ORDERS_PATH = "/uapi/domestic-stock/v1/trading/inquire-daily-ccld"
@@ -441,6 +444,24 @@ class _TokenInvalidatingJsonHttpClient:
         return response
 
 
+def _single_price_reason(output: dict[str, object]) -> str | None:
+    low, liquidation, overheated = (
+        str(output.get(key)).strip().upper() for key in ("low_current_yn", "sltr_yn", "short_over_yn")
+    )
+    stage = str(output.get("short_over_cls_code")).strip()
+    if low == "Y":
+        return "single_price_low_liquidity"
+    if liquidation == "Y":
+        return "single_price_liquidation"
+    if overheated == "Y" and stage in ("과열지정", "과열연장"):
+        return "single_price_short_overheat"
+    if low != "N" or liquidation != "N" or not (
+        overheated == "N" or (overheated == "Y" and stage == "과열예고")
+    ):
+        return KIS_SINGLE_PRICE_UNAVAILABLE
+    return None
+
+
 class KisBrokerAdapter(BrokerAdapter):
     provider = KIS_PROVIDER
 
@@ -477,6 +498,8 @@ class KisBrokerAdapter(BrokerAdapter):
         )
         self._krx_calendar_cache: dict[date, tuple[bool, datetime]] = {}
         self._krx_calendar_cache_lock = threading.Lock()
+        self._krx_entry_status: dict[str, tuple[datetime, str | None]] = {}
+        self._krx_entry_lock = threading.Lock()
 
     def describe(self) -> BrokerConfig:
         api_base_url = _resolve_api_base_url(self.settings)
@@ -903,6 +926,7 @@ class KisBrokerAdapter(BrokerAdapter):
         *,
         symbol: str,
         exchange: str = "KRX",
+        krx_buy_watch: bool = False,
     ) -> BrokerCurrentPrice | None:
         if exchange in {"NASD", "NYSE", "AMEX"}:
             return self._get_us_equity_current_price(
@@ -911,12 +935,21 @@ class KisBrokerAdapter(BrokerAdapter):
                 exchange=exchange,
             )
         config = self._configured()
+        entry = krx_buy_watch and exchange == "KRX" and self.settings.runtime_mode == "live"
+        path = KIS_ENTRY_PRICE_PATH if entry else KIS_CURRENT_PRICE_PATH
+        tr_id = KIS_ENTRY_PRICE_TR_ID if entry else KIS_CURRENT_PRICE_TR_ID
+        requested_at = datetime.now(UTC)
+        if entry:
+            # Invalidate an earlier permission before I/O, even on malformed responses.
+            pending = (requested_at, KIS_SINGLE_PRICE_UNAVAILABLE)
+            with self._krx_entry_lock:
+                self._krx_entry_status[symbol] = pending
         request_metadata = {
             "provider": self.provider,
-            "endpoint": KIS_CURRENT_PRICE_PATH,
+            "endpoint": path,
             "method": "GET",
-            "tr_id": KIS_CURRENT_PRICE_TR_ID,
-            "requested_at": datetime.now(UTC).isoformat(),
+            "tr_id": tr_id,
+            "requested_at": requested_at.isoformat(),
             "symbol": symbol,
             "exchange": exchange,
         }
@@ -926,10 +959,10 @@ class KisBrokerAdapter(BrokerAdapter):
         }
         try:
             response = self.http_client.get_json(
-                url=f"{config.api_base_url}{KIS_CURRENT_PRICE_PATH}",
+                url=f"{config.api_base_url}{path}",
                 headers=self.build_headers(
                     access_token,
-                    transaction_id=KIS_CURRENT_PRICE_TR_ID,
+                    transaction_id=tr_id,
                 ),
                 params=params,
                 timeout_seconds=self.settings.kis_request_timeout_seconds,
@@ -982,6 +1015,19 @@ class KisBrokerAdapter(BrokerAdapter):
         if price is None or price <= 0:
             return None
         received_at = datetime.now(UTC)
+        if entry:
+            if response.status_code != 200 or str(output.get("stck_shrn_iscd", symbol)).strip() != symbol:
+                raise BrokerAdapterError(
+                    "KIS entry price status or symbol mismatch", status_code=502,
+                    classification=BrokerErrorClassification.TRANSIENT, retryable=True,
+                )
+            reason = _single_price_reason(output)
+            # The adapter is shared by monitoring and order workers. An older
+            # in-flight quote must not overwrite a newer designation.
+            with self._krx_entry_lock:
+                if self._krx_entry_status.get(symbol) is pending:
+                    self._krx_entry_status[symbol] = (requested_at, reason)
+            body = {**body, "endpoint": path, "single_price_reason": reason}
         return BrokerCurrentPrice(
             symbol=symbol,
             exchange=exchange,
@@ -990,6 +1036,25 @@ class KisBrokerAdapter(BrokerAdapter):
             payload=body,
             freshness_source="transport_received_at_untrusted",
         )
+
+    def krx_entry_block_reason(
+        self, access_token: str, *, symbol: str, market_date: date,
+    ) -> str | None:
+        """Use only this adapter's live, same-session KIS designation."""
+        with self._krx_entry_lock:
+            cached = self._krx_entry_status.get(symbol)
+        if (
+            cached and cached[0].astimezone(KIS_TIMEZONE).date() == market_date
+            and cached[1] != KIS_SINGLE_PRICE_UNAVAILABLE
+        ):
+            return cached[1]
+        # Mixed buy/sell monitoring keeps the original sell quote endpoint.
+        self.get_current_price(access_token, symbol=symbol, krx_buy_watch=True)
+        with self._krx_entry_lock:
+            refreshed = self._krx_entry_status.get(symbol)
+        if not refreshed or refreshed[0].astimezone(KIS_TIMEZONE).date() != market_date:
+            return KIS_SINGLE_PRICE_UNAVAILABLE
+        return refreshed[1]
 
     def is_krx_trading_day(
         self,

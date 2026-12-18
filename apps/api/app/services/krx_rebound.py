@@ -63,6 +63,7 @@ _KST = timezone(timedelta(hours=9))
 def advance_rebound(
     previous: dict | None, *, observed_at: datetime, ask: Decimal, bid: Decimal | None,
     turnover: Decimal | None, day_low: Decimal | None, trigger: Decimal, stop: Decimal,
+    low_observed_at: str | None = None,
 ) -> dict | None:
     """Consume one source-timestamped quote. Never replay a previous approval."""
     if (
@@ -85,13 +86,21 @@ def advance_rebound(
     if not previous and ask > stop:
         return None
 
-    low = min(ask, day_low) if day_low is not None and day_low.is_finite() and day_low > 0 else ask
-    if previous:
-        old_low = Decimal(previous["low"])
-        if low < old_low:
-            previous = None
-        else:
-            low = old_low
+    # A resting ask can breach the stop without a single trade. Keep the
+    # breach latched, but never manufacture an execution low or a stop from it.
+    if day_low is None or not day_low.is_finite() or not 0 < day_low <= stop:
+        return {
+            "observed_at": now.isoformat(), "ready": False,
+            "original_stop": str(stop), "target": str(trigger),
+        }
+    low = day_low
+    if previous and (
+        previous.get("low_source") != "broker_current_price_payload"
+        or Decimal(previous["low"]) != low
+    ):
+        # The old tracker mixed asks and trades. Never transfer confirmation
+        # to a corrected low, even when the correction moves it upwards.
+        previous = None
 
     recovery = low + (trigger - stop) / 3
     tick = _tick(recovery)
@@ -101,6 +110,8 @@ def advance_rebound(
     state = {
         "observed_at": now.isoformat(), "ready": False, "original_stop": str(stop),
         "low": str(low), "floor": str(floor), "stop": str(protective), "target": str(trigger),
+        "low_source": "broker_current_price_payload",
+        "low_observed_at": previous["low_observed_at"] if previous else low_observed_at or now.isoformat(),
     }
     if (
         ask < floor or protective <= 0

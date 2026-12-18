@@ -83,7 +83,7 @@ def test_a_fresh_pullback_is_required_and_new_lows_reset_confirmation():
 def test_stop_and_floor_use_the_correct_band_on_each_side(low, expected_stop, expected_floor):
     state = krx_rebound.advance_rebound(
         None, observed_at=_START, ask=D(low), bid=None, turnover=None,
-        day_low=None, trigger=D(low + 85), stop=D(low),
+        day_low=D(low), trigger=D(low + 85), stop=D(low),
     )
     assert D(state["stop"]) == expected_stop
     assert D(state["floor"]) == expected_floor
@@ -95,3 +95,31 @@ def test_no_price_when_no_tick_can_satisfy_the_cost_contract():
         assert krx_rebound.price_cap(
             settings=Settings(), stop=D(3575), target=D(3760), spread=spread, short_term=False,
         ) is None
+
+
+def test_a_resting_ask_cannot_set_or_pin_a_session_trade_low():
+    state = krx_rebound.advance_rebound(
+        None, observed_at=_START, ask=D(6600), bid=D(6590), day_low=D(7640),
+        turnover=D(100), trigger=D(7870), stop=D(7720),
+    )
+    assert state["low"] == "7640"
+    assert not state["ready"]
+    assert "confirmed_at" not in state
+
+
+def test_rebound_forgets_unverified_lows_and_their_confirmation_on_restart():
+    previous = _advance(None, 0, 3640, 100)
+    previous = _advance(previous, 10, 3660, 110)
+    previous.pop("low_source", None)
+    previous["low"] = "3000"
+    state = _advance(json.loads(json.dumps(previous)), 20, 3620, 115)
+    assert state["low"] == "3580" and state["stop"] == "3575"
+    assert not state["ready"] and "confirmed_at" not in state
+
+
+def test_missing_trade_low_holds_the_watch_without_creating_prices():
+    waiting = _advance(None, 0, 3550, 100, low=0)
+    assert not waiting["ready"]
+    assert not any(key in waiting for key in ("low", "floor", "stop", "first_at"))
+    repaired = _advance(waiting, 15, 3640, 101)
+    assert repaired["low"] == "3580" and not repaired["ready"]

@@ -40,7 +40,7 @@ from app.broker.error_safety import (
     safe_broker_error_message,
     sanitize_broker_error_payload,
 )
-from app.broker.kis import kis_ledger_rate_limited
+from app.broker.kis import KIS_SINGLE_PRICE_UNAVAILABLE, KisBrokerAdapter, kis_ledger_rate_limited
 from app.core.config import Settings
 from app.models.runtime import (
     BrokerOrder,
@@ -216,6 +216,7 @@ from app.services.runtime_transitions import (
 UPBIT_PAPER_ALLOWED_SYMBOLS = frozenset({"KRW-BTC", "KRW-ETH"})
 RUNTIME_SAFETY_CONTROL_CLASSIFICATION = "runtime_safety_control"
 WATCH_BUY_EVIDENCE_FENCES = frozenset({
+    KIS_SINGLE_PRICE_UNAVAILABLE,
     "market_regime_final_evidence_unavailable",
     "final_broker_snapshot_unavailable",
     "core_buy_authority_missing",
@@ -6130,6 +6131,7 @@ def _persist_runtime_safety_fence(
             "market_regime_final_evidence_unavailable",
             "final_broker_snapshot_unavailable",
             "live_buy_rebound_changed",
+            KIS_SINGLE_PRICE_UNAVAILABLE,
             "live_buy_cumulative_liquidity_unavailable",
             "live_buy_recent_liquidity_unavailable",
             "live_buy_recent_liquidity_invalid",
@@ -7836,6 +7838,19 @@ def _load_automated_kis_buy_market_evidence(
                 ),
             )
 
+        if isinstance(adapter, KisBrokerAdapter):
+            try:
+                reason = adapter.krx_entry_block_reason(
+                    access_token, symbol=command.symbol, market_date=local_date,
+                )
+            except (BrokerAdapterError, OSError, ValueError):
+                reason = KIS_SINGLE_PRICE_UNAVAILABLE
+            if reason:
+                return AutomatedKisBuyMarketEvidence(
+                    context=None, is_domestic=True,
+                    failure=(reason, "automated KRX buy requires continuous trading eligibility"),
+                )
+
     context_getter = getattr(adapter, "get_live_market_context", None)
     if not callable(context_getter):
         return AutomatedKisBuyMarketEvidence(
@@ -8526,7 +8541,7 @@ def _automated_kis_buy_market_evidence_failure(
             or not Decimal(rebound["floor"]) <= executable_ask <= command.limit_price
             or context.bid is None or context.bid <= Decimal(rebound["stop"])
             or snapshot is None or not isinstance(snapshot.day_low, Decimal) or not snapshot.day_low.is_finite()
-            or snapshot.day_low < Decimal(rebound["low"])
+            or snapshot.day_low != Decimal(rebound["low"])
         ):
             return ("live_buy_rebound_changed", "fresh book and session low no longer support the audited rebound")
         state = core_quantity_state(db=db, item=plan_item, exclude_order_id=current_order.id)
