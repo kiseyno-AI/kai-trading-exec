@@ -4802,6 +4802,29 @@ def _place_broker_order_serialized(
                     "market_regime_final_boundary": metrics,
                 },
             )
+        if sell_market_evidence is not None:
+            # Inventory and authority reads can outlive the verified bid.
+            # Check the bound quote and account on the same post-lock clock.
+            immediate_boundary_checked_at = _final_buy_boundary_checked_at(
+                settings=settings, requested_at=immediate_boundary_checked_at,
+            )
+            sell_failure = _automated_kis_sell_market_evidence_failure(
+                settings=settings, command=routed_command, plan_item=plan_item,
+                evidence=sell_market_evidence, reference_at=immediate_boundary_checked_at,
+            )
+            if sell_failure is not None:
+                block_reason, message = sell_failure
+                return _persist_runtime_safety_fence(
+                    settings=settings, db=db, order=order, plan_item=plan_item,
+                    command=routed_command, control_state=control_state,
+                    block_reason_override=block_reason, message_override=message,
+                    retry_after_at_override=immediate_boundary_checked_at + timedelta(
+                        seconds=settings.monitoring_watch_buy_retry_cooldown_seconds
+                    ),
+                    plan_item_status_override=(
+                        f"{plan_item.intent}_monitoring" if plan_item is not None else None
+                    ),
+                )
         immediate_snapshot_failure = _final_automated_kis_snapshot_failure(
             settings=settings,
             adapter=adapter,

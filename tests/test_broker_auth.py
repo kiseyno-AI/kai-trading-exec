@@ -24250,9 +24250,12 @@ def test_live_monitoring_sell_rechecks_executable_bid_after_position_reservation
     engine.dispose()
 
 
-@pytest.mark.parametrize("fail_audit", [False, True])
+@pytest.mark.parametrize(
+    ("fail_audit", "db_wait_seconds"),
+    [(False, 0), (True, 0), (False, 30), (False, 31)],
+)
 def test_live_krx_single_price_protective_sell_binds_final_bid(
-    monkeypatch: pytest.MonkeyPatch, fail_audit: bool,
+    monkeypatch: pytest.MonkeyPatch, fail_audit: bool, db_wait_seconds: int,
 ) -> None:
     warnings = []
     if fail_audit:
@@ -24263,20 +24266,36 @@ def test_live_krx_single_price_protective_sell_binds_final_bid(
 
         monkeypatch.setattr(broker_orders_service, "_execution_quote_event_fields", fail)
     triggered_at = datetime(2026, 9, 10, 7, 0, tzinfo=UTC)
+    clock_at = triggered_at
+    quote_reads = []
     executable_bid = Decimal("99")
+    check_inventory = broker_orders_service._evaluate_automated_family_sell_boundary
+
+    def delayed_inventory(**kwargs):
+        nonlocal clock_at
+        result = check_inventory(**kwargs)
+        # Simulate the last inventory read stalling after the bid was verified.
+        if kwargs.get("exclude_order_id") and len(quote_reads) == 1:
+            clock_at += timedelta(seconds=db_wait_seconds)
+        return result
+
+    monkeypatch.setattr(
+        broker_orders_service, "_evaluate_automated_family_sell_boundary", delayed_inventory
+    )
     monkeypatch.setattr(
         broker_orders_service,
         "_final_buy_boundary_checked_at",
-        lambda **_kwargs: triggered_at,
+        lambda **_kwargs: clock_at,
     )
 
     class SinglePriceBidAdapter(StubBrokerAdapter):
         def get_live_market_context(self, access_token: str, **kwargs: object):
             assert access_token
+            quote_reads.append(clock_at)
             return BrokerLiveMarketContext(
                 symbol=str(kwargs["symbol"]),
                 exchange=str(kwargs["exchange"]),
-                observed_at=triggered_at,
+                observed_at=clock_at,
                 bid=executable_bid,
                 ask=Decimal("100"),
                 normal_ordering_available=True,
@@ -24390,19 +24409,35 @@ def test_live_krx_single_price_protective_sell_binds_final_bid(
             entry_price=Decimal("105"),
         )
         session.commit()
-        result = monitoring_service._place_monitoring_order(
-            settings=settings,
-            db=session,
-            adapter=adapter,
-            item=item,
-            quantity=5,
-            observed_price=executable_bid,
-            trigger_reason="stop_sell",
-            trigger_metadata=None,
-            triggered_at=triggered_at,
-            freshness_reference_at=triggered_at,
-            deterministic_sell_quantity_cap=5,
-        )
+
+        def submit():
+            return monitoring_service._place_monitoring_order(
+                settings=settings,
+                db=session,
+                adapter=adapter,
+                item=item,
+                quantity=5,
+                observed_price=executable_bid,
+                trigger_reason="stop_sell",
+                trigger_metadata=None,
+                triggered_at=triggered_at,
+                freshness_reference_at=triggered_at,
+                deterministic_sell_quantity_cap=5,
+            )
+
+        result = submit()
+        assert quote_reads == [triggered_at]
+        if db_wait_seconds > settings.monitoring_max_quote_age_seconds:
+            assert result.status_code == 409, result.payload
+            assert result.payload["block_reason"] == "live_sell_quote_stale"
+            assert not adapter.order_calls
+            session.refresh(item)
+            assert item.status == "stop_sell_monitoring"
+            clock_at += timedelta(seconds=settings.monitoring_watch_buy_retry_cooldown_seconds + 1)
+            triggered_at = clock_at
+            executable_bid = Decimal("98")
+            result = submit()
+            assert len(quote_reads) == 2
 
     assert result.status_code == 201, result.payload
     assert len(adapter.order_calls) == 1
@@ -24416,10 +24451,10 @@ def test_live_krx_single_price_protective_sell_binds_final_bid(
             select(BrokerOrder).where(BrokerOrder.execution_plan_item_id == item_id)
         )
         assert order is not None
-        assert order.request_metadata["final_broker_command"]["limit_price"] == "99"
+        assert order.request_metadata["final_broker_command"]["limit_price"] == str(executable_bid)
         assert order.request_metadata["final_sell_quote_evidence"][
             "executable_bid"
-        ] == "99"
+        ] == str(executable_bid)
         ack = next(event for event in order.events if event.event_type == "submit_acknowledged")
         quote = ack.payload["execution_quote_evidence"]
         if fail_audit:
@@ -24428,7 +24463,7 @@ def test_live_krx_single_price_protective_sell_binds_final_bid(
             assert "sensitive detail" not in str(warnings)
         else:
             assert quote["side"] == "sell"
-            assert quote["bid"] == "99" and quote["ask"] == "100"
+            assert quote["bid"] == str(executable_bid) and quote["ask"] == "100"
             assert quote["decision_at"] == triggered_at.isoformat()
             assert quote["session"] == "krx_after_single_price"
             assert quote["order_type"] == submitted.order_type
