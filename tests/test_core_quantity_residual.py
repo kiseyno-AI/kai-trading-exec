@@ -3,7 +3,8 @@ from decimal import Decimal
 
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.orm import selectinload
 
 from app.api.schemas.execution import PlaceOrderRequest
 from app.core.config import Settings
@@ -13,6 +14,26 @@ from app.services import broker_orders, core_quantity, execution_jobs, monitorin
 from test_broker_auth import StubBrokerAdapter, build_order_placement, build_token_grant, _test_kis_execution_scope, _use_historical_broker_boundary
 from test_core_handoff_v4 import _build_test_app, _refresh_material_fingerprint
 from test_core_quantity import core_plan, revision_request
+
+
+def test_first_core_order_key_only_reads_the_order_chain():
+    app, engine = _build_test_app()
+    with TestClient(app) as client:
+        assert client.post('/v4/execution-plans', json=core_plan()).status_code == 201
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(select(ExecutionPlanItem).where(
+                ExecutionPlanItem.side == 'buy',
+            ).options(selectinload(ExecutionPlanItem.plan)))
+            reads = []
+
+            @event.listens_for(db, 'do_orm_execute')
+            def capture_read(query):
+                if query.is_select:
+                    reads.append(query.bind_mapper.class_)
+
+            assert core_quantity.core_quantity_idempotency_key(item=entry, base_key='first') == 'first'
+            assert reads == [BrokerOrder]
+    engine.dispose()
 
 
 @pytest.mark.parametrize('watch', [False, True])
