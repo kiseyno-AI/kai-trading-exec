@@ -1114,7 +1114,28 @@ A final `core_buy_authority_superseded` fence can include
 Each submission attempt retains its own evidence. Early correction reads
 are local to the process that accepted the observation. Other processes retain
 the normal cache deadline and block conflicting observations. An interrupted
-sector retry consumes the one early attempt until the original cache expires.
+sector retry consumes the foreground attempt until the original cache expires.
+
+The live KIS monitor prepares read-only evidence in independent workers during
+the regular session for current, positively allocated Core watch plans.
+`GET /runtime/status` exposes the most recent attempt per lane under
+`liveness.monitoring.evidence_preparation` (status and timestamp only).
+The market worker refreshes Core evidence every 15 seconds when healthy.
+Trusted asks within 2% of a trigger qualify for staggered sector reads, at
+most one worker start per five seconds. A transient gap qualifies for retry
+after 5, 10, 20, 40 and then 60 seconds. Refresh failures do not renew proof.
+Within 1%, a shared account read can supply initial sizing once, subject to
+the same account configuration, active token generation, complete balances
+and open orders, same session and a ten-second age limit including I/O.
+A miss falls back to normal sizing. Domestic submission, cancellation and
+reconciliation changes invalidate prepared evidence. All later submission
+checks still require their own evidence. The existing KIS shared and ledger
+limits apply. These distances control reads only.
+
+A transient pre-send evidence fence requires a newer executable ask that
+still qualifies and a complete re-evaluation after any applicable cooldown.
+A broker rejection, uncertain send or missing non-submission proof cannot
+be retried by this path.
 
 Final turnover or market/sector evidence fences also persist an optional
 `final_evidence` object in order `response_metadata`, the `submission_blocked`
