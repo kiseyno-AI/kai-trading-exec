@@ -1119,7 +1119,7 @@ sector retry consumes the foreground attempt until the original cache expires.
 The live KIS monitor prepares read-only evidence in independent workers during
 the regular session for current, positively allocated Core watch plans.
 `GET /runtime/status` exposes the most recent attempt per lane under
-`liveness.monitoring.evidence_preparation` (status and timestamp only).
+`liveness.autonomous.monitoring.evidence_preparation` (status and timestamp only).
 The market worker refreshes Core evidence every 15 seconds when healthy.
 Trusted asks within 2% of a trigger qualify for staggered sector reads, at
 most one worker start per five seconds. A transient gap qualifies for retry
