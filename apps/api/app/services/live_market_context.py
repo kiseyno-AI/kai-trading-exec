@@ -176,8 +176,11 @@ def load_live_market_regime_context(
                 _CACHE["error"] = "timeout"
                 _CACHE["last_refresh_at"] = checked_at
                 return fallback
-        _CACHE["loaded_at"] = checked_at
-        _CACHE["last_refresh_at"] = checked_at
+        # The early read may return the same conflicting observation. It can
+        # update the evidence but must never postpone the scheduled refresh.
+        if not correcting or current is None:
+            _CACHE["loaded_at"] = checked_at
+            _CACHE["last_refresh_at"] = checked_at
         _CACHE["context"] = dict(context)
         _CACHE["error"] = context.get("market_context_error")
         _CACHE["identity"] = cache_identity

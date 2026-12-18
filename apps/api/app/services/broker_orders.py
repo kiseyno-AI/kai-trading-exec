@@ -3185,7 +3185,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=boundary_block_reason,
-                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
+                authority_details=authority_details,
                 risk_off_fence=(boundary_block_reason == "hourly_plan_risk_off"),
             )
         account_route_mismatch = _plan_item_account_route_mismatch(
@@ -3238,7 +3238,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=scoped_authority_reason,
-                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
+                authority_details=authority_details,
                 message_override=(
                     "broker submission was fenced because the scoped Core KRX "
                     "buy authority is missing, blocked, or stale"
@@ -3842,7 +3842,7 @@ def _place_broker_order_serialized(
                     command=routed_command,
                     control_state=control_state,
                     block_reason_override=boundary_block_reason,
-                    final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
+                    authority_details=authority_details,
                     risk_off_fence=(boundary_block_reason == "hourly_plan_risk_off"),
                 )
             account_route_mismatch = _plan_item_account_route_mismatch(
@@ -3895,7 +3895,7 @@ def _place_broker_order_serialized(
                     command=routed_command,
                     control_state=control_state,
                     block_reason_override=scoped_authority_reason,
-                    final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
+                    authority_details=authority_details,
                     message_override=(
                         "broker submission was fenced because the scoped Core KRX "
                         "buy authority is missing, blocked, or stale"
@@ -4530,7 +4530,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=immediate_boundary_block_reason,
-                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
+                authority_details=authority_details,
                 risk_off_fence=(
                     immediate_boundary_block_reason == "hourly_plan_risk_off"
                 ),
@@ -4570,7 +4570,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=immediate_scoped_authority_reason,
-                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
+                authority_details=authority_details,
                 message_override=(
                     "broker submission was fenced because the scoped Core KRX "
                     "buy authority expired immediately before the broker call"
@@ -4614,7 +4614,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=post_lock_boundary_block_reason,
-                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
+                authority_details=authority_details,
                 risk_off_fence=(
                     post_lock_boundary_block_reason == "hourly_plan_risk_off"
                 ),
@@ -4654,7 +4654,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=post_lock_scoped_authority_reason,
-                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
+                authority_details=authority_details,
                 message_override=(
                     "broker submission was fenced because scoped Core KRX buy "
                     "authority aged out while acquiring the final database lock"
@@ -6088,7 +6088,10 @@ def _persist_runtime_safety_fence(
     retryable_override: bool = True,
     permanent_rejection: bool = False,
     final_evidence: dict[str, object] | None = None,
+    authority_details: dict[str, object] | None = None,
 ) -> PlaceBrokerOrderResult:
+    if authority_details and authority_details.get("mismatch"):
+        final_evidence = {**(final_evidence or {}), "market_authority": authority_details}
     evidence_payload = (
         {"final_evidence": _final_evidence_audit_payload(final_evidence)}
         if final_evidence is not None

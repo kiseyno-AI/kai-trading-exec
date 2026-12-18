@@ -301,7 +301,7 @@ def test_http_contract_keeps_legacy_shape_and_restores_after_legacy_block():
     engine.dispose()
 
 
-@pytest.mark.parametrize("refresh", ["corrected", "older", "timeout", "newer", "peer_missing", "missing_hash"])
+@pytest.mark.parametrize("refresh", ["corrected", "older", "timeout", "newer", "peer_missing", "missing_hash", "unchanged"])
 @pytest.mark.parametrize("watch", [True, False])
 def test_same_minute_core_correction_rechecks_only_on_next_unlocked_read(
     runtime, monkeypatch, refresh, watch,
@@ -336,7 +336,7 @@ def test_same_minute_core_correction_rechecks_only_on_next_unlocked_read(
         if refresh == "timeout":
             raise TimeoutError
         offset = {"older": -60, "newer": 1}.get(refresh, 0)
-        result = context("c", START + timedelta(seconds=offset))
+        result = context("a" if refresh == "unchanged" else "c", START + timedelta(seconds=offset))
         if refresh == "peer_missing":
             del result["market_regime_context"]["markets"]["KOSDAQ"]
         if refresh == "missing_hash":
@@ -370,6 +370,8 @@ def test_same_minute_core_correction_rechecks_only_on_next_unlocked_read(
         market.load_live_market_regime_context(settings=settings, now=now)
     assert len(fetches) == 1
     assert reason(env, pi, 2) == expected
+    if refresh not in {"corrected", "newer"}:
+        assert market._CACHE["loaded_at"] == START
     assert details["mismatch"] == "same_time_correction"
     assert details["market"] == "KOSPI"
     assert details["cached_observed_at"] == details["approved_observed_at"]

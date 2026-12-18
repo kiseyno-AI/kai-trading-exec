@@ -1800,3 +1800,30 @@ def test_late_sector_timeout_keeps_ready_projection(monkeypatch: pytest.MonkeyPa
     result = load_cached_live_sector_regime_context(**options, now=start + timedelta(seconds=5))
     assert result["sector_context_status"] == "ready"
     assert calls == ["005930", "005930"]
+
+
+def test_interrupted_early_sector_retry_waits_for_original_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
+    settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test",
+                        market_context_cache_ttl_seconds=60)
+    attempts = iter([TimeoutError(), RuntimeError(), _live_sector_projection()])
+
+    def fetch(**kwargs):
+        result = next(attempts)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def read(second):
+        return load_live_sector_regime_context(
+            settings=settings, symbol="005930", source_market_date="2026-11-04",
+            now=start + timedelta(seconds=second), before_submission=True,
+        )["sector_context_status"]
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fetch)
+    _clear_sector_cache()
+    assert read(0) == "unavailable"
+    with pytest.raises(RuntimeError):
+        read(5)
+    assert read(59) == "unavailable"
+    assert read(60) == "ready"

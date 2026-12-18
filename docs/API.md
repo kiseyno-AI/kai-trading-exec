@@ -1111,7 +1111,10 @@ This diagnostic has no effect on retries or reconciliation.
 A final `core_buy_authority_superseded` fence can include
 `final_evidence.market_authority` with `market`, `approved_observed_at`,
 `cached_observed_at` and `mismatch` (`newer_observation` or `same_time_correction`).
-Each submission attempt retains its own evidence.
+Each submission attempt retains its own evidence. Early correction reads
+are local to the process that accepted the observation. Other processes retain
+the normal cache deadline and block conflicting observations. An interrupted
+sector retry consumes the one early attempt until the original cache expires.
 
 Final turnover or market/sector evidence fences also persist an optional
 `final_evidence` object in order `response_metadata`, the `submission_blocked`
