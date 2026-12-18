@@ -2592,6 +2592,7 @@ class KisBrokerAdapter(BrokerAdapter):
                 "KIS hashkey response is missing HASH",
                 status_code=502,
                 classification=BrokerErrorClassification.AUTH,
+                normalized_status=NormalizedBrokerOrderStatus.FAILED,
                 request_metadata=metadata,
                 request_payload=request_payload,
                 response_payload=response.payload,
@@ -2866,7 +2867,8 @@ def _extract_reconcile_order_info(
             or _parse_int(row.get("rmn_qty")) != 0
         ):
             return None
-        if cancel_flag == "Y" and not rejected and canceled == requested_quantity - filled_quantity > 0:
+        unfilled = requested_quantity - filled_quantity
+        if cancel_flag == "Y" and not rejected and unfilled > 0 and canceled == unfilled:
             terminal = "canceled"
         elif cancel_flag == "N" and not canceled and not filled_quantity and rejected == requested_quantity:
             terminal = "rejected"

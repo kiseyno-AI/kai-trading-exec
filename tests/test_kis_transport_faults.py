@@ -110,7 +110,9 @@ def test_http_error_requires_unambiguous_kis_rejection(monkeypatch, status, payl
     assert _broker_error_has_rejection_acknowledgement(caught.value) is rejected
 
 
-@pytest.mark.parametrize("stage", ["hashkey", "order", "bad_http", "conflicting_http", "conflicting_ok"])
+@pytest.mark.parametrize("stage", [
+    "hashkey", "missing_hash", "order", "bad_http", "conflicting_http", "conflicting_ok", "zero_ack",
+])
 def test_sell_failure_is_unsubmitted_only_before_the_order_boundary(tmp_path, monkeypatch, stage):
     from decimal import Decimal
 
@@ -139,8 +141,12 @@ def test_sell_failure_is_unsubmitted_only_before_the_order_boundary(tmp_path, mo
 
     def send(request, **kwargs):
         calls.append(request.selector)
+        if stage == "missing_hash":
+            return Response(b'{}')
         if request.selector == kis.KIS_HASHKEY_PATH and stage != "hashkey":
             return Response(b'{"HASH":"test"}')
+        if stage == "zero_ack":
+            return Response(b'{"rt_cd":"0","output":{"ODNO":"0000000000"}}')
         if stage == "bad_http":
             raise HTTPError(request.full_url, 500, "error", {}, BytesIO(b'{"rt_cd":"bad"}'))
         body = b'{"rt_cd":"1","msg_cd":"APBK1943","output":{"ODNO":"1234567890"}}'
@@ -163,8 +169,10 @@ def test_sell_failure_is_unsubmitted_only_before_the_order_boundary(tmp_path, mo
             "order_type": "limit", "limit_price": "14300", "time_in_force": "day", "exchange": "KRX",
         }
         response = client.post("/orders", json=command)
-        assert response.status_code == 503, response.text
-        unknown = stage != "hashkey"
+        assert response.status_code in {502, 503}, response.text
+        unknown = stage not in {"hashkey", "missing_hash"}
+        if stage == "missing_hash":
+            assert response.json()["order"]["status"] == "failed"
         assert response.json()["manual_reconciliation_required"] is unknown
         event = response.json()["order"]["events"][-1]
         assert event["event_type"] == (
