@@ -24430,6 +24430,9 @@ def test_live_krx_single_price_protective_sell_binds_final_bid(
         if db_wait_seconds > settings.monitoring_max_quote_age_seconds:
             assert result.status_code == 409, result.payload
             assert result.payload["block_reason"] == "live_sell_quote_stale"
+            assert result.payload["retry_after_at"] == (
+                clock_at + timedelta(seconds=settings.monitoring_watch_buy_retry_cooldown_seconds)
+            ).isoformat()
             assert not adapter.order_calls
             session.refresh(item)
             assert item.status == "stop_sell_monitoring"
