@@ -661,6 +661,7 @@ class KisBrokerAdapter(BrokerAdapter):
                 payload=body,
                 request_metadata=request_metadata,
                 request_payload=request_payload,
+                domestic_stock_buy=request.side == "buy" and request.asset_class == "stock",
             )
 
         output = body.get("output")
@@ -4454,11 +4455,30 @@ def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
     return sanitized
 
 
+def _domestic_buy_rejection_code(message: object) -> str:
+    """Return diagnostic evidence only, independent of order state or retries."""
+    text = "".join(message.split()) if isinstance(message, str) else ""
+    patterns = {
+        "KIS_SELF_TRADE": r"자전(?:거래|매매)|자기체결",
+        "KIS_INSUFFICIENT_BALANCE": (
+            r"(?:예수금|잔고|잔액|증거금)이?부족|(?:주문|매수)가능금액을?초과"
+        ),
+        "KIS_INVALID_QUANTITY": r"(?:주문|매수)(?:가능)?수량(?:을?초과|오류|이잘못)",
+        "KIS_INVALID_PRICE_TICK": r"호가단위(?:가?맞지않|오류|위반|불일치|에맞지않)",
+        "KIS_TRADING_RESTRICTED": r"(?:거래|매매|매수)(?:정지|제한|금지)|주문불가종목",
+    }
+    matches = [code for code, pattern in patterns.items() if re.search(pattern, text)]
+    if len(matches) != 1 or any(word in text for word in ("해제", "아닙니다", "아님")):
+        return "KIS_UNCLASSIFIED"
+    return matches[0]
+
+
 def _business_error(
     *,
     payload: dict[str, object],
     request_metadata: dict[str, object],
     request_payload: dict[str, object],
+    domestic_stock_buy: bool = False,
 ) -> BrokerAdapterError:
     code = _optional_string(payload.get("msg_cd"))
     raw_error_message = _error_message(payload)
@@ -4471,6 +4491,16 @@ def _business_error(
         BrokerErrorClassification.RATE_LIMIT,
         BrokerErrorClassification.TRANSIENT,
     }
+    response_metadata = None
+    if domestic_stock_buy:
+        # Reserve the diagnostic for local use. Never trust a broker-supplied
+        # category or infer one from the broker code alone.
+        payload = dict(payload)
+        payload.pop("order_rejection", None)
+        if not retryable and re.fullmatch(r"-?[1-9][0-9]{0,2}", str(payload.get("rt_cd")).strip()):
+            response_metadata = {
+                "order_rejection": {"code": _domestic_buy_rejection_code(payload.get("msg1"))}
+            }
     return BrokerAdapterError(
         safe_broker_error_message(raw_error_message),
         status_code=503 if retryable else 422,
@@ -4483,6 +4513,7 @@ def _business_error(
             else NormalizedBrokerOrderStatus.REJECTED
         ),
         request_metadata=dict(request_metadata),
+        response_metadata=response_metadata,
         request_payload=dict(request_payload),
         response_payload=_safe_error_payload(payload),
         observed_at=datetime.now(UTC),

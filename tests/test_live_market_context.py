@@ -1672,9 +1672,10 @@ def test_account_sector_enrichment_requires_complete_account_truth(
     assert enriched["open_orders_complete"] is False
 
 
+@pytest.mark.parametrize("before_submission, retry_seconds", [(False, 10), (True, 5)])
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_sector_timeout_can_recover_before_final_lock_without_retrying_inside_it(
-    monkeypatch: pytest.MonkeyPatch, wrapped: bool,
+    monkeypatch: pytest.MonkeyPatch, wrapped: bool, before_submission: bool, retry_seconds: int,
 ) -> None:
     calls = []
 
@@ -1694,14 +1695,16 @@ def test_sector_timeout_can_recover_before_final_lock_without_retrying_inside_it
         symbol="005930", source_market_date="2026-11-04",
     )
     start = datetime(2026, 11, 5, 1, 0, 10, tzinfo=UTC)
-    for delay in (0, 9):
-        result = load_live_sector_regime_context(**options, now=start + timedelta(seconds=delay))
+    for delay in (0, retry_seconds - 1):
+        result = load_live_sector_regime_context(
+            **options, now=start + timedelta(seconds=delay), before_submission=before_submission,
+        )
         assert result["sector_context_reason"] == "live_sector_context_fetch_failed"
         assert "sector_context" not in result
-    later = start + timedelta(seconds=12)
+    later = start + timedelta(seconds=retry_seconds)
     assert load_cached_live_sector_regime_context(**options, now=later)["sector_context_status"] == "unavailable"
     assert calls == ["005930"]
-    recovered = load_live_sector_regime_context(**options, now=later)
+    recovered = load_live_sector_regime_context(**options, now=later, before_submission=before_submission)
     assert recovered["sector_context_status"] == "ready"
     assert load_cached_live_sector_regime_context(**options, now=later) == recovered
     assert load_live_sector_regime_context(**options, now=later + timedelta(seconds=15)) == recovered
@@ -1719,10 +1722,10 @@ def test_invalid_sector_response_keeps_normal_failure_cache(monkeypatch: pytest.
     _clear_sector_cache()
     settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test",
                         market_context_cache_ttl_seconds=60)
-    for second in (10, 25):
+    for second in (10, 15, 25):
         result = load_live_sector_regime_context(
             settings=settings, symbol="005930", source_market_date="2026-11-04",
-            now=datetime(2026, 11, 5, 1, 0, second, tzinfo=UTC),
+            now=datetime(2026, 11, 5, 1, 0, second, tzinfo=UTC), before_submission=second == 15,
         )
         assert result["sector_context_status"] == "unavailable"
     assert calls == ["005930"]
@@ -1747,3 +1750,53 @@ def test_repeated_sector_timeout_backs_off_after_one_early_recheck(monkeypatch: 
         )
         assert result["sector_context_status"] == "unavailable"
         assert len(calls) == count
+
+
+def test_submission_and_regular_reads_share_one_sector_timeout_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
+    options = dict(
+        settings=Settings(market_context_enabled=True, market_context_base_url="http://core.test",
+                          market_context_cache_ttl_seconds=60),
+        symbol="005930", source_market_date="2026-11-04",
+    )
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs["symbol"])
+        if len(calls) == 2:
+            # Another reader reaches the ten-second mark while the pre-submit fetch is in flight.
+            load_live_sector_regime_context(**options, now=start + timedelta(seconds=10))
+        raise TimeoutError()
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fail)
+    _clear_sector_cache()
+    for delay in (0, 5, 11, 64):
+        result = load_live_sector_regime_context(
+            **options, now=start + timedelta(seconds=delay), before_submission=delay > 0,
+        )
+        assert result["sector_context_status"] == "unavailable"
+    assert calls == ["005930", "005930"]
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_late_sector_timeout_keeps_ready_projection(monkeypatch: pytest.MonkeyPatch, offset: int) -> None:
+    start = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
+    options = dict(
+        settings=Settings(market_context_enabled=True, market_context_base_url="http://core.test"),
+        symbol="005930", source_market_date="2026-11-04",
+    )
+    calls = []
+
+    def fetch(**kwargs):
+        calls.append(kwargs["symbol"])
+        if len(calls) == 1:
+            load_live_sector_regime_context(**options, now=start + timedelta(seconds=offset))
+            raise TimeoutError()
+        return _live_sector_projection()
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fetch)
+    _clear_sector_cache()
+    load_live_sector_regime_context(**options, now=start)
+    result = load_cached_live_sector_regime_context(**options, now=start + timedelta(seconds=5))
+    assert result["sector_context_status"] == "ready"
+    assert calls == ["005930", "005930"]

@@ -953,6 +953,16 @@ def apply_core_buy_authority_observation(
     needs_projection = state.projection_pending
     db.commit()
 
+    if command.market_policy and freshness_failure is None:
+        from app.services.live_market_context import mark_market_correction
+
+        for leg in command.market_evidence:
+            if leg.action == "allow" and leg.market not in blocks and leg.observed_at and leg.breadth_fingerprint:
+                mark_market_correction(
+                    settings=settings, now=received_at, market=leg.market,
+                    observed_at=leg.observed_at, fingerprint=leg.breadth_fingerprint,
+                )
+
     changed = 0
     if needs_projection:
         changed = _project_scope(
@@ -1499,15 +1509,21 @@ def core_buy_authority_block_reason(
                 current_at = datetime.fromisoformat(str(current.get("observed_at")))
             except (TypeError, ValueError):
                 continue
-            if current_at.tzinfo is not None and _utc(current_at) > _utc(accepted.observed_at):
-                return "core_buy_authority_superseded"
+            newer = current_at.tzinfo is not None and _utc(current_at) > _utc(accepted.observed_at)
             current_hash = current.get("breadth_fingerprint")
-            if (
+            if newer or (
                 isinstance(current_hash, str) and current_hash != accepted.breadth_fingerprint
                 and (accepted.breadth_fingerprint is None or (
                     current_at.tzinfo is not None and _utc(current_at) == _utc(accepted.observed_at)
                 ))
             ):
+                if authority_details is not None and accepted.observed_at and current_at.tzinfo:
+                    authority_details.update(
+                        market=accepted.market,
+                        mismatch="newer_observation" if newer else "same_time_correction",
+                        approved_observed_at=_utc(accepted.observed_at).isoformat(),
+                        cached_observed_at=_utc(current_at).isoformat(),
+                    )
                 return "core_buy_authority_superseded"
     return None
 

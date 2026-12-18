@@ -30,6 +30,7 @@ _CACHE: dict[str, object] = {
     "identity": None,
 }
 _SECTOR_TIMEOUT_RECHECK = timedelta(seconds=10)
+_SECTOR_SUBMISSION_TIMEOUT_RECHECK = timedelta(seconds=5)
 _SECTOR_CACHE_LOCK = threading.Lock()
 _SECTOR_CACHE: dict[tuple[object, ...], dict[str, object]] = {}
 
@@ -68,7 +69,48 @@ _OPTIONAL_MARKET_CONTEXT_MISSING_FIELDS = frozenset(
 )
 
 
-def load_live_market_regime_context(*, settings: Settings, now: datetime | None = None) -> dict[str, object]:
+def _market_legs(context: dict[str, object] | None) -> dict[str, Any]:
+    regime = context.get("market_regime_context") if context else None
+    legs = regime.get("markets") if isinstance(regime, dict) else None
+    return legs if isinstance(legs, dict) else {}
+
+
+def mark_market_correction(
+    *, settings: Settings, now: datetime, market: str, observed_at: datetime, fingerprint: str,
+) -> None:
+    """Acknowledge without I/O. Keep the conflicting proof until a pre-lock read verifies it."""
+    with _CACHE_LOCK:
+        current = _read_market_cache(
+            settings=settings, checked_at=now, cache_identity=_market_context_cache_identity(settings),
+        )
+        leg = _market_legs(current).get(market)
+        if (
+            isinstance(leg, dict) and _aware_datetime(leg.get("observed_at")) == observed_at
+            and leg.get("breadth_fingerprint") != fingerprint
+            and _CACHE.get(f"attempted_{market}") != (observed_at, fingerprint)
+        ):
+            _CACHE[f"attempted_{market}"] = (observed_at, fingerprint)
+            _CACHE["correction_pending"] = True
+
+
+def _preserves_market_proof(
+    current: dict[str, object], replacement: dict[str, object], checked_at: datetime,
+) -> bool:
+    legs = _market_legs(replacement)
+    for market, old in _market_legs(current).items():
+        new = legs.get(market)
+        if not isinstance(new, dict) or not live_market_breadth_is_current(new, checked_at=checked_at):
+            return False
+        old_time = _aware_datetime(old.get("observed_at"))
+        new_time = _aware_datetime(new.get("observed_at"))
+        if not old_time or not new_time or new_time < old_time or not new.get("breadth_fingerprint"):
+            return False
+    return True
+
+
+def load_live_market_regime_context(
+    *, settings: Settings, now: datetime | None = None, correction_only: bool = False,
+) -> dict[str, object]:
     if not settings.market_context_enabled or not settings.market_context_base_url:
         return {}
 
@@ -78,8 +120,13 @@ def load_live_market_regime_context(*, settings: Settings, now: datetime | None 
         current = _read_market_cache(
             settings=settings, checked_at=checked_at, cache_identity=cache_identity, require_all=True,
         )
-        if current is not None:
-            return current
+        correcting = _CACHE.get("identity") == cache_identity and _CACHE.pop("correction_pending", False)
+        if not correcting and (current is not None or correction_only):
+            return current or {}
+        if correcting and current is None:
+            current = _read_market_cache(
+                settings=settings, checked_at=checked_at, cache_identity=cache_identity,
+            )
         before_fetch = _CACHE.get("context")
 
     started = monotonic()
@@ -100,6 +147,13 @@ def load_live_market_regime_context(*, settings: Settings, now: datetime | None 
         }
 
     with _CACHE_LOCK:
+        if correcting and current is not None:
+            # A missing, failed or older replacement must never erase a veto or extend its TTL.
+            if _CACHE.get("context") is not before_fetch or not _preserves_market_proof(current, context, checked_at):
+                return _read_market_cache(
+                    settings=settings, checked_at=checked_at + timedelta(seconds=monotonic() - started),
+                    cache_identity=cache_identity,
+                ) or {"market_context_status": "unavailable", "market_regime_context": {}}
         # Other readers can refresh the cache while this request waits for Core.
         loaded_at = _CACHE.get("loaded_at")
         if (
@@ -163,6 +217,7 @@ def load_live_sector_regime_context(
     symbol: str,
     source_market_date: date | str | None,
     now: datetime | None = None,
+    before_submission: bool = False,
 ) -> dict[str, object]:
     """Load current-session sector performance plus verified sector identity.
 
@@ -200,7 +255,9 @@ def load_live_sector_regime_context(
         settings=settings,
         cache_key=cache_key,
         checked_at=checked_at,
-        allow_refresh=True,
+        timeout_recheck_after=(
+            _SECTOR_SUBMISSION_TIMEOUT_RECHECK if before_submission else _SECTOR_TIMEOUT_RECHECK
+        ),
     )
     if cached is not None:
         return cached
@@ -234,14 +291,25 @@ def load_live_sector_regime_context(
     with _SECTOR_CACHE_LOCK:
         previous = _SECTOR_CACHE.get(cache_key, {})
         previous_at = previous.get("loaded_at")
+        previous_context = previous.get("context")
+        if isinstance(previous_at, datetime) and (
+            previous_at > checked_at
+            or (
+                previous_at == checked_at
+                and isinstance(previous_context, dict)
+                and previous_context.get("sector_context_status") == "ready"
+            )
+        ):
+            # A slower request cannot replace a newer result or a same-cycle success.
+            return context
         early_recheck = (
-            previous.get("retry_timeout_early") is True
+            previous.get("timeout_retry") == "claimed"
             and isinstance(previous_at, datetime)
             and timedelta(0) <= checked_at - previous_at < timedelta(seconds=settings.market_context_cache_ttl_seconds)
         )
         _SECTOR_CACHE[cache_key] = {
             # A second timeout must wait out the normal TTL to bound load on Core.
-            "retry_timeout_early": timed_out and not early_recheck,
+            "timeout_retry": "available" if timed_out and not early_recheck else None,
             "loaded_at": checked_at,
             "context": dict(context),
         }
@@ -912,7 +980,7 @@ def _load_cached_sector_context(
     cache_key: tuple[object, ...],
     checked_at: datetime,
     diagnostics: dict[str, object] | None = None,
-    allow_refresh: bool = False,
+    timeout_recheck_after: timedelta | None = None,
 ) -> dict[str, object] | None:
     with _SECTOR_CACHE_LOCK:
         entry = _SECTOR_CACHE.get(cache_key)
@@ -957,7 +1025,13 @@ def _load_cached_sector_context(
             return None
         # Core can finish a projection after our HTTP timeout. Let a later pre-lock
         # read join that work or pick up its cache. Locked reads remain cache-only.
-        if allow_refresh and entry.get("retry_timeout_early") and age >= _SECTOR_TIMEOUT_RECHECK:
+        if (
+            timeout_recheck_after is not None
+            and entry.get("timeout_retry") == "available"
+            and age >= timeout_recheck_after
+        ):
+            # Ordinary reads and pre-submit checks share one attempt across concurrent callers.
+            entry["timeout_retry"] = "claimed"
             return None
         status = str(context.get("sector_context_status") or "").strip().lower()
         if status == "ready":

@@ -3156,10 +3156,12 @@ def _place_broker_order_serialized(
             settings=settings,
             requested_at=observed_at,
         )
+        authority_details: dict[str, object] = {}
         boundary_block_reason = (
             market_scoped_automated_buy_submission_block_reason(
                 control_state,
                 settings=settings,
+                authority_details=authority_details,
                 provider=routed_command.provider,
                 asset_class=routed_command.asset_class,
                 exchange=routed_command.exchange,
@@ -3183,6 +3185,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=boundary_block_reason,
+                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
                 risk_off_fence=(boundary_block_reason == "hourly_plan_risk_off"),
             )
         account_route_mismatch = _plan_item_account_route_mismatch(
@@ -3199,9 +3202,11 @@ def _place_broker_order_serialized(
                 mismatch=account_route_mismatch,
             )
         authority_checked_at = boundary_checked_at
+        authority_details = {}
         scoped_authority_reason = (
             (core_buy_authority_block_reason(
                 settings=settings,
+                authority_details=authority_details,
                 db=db,
                 plan_item=plan_item,
                 now=authority_checked_at,
@@ -3233,6 +3238,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=scoped_authority_reason,
+                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
                 message_override=(
                     "broker submission was fenced because the scoped Core KRX "
                     "buy authority is missing, blocked, or stale"
@@ -3807,10 +3813,12 @@ def _place_broker_order_serialized(
                 settings=settings,
                 requested_at=_normalize_utc_datetime(now or datetime.now(UTC)),
             )
+            authority_details = {}
             boundary_block_reason = (
                 market_scoped_automated_buy_submission_block_reason(
                     control_state,
                     settings=settings,
+                    authority_details=authority_details,
                     provider=routed_command.provider,
                     asset_class=routed_command.asset_class,
                     exchange=routed_command.exchange,
@@ -3834,6 +3842,7 @@ def _place_broker_order_serialized(
                     command=routed_command,
                     control_state=control_state,
                     block_reason_override=boundary_block_reason,
+                    final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
                     risk_off_fence=(boundary_block_reason == "hourly_plan_risk_off"),
                 )
             account_route_mismatch = _plan_item_account_route_mismatch(
@@ -3850,9 +3859,11 @@ def _place_broker_order_serialized(
                     mismatch=account_route_mismatch,
                 )
             authority_checked_at = boundary_checked_at
+            authority_details = {}
             scoped_authority_reason = (
                 (core_buy_authority_block_reason(
                     settings=settings,
+                    authority_details=authority_details,
                     db=db,
                     plan_item=plan_item,
                     now=authority_checked_at,
@@ -3884,6 +3895,7 @@ def _place_broker_order_serialized(
                     command=routed_command,
                     control_state=control_state,
                     block_reason_override=scoped_authority_reason,
+                    final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
                     message_override=(
                         "broker submission was fenced because the scoped Core KRX "
                         "buy authority is missing, blocked, or stale"
@@ -4488,10 +4500,12 @@ def _place_broker_order_serialized(
             routed_command.side == "buy"
             and _is_new_buy_order(command=routed_command, plan_item=plan_item)
         )
+        authority_details = {}
         immediate_boundary_block_reason = (
             market_scoped_automated_buy_submission_block_reason(
                 control_state,
                 settings=settings,
+                authority_details=authority_details,
                 provider=routed_command.provider,
                 asset_class=routed_command.asset_class,
                 exchange=routed_command.exchange,
@@ -4516,13 +4530,16 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=immediate_boundary_block_reason,
+                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
                 risk_off_fence=(
                     immediate_boundary_block_reason == "hourly_plan_risk_off"
                 ),
             )
+        authority_details = {}
         immediate_scoped_authority_reason = (
             (core_buy_authority_block_reason(
                 settings=settings,
+                authority_details=authority_details,
                 db=db,
                 plan_item=plan_item,
                 now=immediate_boundary_checked_at,
@@ -4553,6 +4570,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=immediate_scoped_authority_reason,
+                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
                 message_override=(
                     "broker submission was fenced because the scoped Core KRX "
                     "buy authority expired immediately before the broker call"
@@ -4566,10 +4584,12 @@ def _place_broker_order_serialized(
             settings=settings,
             requested_at=immediate_boundary_checked_at,
         )
+        authority_details = {}
         post_lock_boundary_block_reason = (
             market_scoped_automated_buy_submission_block_reason(
                 control_state,
                 settings=settings,
+                authority_details=authority_details,
                 provider=routed_command.provider,
                 asset_class=routed_command.asset_class,
                 exchange=routed_command.exchange,
@@ -4594,13 +4614,16 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=post_lock_boundary_block_reason,
+                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
                 risk_off_fence=(
                     post_lock_boundary_block_reason == "hourly_plan_risk_off"
                 ),
             )
+        authority_details = {}
         post_lock_scoped_authority_reason = (
             (core_buy_authority_block_reason(
                 settings=settings,
+                authority_details=authority_details,
                 db=db,
                 plan_item=plan_item,
                 now=immediate_boundary_checked_at,
@@ -4631,6 +4654,7 @@ def _place_broker_order_serialized(
                 command=routed_command,
                 control_state=control_state,
                 block_reason_override=post_lock_scoped_authority_reason,
+                final_evidence={"market_authority": authority_details} if authority_details.get("mismatch") else None,
                 message_override=(
                     "broker submission was fenced because scoped Core KRX buy "
                     "authority aged out while acquiring the final database lock"
@@ -4952,6 +4976,15 @@ def _place_broker_order_serialized(
                         "provider": adapter.provider,
                         "broker_call_started": broker_call_started,
                         "broker_rejection_acknowledged": rejection_acknowledged,
+                        **(
+                            {"order_rejection": order.response_metadata["order_rejection"]}
+                            if rejection_acknowledged
+                            and adapter.provider == "kis"
+                            and routed_command.side == "buy"
+                            and isinstance(order.response_metadata, dict)
+                            and isinstance(order.response_metadata.get("order_rejection"), dict)
+                            else {}
+                        ),
                         "reported_error_classification": exc.classification.value,
                         "reported_retryable": exc.retryable,
                         "manual_reconciliation_required": outcome_unknown,
@@ -5917,6 +5950,7 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
     """Keep bounded public diagnostics; optional audit data must not fence orders."""
     try:
         allowed = {
+            "market_authority": {"market", "mismatch", "approved_observed_at", "cached_observed_at"},
             "turnover": {
                 "valid", "turnover", "observed_at", "evaluated_at", "age_seconds",
                 "max_age_seconds", "max_future_skew_seconds", "source", "provider",
@@ -5946,6 +5980,8 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
         # Core's diagnostic strings are not API enums. Retain only known public
         # producer values; new/unknown strings are correlation-safe digests.
         public_text_values = {
+            "market": {"KOSPI", "KOSDAQ"},
+            "mismatch": {"same_time_correction", "newer_observation"},
             "window_status": {"ready", "unavailable"},
             "window_reason": {
                 "outside_regular_session", "future_endpoint", "insufficient_window",
@@ -6025,7 +6061,7 @@ def _final_evidence_audit_payload(value: dict[str, object]) -> dict[str, object]
         payload = {
             key: project(key, fields)
             for key, fields in value.items()
-            if key in {"turnover", "market_regime", "liquidity_policy"} and isinstance(fields, dict)
+            if key in {"turnover", "market_regime", "liquidity_policy", "market_authority"} and isinstance(fields, dict)
         }
         encoded = jsonable_encoder(payload, custom_encoder={Decimal: str})
         if len(json.dumps(encoded, allow_nan=False)) > 8192:
@@ -11339,6 +11375,7 @@ def _warm_final_market_regime_sector_context(
         symbol=command.symbol,
         source_market_date=plan_item.source_market_date,
         now=evaluated_at,
+        before_submission=True,
     )
     if snapshot is None or snapshot_error is not None:
         return

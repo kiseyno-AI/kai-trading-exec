@@ -282,6 +282,7 @@ def test_warm_final_market_regime_sector_context_preloads_candidate_and_account(
     assert len(breadth_calls) == 1
     assert breadth_calls[0]["now"] == CHECKED_AT
     assert breadth_calls[0]["settings"].runtime_mode == "live"
+    assert candidate_calls[0]["before_submission"] is True
     assert candidate_calls[0]["symbol"] == "005930"
     assert candidate_calls[0]["source_market_date"] == SOURCE_MARKET_DATE
     assert account_calls[0]["cached_only"] is False
