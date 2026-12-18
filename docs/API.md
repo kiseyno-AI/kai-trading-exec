@@ -1123,7 +1123,10 @@ the regular session for current, positively allocated Core watch plans.
 The market worker refreshes Core evidence every 15 seconds when healthy.
 Trusted asks within 2% of a trigger qualify for staggered sector reads, at
 most one worker start per five seconds. A transient gap qualifies for retry
-after 5, 10, 20, 40 and then 60 seconds. Refresh failures do not renew proof.
+after 5, 10, 20, 40 and then 60 seconds. HTTP timeouts cap this backoff at
+20 seconds so the worker can collect a completed build during Core's 30-second
+cache lifetime. Other symbols and quote freshness can delay the actual read.
+Reusing an older result preserves its original refresh deadline and expiry.
 Within 1%, a shared account read can supply initial sizing once, subject to
 the same account configuration, active token generation, complete balances
 and open orders, same session and a ten-second age limit including I/O.
