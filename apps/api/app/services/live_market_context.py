@@ -45,6 +45,7 @@ _STRENGTH_INDEX_WINDOW = timedelta(seconds=60)
 _INDEX_REFRESH_INTERVAL = timedelta(seconds=15)
 _LIVE_SECTOR_PROJECTION_SCHEMA_VERSION = "live_sector_projection_v1"
 _LIVE_SECTOR_PROJECTION_SOURCE = "core_verified_pykrx_sector_plus_kis_current_session"
+_SECTOR_IDENTITY_SOURCE = "core_verified_pykrx_sector_identity"
 _LIVE_SECTOR_CONTEXT_SOURCE = "kai-trading-core:/market/live-sector-projection"
 _MARKET_INDEX_OBSERVATION_SOURCE = "kis_index_intraday_bar"
 _MARKET_BREADTH_MIN_SYMBOL_COUNT = 20
@@ -263,6 +264,7 @@ def load_live_sector_regime_context(
     now: datetime | None = None,
     before_submission: bool = False,
     prewarm: bool = False,
+    identity_only: bool = False,
 ) -> dict[str, object]:
     """Load current-session sector performance plus verified sector identity.
 
@@ -295,23 +297,27 @@ def load_live_sector_regime_context(
         settings=settings,
         symbol=normalized_symbol,
         source_market_date=normalized_source_date,
+        identity_only=identity_only,
     )
     with _claim_read(cache_key) as claimed:
         if not claimed:
             return load_cached_live_sector_regime_context(
                 settings=settings, symbol=normalized_symbol,
                 source_market_date=normalized_source_date, now=checked_at,
+                identity_only=identity_only,
             )
         return _read_or_fetch_sector(
             settings=settings, normalized_symbol=normalized_symbol,
             normalized_source_date=normalized_source_date, checked_at=checked_at,
             cache_key=cache_key, before_submission=before_submission, prewarm=prewarm,
+            identity_only=identity_only,
         )
 
 
 def _read_or_fetch_sector(
     *, settings: Settings, normalized_symbol: str, normalized_source_date: date,
     checked_at: datetime, cache_key: tuple[object, ...], before_submission: bool, prewarm: bool,
+    identity_only: bool,
 ) -> dict[str, object]:
     cached = _load_cached_sector_context(
         settings=settings,
@@ -336,12 +342,14 @@ def _read_or_fetch_sector(
             settings=settings,
             symbol=normalized_symbol,
             source_market_date=normalized_source_date,
+            identity_only=identity_only,
         )
         context = live_sector_regime_context_from_projection(
             payload,
             symbol=normalized_symbol,
             source_market_date=normalized_source_date,
             fetched_at=checked_at,
+            identity_only=identity_only,
         )
     except (HTTPError, URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
         timed_out = isinstance(exc, TimeoutError) or (
@@ -411,6 +419,7 @@ def load_cached_live_sector_regime_context(
     source_market_date: date | str | None,
     now: datetime | None = None,
     diagnostics: dict[str, object] | None = None,
+    identity_only: bool = False,
 ) -> dict[str, object]:
     """Read current authority; optional original-cache diagnostics never authorize it."""
 
@@ -430,6 +439,7 @@ def load_cached_live_sector_regime_context(
         settings=settings,
         symbol=normalized_symbol,
         source_market_date=normalized_source_date,
+        identity_only=identity_only,
     )
     cached = _load_cached_sector_context(
         settings=settings,
@@ -453,6 +463,7 @@ def live_sector_regime_context_from_projection(
     symbol: str,
     source_market_date: date,
     fetched_at: datetime | None = None,
+    identity_only: bool = False,
 ) -> dict[str, object]:
     fetched = _aware_checked_at(fetched_at or datetime.now(UTC))
     normalized_symbol = _normalize_symbol(symbol)
@@ -466,10 +477,11 @@ def live_sector_regime_context_from_projection(
         base["sector_context_reason"] = "live_sector_projection_schema_invalid"
         return base
     status = str(payload.get("status") or "").strip().lower()
-    if status not in {"ready", "pending_current_session", "unavailable"}:
+    classification = identity_only and status == "identity_only"
+    if not classification and status not in {"ready", "pending_current_session", "unavailable"}:
         base["sector_context_reason"] = "live_sector_projection_status_invalid"
         return base
-    if payload.get("source") != _LIVE_SECTOR_PROJECTION_SOURCE:
+    if payload.get("source") != (_SECTOR_IDENTITY_SOURCE if classification else _LIVE_SECTOR_PROJECTION_SOURCE):
         base["sector_context_reason"] = "live_sector_projection_source_invalid"
         return base
     if _normalize_symbol(payload.get("symbol")) != normalized_symbol:
@@ -481,6 +493,11 @@ def live_sector_regime_context_from_projection(
 
     market = _normalized_market(payload.get("market"))
     market_date = _date_value(payload.get("market_date"))
+    if classification and (
+        market_date != fetched.astimezone(_KRX_TIMEZONE).date() or source_market_date > market_date
+    ):
+        base["sector_context_reason"] = "live_sector_projection_market_date_invalid"
+        return base
     identity = _verified_live_sector_identity(
         payload.get("sector_identity"),
         expected_market=market,
@@ -498,6 +515,9 @@ def live_sector_regime_context_from_projection(
     )
     if identity is not None:
         base["sector_identity"] = identity
+    elif classification:
+        base["sector_context_status"] = "unavailable"
+        base["sector_context_reason"] = "live_sector_projection_identity_unverified"
 
     if status != "ready":
         return base
@@ -633,7 +653,7 @@ def enrich_account_context_with_live_sector_identity(
 
     identities: dict[str, dict[str, object]] = {}
     missing_symbols: list[str] = []
-    if normalized_source_date is None:
+    if normalized_source_date is None or not settings.market_context_enabled or not settings.market_context_base_url:
         missing_symbols = sorted(required_symbols)
     else:
         loader = (
@@ -642,12 +662,18 @@ def enrich_account_context_with_live_sector_identity(
             else load_live_sector_regime_context
         )
         for symbol in sorted(required_symbols):
-            context = loader(
+            # A full projection can prove identity, never the reverse.
+            context = load_cached_live_sector_regime_context(
                 settings=settings,
                 symbol=symbol,
                 source_market_date=normalized_source_date,
                 now=checked_at,
             )
+            if "sector_identity" not in context:
+                context = loader(
+                    settings=settings, symbol=symbol, source_market_date=normalized_source_date,
+                    now=checked_at, identity_only=True,
+                )
             identity = context.get("sector_identity")
             if isinstance(identity, dict) and _nonempty_text(identity.get("sector_name")):
                 identities[symbol] = dict(identity)
@@ -1026,16 +1052,15 @@ def _fetch_live_sector_projection(
     settings: Settings,
     symbol: str,
     source_market_date: date,
+    identity_only: bool = False,
 ) -> dict[str, Any]:
     base_url = str(settings.market_context_base_url or "").rstrip("/")
     if not base_url:
         raise ValueError("market_context_base_url is required")
-    query = urlencode(
-        {
-            "symbol": symbol,
-            "source_market_date": source_market_date.isoformat(),
-        }
-    )
+    params = {"symbol": symbol, "source_market_date": source_market_date.isoformat()}
+    if identity_only:
+        params["identity_only"] = "true"
+    query = urlencode(params)
     request = Request(
         f"{base_url}/market/live-sector-projection?{query}",
         headers=_request_headers(settings),
@@ -1054,11 +1079,13 @@ def _sector_context_cache_key(
     settings: Settings,
     symbol: str,
     source_market_date: date,
+    identity_only: bool,
 ) -> tuple[object, ...]:
     return (
         *_market_context_cache_identity(settings),
         symbol,
         source_market_date.isoformat(),
+        identity_only,
     )
 
 

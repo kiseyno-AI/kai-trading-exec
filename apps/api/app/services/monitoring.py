@@ -14810,14 +14810,15 @@ def _resolve_watch_buy_order(
     if pre_submit_guard is not None:
         return pre_submit_guard
     if isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized':
-        from app.services.core_quantity import core_quantity_state, executable_core_quantity
+        from app.services.core_quantity import executable_core_quantity_state
 
         core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
         sizing_snapshot = snapshot if uses_order_relative_liquidity(settings=settings, plan_item=item) else None
-        remaining = executable_core_quantity(db=db, item=item)
+        state = executable_core_quantity_state(db=db, item=item)
+        remaining = state['remaining_quantity'] if state is not None else 0
         if rebound is not None:
             remaining = min(remaining, rebound["quantity"])
-        if remaining <= 0:
+        if state is None or remaining <= 0:
             return WatchBuyOrderApproval(
                 quantity=None, reason='core_quantity_exhausted',
                 message='Core quantity authority is exhausted, expired, or awaiting broker truth',
@@ -14827,7 +14828,6 @@ def _resolve_watch_buy_order(
             and item.intent in INTRADAY_WATCH_BUY_INTENTS
             and _live_watch_buy_veto_applies(settings=settings, item=item)
         ):
-            state = core_quantity_state(db=db, item=item)
             market_context = market_context or _live_market_regime_context_for_item(
                 settings=settings, item=item, evaluated_at=live_veto_recorded_at,
             )

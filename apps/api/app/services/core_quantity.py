@@ -645,16 +645,23 @@ def runtime_core_quantity_account(*, db: Session, settings, scope_available: boo
     return result
 
 
-def executable_core_quantity(*, db: Session, item: ExecutionPlanItem, now: datetime | None = None, exclude_order_id: str | None = None) -> int:
+def executable_core_quantity_state(
+    *, db: Session, item: ExecutionPlanItem, now: datetime | None = None, exclude_order_id: str | None = None,
+) -> dict | None:
     now = now or utc_now()
     policy = _quantity_policy(item.quantity_policy)
     if not policy.calculated_at <= now < policy.valid_until:
-        return 0
+        return None
     local = now.astimezone(KST)
     if local.date() != item.plan.market_date or not time(9) <= local.time() < time(15, 30):
-        return 0
+        return None
     state = core_quantity_state(db=db, item=item, exclude_order_id=exclude_order_id)
-    return 0 if state['submission_uncertain'] else state['remaining_quantity']
+    return None if state['submission_uncertain'] else state
+
+
+def executable_core_quantity(*, db: Session, item: ExecutionPlanItem, now: datetime | None = None, exclude_order_id: str | None = None) -> int:
+    state = executable_core_quantity_state(db=db, item=item, now=now, exclude_order_id=exclude_order_id)
+    return state['remaining_quantity'] if state is not None else 0
 
 
 def core_quantity_wait_until(*, db: Session, item: ExecutionPlanItem, now: datetime | None = None) -> datetime | None:
@@ -687,6 +694,8 @@ def core_quantity_idempotency_key(*, item: ExecutionPlanItem, base_key: str) -> 
         (BrokerOrder.idempotency_key == base_key) | BrokerOrder.idempotency_key.startswith(f'{base_key}:residual:', autoescape=True),
     ).execution_options(populate_existing=True)).all()
     by_key = {order.idempotency_key: order for order in orders}
+    if base_key not in by_key:
+        return base_key
     state = core_quantity_state(db=db, item=item)
     key = base_key
     visited = set()
