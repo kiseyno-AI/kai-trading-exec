@@ -1127,6 +1127,9 @@ after 5, 10, 20, 40 and then 60 seconds. Refresh failures do not renew proof.
 Within 1%, a shared account read can supply initial sizing once, subject to
 the same account configuration, active token generation, complete balances
 and open orders, same session and a ten-second age limit including I/O.
+A fill outside this process may remain invisible to sizing for those ten
+seconds. The broker boundary reads current evidence independently. Shutdown
+stops new preparations and drains an in-flight read before closing the runtime.
 A miss falls back to normal sizing. Domestic submission, cancellation and
 reconciliation changes invalidate prepared evidence. All later submission
 checks still require their own evidence. The existing KIS shared and ledger

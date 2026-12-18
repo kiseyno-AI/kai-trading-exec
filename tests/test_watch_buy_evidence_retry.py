@@ -104,3 +104,27 @@ def test_final_read_cooldown_survives_restored_watch_without_a_monitoring_event(
     assert results[0]["items"][0]["block_reason"] == "retry_cooldown"
     assert results[1]["items"][0]["block_reason"] == "live_buy_recent_liquidity_unavailable"
     assert len(final_calls) == 1
+
+
+def test_account_outage_with_continuous_qualifying_asks_respects_each_cooldown(monkeypatch, tmp_path):
+    reads = []
+    load = monitoring._load_watch_buy_account_snapshot
+
+    def flaky(**kwargs):
+        reads.append(1)
+        return "temporary read error" if len(reads) <= 2 else load(**kwargs)
+
+    monkeypatch.setattr(monitoring, "_load_watch_buy_account_snapshot", flaky)
+    results, placed, _ = _monitor(
+        monkeypatch, tmp_path, risk_overrides={"chase_limit_price": "102"},
+        price_cycles=[{
+            "seconds": seconds, "ask": "100",
+            "market_context": _core_live_breadth_context(
+                up_count=650, down_count=250, observed_at=NOW + timedelta(seconds=seconds),
+            ),
+        } for seconds in range(11)],
+    )
+    for second in range(10):
+        expected = "account_snapshot_unavailable" if second in (0, 5) else "retry_cooldown"
+        assert results[second]["items"][0]["block_reason"] == expected
+    assert len(reads) == 3 and len(placed) == 1

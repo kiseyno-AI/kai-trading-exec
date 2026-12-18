@@ -105,3 +105,12 @@ def test_prewarm_source_rejects_expired_or_previous_day_authority():
     assert runtime._prewarm_source(source_date=SOURCE, plan_date=NOW.date(), policy=policy, now=NOW) is None
     policy["valid_until"] = (NOW + timedelta(hours=1)).isoformat()
     assert runtime._prewarm_source(source_date=SOURCE, plan_date=SOURCE, policy=policy, now=NOW) is None
+
+
+def test_refresh_drops_removed_symbols_from_prewarm(monkeypatch):
+    c = _coordinator()
+    c._watch_asks = {symbol: _price(symbol, 10010) for symbol in ("000660", "005930")}
+    snapshot = runtime.MonitoringRuntimeSnapshot(NOW, ["000660"], {}, [_watch("000660")], [])
+    monkeypatch.setattr(c, "_load_monitoring_runtime_snapshot", lambda _: snapshot)
+    c._refresh_monitoring_runtime_snapshot(loaded_at=NOW, reason="new watch", reconcile_broker=False)
+    assert set(c._watch_asks) == {"000660"}

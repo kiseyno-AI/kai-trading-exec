@@ -1935,6 +1935,7 @@ class AutonomousRuntimeCoordinator:
                         extra={"reason": reason, "runtime_mode": self.settings.runtime_mode},
                     )
                 else:
+                    invalidate_watch_account()
                     broker_reconciliation_succeeded = True
         # A revision during broker I/O is already visible to the first read.
         # Only replay snapshot assembly, never the committed reconciliation.
@@ -1961,6 +1962,10 @@ class AutonomousRuntimeCoordinator:
                     self._monitoring_snapshot_last_reconciled_at = loaded_at
                 if self._monitoring_snapshot_generation == refresh_generation:
                     self._monitoring_runtime_snapshot = snapshot
+                    self._watch_asks = {
+                        item.symbol: self._watch_asks[item.symbol]
+                        for item in snapshot.items if item.prewarm_source and item.symbol in self._watch_asks
+                    }
                     self._monitoring_next_no_price_db_check_at = None
                     return snapshot
             self.invalidate_monitoring_price_runtime_context(

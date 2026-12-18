@@ -63,6 +63,7 @@ def test_even_ambiguous_domestic_post_discards_sizing_snapshot(live, path, monke
     monkeypatch.setattr(http, "post_json", failed_post)
     with pytest.raises(TimeoutError):
         scope["adapter"].http_client.post_json(url=f"https://example.invalid{path}")
+    assert prewarm._state.mutations == 0
     assert prewarm.take_watch_account(**scope) is None
 
 
