@@ -108,6 +108,7 @@ from app.services.broker_orders import (
     ACCOUNT_DRAWDOWN_RECOVERY_INELIGIBLE_PLAN_STATUSES,
     PLAN_ITEM_NONCLAIMABLE_STATUSES,
     STRATEGY_ENTRY_FAMILY_METADATA_KEY,
+    WATCH_BUY_EVIDENCE_FENCES,
     _current_buy_plan_item_state,
     _plan_item_state_changed_result,
     _require_new_watch_touch,
@@ -4059,6 +4060,10 @@ def _evaluate_monitoring_cycle(
                 blocked_item_count += 1
                 if _watch_buy_approval_reason_is_transient(approval.reason):
                     action.item.status = "watch_buy_triggered_blocked"
+                    if approval.reason in WATCH_BUY_EVIDENCE_FENCES or approval.reason in {
+                        "account_snapshot_unavailable", "live_market_breadth_unavailable",
+                    }:
+                        _rearm_watch_after_unavailable_read(settings, action.item, triggered_at)
                     event: dict[str, object] = {
                         "event": "watch_buy_triggered_blocked",
                         "reason": approval.reason,
@@ -4301,6 +4306,7 @@ def _evaluate_monitoring_cycle(
                     if isinstance(watch_buy_cash_reservation, str):
                         blocked_item_count += 1
                         action.item.status = "watch_buy_triggered_blocked"
+                        _rearm_watch_after_unavailable_read(settings, action.item, triggered_at)
                         _record_monitoring_event(
                             item=action.item,
                             event={
@@ -10149,11 +10155,27 @@ def _profit_target_coverage_payload(
     }
 
 
+def _rearm_watch_after_unavailable_read(
+    settings: Settings, item: ExecutionPlanItem, triggered_at: datetime,
+) -> None:
+    if (
+        isinstance(item.quantity_policy, dict) and item.quantity_policy.get("type") == "core_sized"
+        and _plan_item_exchange(item) == "KRX" and _live_watch_buy_veto_applies(settings=settings, item=item)
+    ):
+        _require_new_watch_touch(item, max(triggered_at, datetime.now(UTC)))
+
+
 def _watch_buy_retry_blocked_until(
     *,
     settings: Settings,
     item: ExecutionPlanItem,
 ) -> datetime | None:
+    # Final safety fences preserve the item without writing a monitoring event.
+    cross = _loaded_risk_context(item).get("watch_buy_trigger_cross") if _is_watch_buy_item(item) else None
+    if isinstance(cross, dict) and "retry_requires_quote_after" in cross:
+        retry_after_at = _strict_queue_evidence_datetime(cross.get("retry_after_at"))
+        if retry_after_at is not None:
+            return retry_after_at
     if item.status != "watch_buy_triggered_blocked":
         return None
     event = _latest_monitoring_event(item)
@@ -14728,11 +14750,16 @@ def _resolve_watch_buy_order(
             message="watch buy requires entry and stop prices for risk-based sizing",
         )
 
-    snapshot = _load_watch_buy_account_snapshot(
-        settings=settings,
-        db=db,
-        adapter=adapter,
-    )
+    from app.services.core_buy_authority import is_core_managed_live_krx_buy
+    from app.services.watch_account_prewarm import take_watch_account
+
+    snapshot = None
+    if uses_order_relative_liquidity(settings=settings, plan_item=item) and is_core_managed_live_krx_buy(
+        settings=settings, plan_item=item,
+    ):
+        snapshot = take_watch_account(settings=settings, adapter=adapter)
+    if snapshot is None:
+        snapshot = _load_watch_buy_account_snapshot(settings=settings, db=db, adapter=adapter)
     if isinstance(snapshot, str):
         return WatchBuyOrderApproval(
             quantity=None,
@@ -14752,7 +14779,6 @@ def _resolve_watch_buy_order(
         return pre_submit_guard
     if isinstance(item.quantity_policy, dict) and item.quantity_policy.get('type') == 'core_sized':
         from app.services.core_quantity import core_quantity_state, executable_core_quantity
-        from app.services.core_buy_authority import is_core_managed_live_krx_buy
 
         core_managed = is_core_managed_live_krx_buy(settings=settings, plan_item=item)
         sizing_snapshot = snapshot if uses_order_relative_liquidity(settings=settings, plan_item=item) else None

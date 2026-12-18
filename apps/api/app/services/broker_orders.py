@@ -215,6 +215,15 @@ from app.services.runtime_transitions import (
 
 UPBIT_PAPER_ALLOWED_SYMBOLS = frozenset({"KRW-BTC", "KRW-ETH"})
 RUNTIME_SAFETY_CONTROL_CLASSIFICATION = "runtime_safety_control"
+WATCH_BUY_EVIDENCE_FENCES = frozenset({
+    "market_regime_final_evidence_unavailable",
+    "final_broker_snapshot_unavailable",
+    "core_buy_authority_missing",
+    "core_buy_authority_projection_pending",
+    "core_buy_authority_superseded",
+    "core_buy_authority_stale",
+    "core_buy_authority_unavailable",
+})
 TRANSIENT_MARKET_FENCE_STATUS_FALLBACKS = {
     "watch_buy_dispatching": "watch_buy_triggered_blocked",
     "next_open_buy_dispatching": "next_open_buy_retry_pending",
@@ -745,11 +754,15 @@ def _core_quantity_watch_attempt(
     )
 
 
-def _require_new_watch_touch(plan_item: ExecutionPlanItem, observed_at: datetime) -> None:
+def _require_new_watch_touch(
+    plan_item: ExecutionPlanItem, observed_at: datetime, *, retry_after_at: datetime | None = None,
+) -> None:
     # Keep the original trigger for audit, but do not trade on it again.
     context = _json_dict(plan_item.risk_context)
     cross = _json_dict(context.get("watch_buy_trigger_cross"))
     cross["retry_requires_quote_after"] = observed_at.isoformat()
+    if retry_after_at is not None:
+        cross["retry_after_at"] = retry_after_at.isoformat()
     plan_item.risk_context = {**context, "watch_buy_trigger_cross": cross}
 
 
@@ -6178,11 +6191,14 @@ def _persist_runtime_safety_fence(
         )
     )
     if plan_item is not None:
-        if (
-            block_reason in {
+        evidence_retry = (
+            block_reason in WATCH_BUY_EVIDENCE_FENCES and retryable_override and not permanent_rejection
+        )
+        fresh_touch_required = (
+            (evidence_retry or block_reason in {
                 "live_buy_stop_geometry_invalid", "live_buy_rebound_changed", "live_buy_liquidity_usage_unavailable",
                 "live_buy_recent_liquidity_unavailable", "live_buy_cumulative_liquidity_unavailable",
-            }
+            })
             and request_metadata.get("source") == AUTOMATED_MONITORING_SOURCE
             and command.provider == order.broker_name == "kis"
             and command.side == "buy" and command.asset_class == "stock"
@@ -6190,13 +6206,18 @@ def _persist_runtime_safety_fence(
             and command.execution_plan_item_id == plan_item.id
             and _json_dict(plan_item.quantity_policy).get("type") == "core_sized"
             and is_core_managed_live_krx_buy(settings=settings, plan_item=plan_item)
-        ):
-            _require_new_watch_touch(plan_item, observed_at)
+        )
+        if fresh_touch_required:
+            _require_new_watch_touch(
+                plan_item, observed_at, retry_after_at=retry_after_at if evidence_retry else None,
+            )
         if transient_market_fence:
             restored_status = _transient_market_fence_restore_status(
                 order=order,
                 plan_item=plan_item,
             )
+            if fresh_touch_required and evidence_retry and restored_status == "watch_buy_triggered":
+                restored_status = "watch_buy_triggered_blocked"
             set_plan_item_status(
                 db=db,
                 plan_item=plan_item,
@@ -6409,7 +6430,8 @@ def _runtime_safety_fenced_order_matches_command(
 
     metadata = order.request_metadata if isinstance(order.request_metadata, dict) else {}
     if order.last_error_code == "account_drawdown_snapshot_unavailable" or (
-        order.last_error_code in {"live_buy_stop_geometry_invalid", "live_buy_rebound_changed"}
+        (order.last_error_code in WATCH_BUY_EVIDENCE_FENCES
+         or order.last_error_code in {"live_buy_stop_geometry_invalid", "live_buy_rebound_changed"})
         and order.idempotency_key.startswith(f"monitoring:watch_buy:{order.execution_plan_item_id}:core:")
     ):
         fence = metadata.get("runtime_safety_fence")

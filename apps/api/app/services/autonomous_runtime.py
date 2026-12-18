@@ -49,6 +49,7 @@ from app.services.monitoring import (
     _krx_trading_day_resolver,
     _maintain_post_entry_exit_monitors,
     _quote_stale_reason,
+    _strict_queue_evidence_datetime,
     _sync_positions_for_monitoring_routes,
     _watch_buy_payload_is_quote_monitorable,
     _retired_trigger_time_buy_agent_payload_is_rearmable,
@@ -56,11 +57,14 @@ from app.services.monitoring import (
     run_autonomous_monitoring_cycle,
     _load_core_monitoring_symbol_handoff,
 )
+from app.services.live_market_context import load_live_market_regime_context, load_live_sector_regime_context
+from app.services.watch_account_prewarm import invalidate_watch_account, prewarm_watch_account
 from app.services.monitoring_price_source import is_us_regular_session
 from app.services.krx_stock_observations import record_stock_observation_prices
 from app.services.rule_execution import rule_close_exit_at_from_context
 from app.services.runtime_transitions import (
     ACTIVE_SELL_MONITORING_STATUSES,
+    ACTIVE_WATCH_MONITORING_STATUSES,
     AGENT_ACTIVE_MONITORING_STATUSES,
     SELL_TRIGGERED_BLOCKED_STATUSES,
     SELL_TRIGGERED_PENDING_DISPATCH_STATUSES,
@@ -348,6 +352,24 @@ class CachedMonitoringItem:
     exchange: str | None = None
     close_exit_at: datetime | None = None
     rule_origin_present: bool = False
+    prewarm_source: tuple[date, datetime] | None = None
+
+
+def _prewarm_source(
+    *, source_date: object, plan_date: object, policy: object, now: datetime,
+) -> tuple[date, datetime] | None:
+    today = now.astimezone(KRX_TIMEZONE).date()
+    if str(plan_date) != today.isoformat() or not isinstance(policy, dict) or policy.get("type") != "core_sized":
+        return None
+    quantity = policy.get("target_quantity")
+    until = _strict_queue_evidence_datetime(policy.get("valid_until"))
+    if type(quantity) is not int or quantity <= 0 or until is None or now >= until:
+        return None
+    try:
+        source = date.fromisoformat(str(source_date))
+    except ValueError:
+        return None
+    return (source, until) if source <= today else None
 
 
 @dataclass(frozen=True)
@@ -409,6 +431,10 @@ class AutonomousRuntimeCoordinator:
     _daily_krx_position_discovery_task: asyncio.Task[None] | None = field(default=None, init=False)
     _watch_exec_agent_sizing_task: asyncio.Task[None] | None = field(default=None, init=False)
     _nxt_eligible_sync_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _prewarm_tasks: list[asyncio.Task[None]] = field(default_factory=list, init=False)
+    _watch_asks: dict[str, MonitoringPriceRequest] = field(default_factory=dict, init=False)
+    _sector_due: dict[tuple[str, date], datetime] = field(default_factory=dict, init=False)
+    _prewarm_status: dict[str, dict[str, str]] = field(default_factory=dict, init=False)
     _inflight_cycles: set[asyncio.Future[Any]] = field(default_factory=set, init=False)
     _cycle_leases: dict[asyncio.Future[Any], RuntimeCycleLease] = field(
         default_factory=dict,
@@ -537,6 +563,11 @@ class AutonomousRuntimeCoordinator:
                 )
             )
             if self.settings.runtime_mode == "live":
+                if self.settings.runtime_broker_provider == "kis" and self.settings.automation_enabled:
+                    self._prewarm_tasks = [
+                        asyncio.create_task(self._watch_evidence_loop(lane))
+                        for lane in ("market", "sector", "account")
+                    ]
                 self._daily_krx_position_discovery_task = asyncio.create_task(
                     self._run_daily_krx_position_discovery_loop()
                 )
@@ -609,6 +640,11 @@ class AutonomousRuntimeCoordinator:
         self._monitoring_buy_recovery = asyncio.Event()
         self._dispatch_buy_recovery = asyncio.Event()
         self._daily_krx_position_discovery_task = None
+        self._prewarm_tasks.clear()
+        self._watch_asks.clear()
+        self._sector_due.clear()
+        self._prewarm_status.clear()
+        invalidate_watch_account()
         self._watch_exec_agent_sizing_task = None
         self._nxt_eligible_sync_task = None
         if not self._price_source_closed:
@@ -624,6 +660,7 @@ class AutonomousRuntimeCoordinator:
             self._dispatch_task,
             self._monitoring_task,
             self._daily_krx_position_discovery_task,
+            *self._prewarm_tasks,
             self._watch_exec_agent_sizing_task,
             self._nxt_eligible_sync_task,
         )
@@ -650,6 +687,7 @@ class AutonomousRuntimeCoordinator:
                 "dispatch": self._dispatch_state.snapshot(),
                 "monitoring": {
                     **self._monitoring_state.snapshot(),
+                    "evidence_preparation": dict(self._prewarm_status),
                     "price_source_configured": self._monitoring_price_source_state.configured,
                     "price_source": self._monitoring_price_source_state.snapshot(),
                     "runtime_snapshot": runtime_snapshot,
@@ -1834,7 +1872,9 @@ class AutonomousRuntimeCoordinator:
         with self._lock:
             self._monitoring_snapshot_generation += 1
             self._monitoring_runtime_snapshot = None
+            self._watch_asks.clear()
             self._monitoring_next_no_price_db_check_at = None
+        invalidate_watch_account()
         self.invalidate_monitoring_price_runtime_context(reason=reason)
         LOGGER.info(
             "monitoring_runtime_snapshot_invalidated",
@@ -1895,6 +1935,7 @@ class AutonomousRuntimeCoordinator:
                         extra={"reason": reason, "runtime_mode": self.settings.runtime_mode},
                     )
                 else:
+                    invalidate_watch_account()
                     broker_reconciliation_succeeded = True
         # A revision during broker I/O is already visible to the first read.
         # Only replay snapshot assembly, never the committed reconciliation.
@@ -1921,6 +1962,10 @@ class AutonomousRuntimeCoordinator:
                     self._monitoring_snapshot_last_reconciled_at = loaded_at
                 if self._monitoring_snapshot_generation == refresh_generation:
                     self._monitoring_runtime_snapshot = snapshot
+                    self._watch_asks = {
+                        item.symbol: self._watch_asks[item.symbol]
+                        for item in snapshot.items if item.prewarm_source and item.symbol in self._watch_asks
+                    }
                     self._monitoring_next_no_price_db_check_at = None
                     return snapshot
             self.invalidate_monitoring_price_runtime_context(
@@ -2181,6 +2226,7 @@ class AutonomousRuntimeCoordinator:
             )
         )
         if state_changed:
+            invalidate_watch_account()
             self.invalidate_dispatch_schedule(
                 reason="monitoring_order_reconciliation_changed_state"
             )
@@ -2362,7 +2408,7 @@ class AutonomousRuntimeCoordinator:
                 buy_item_rows = conn.execute(
                     f"""
                     select i.id, i.symbol, i.intent, i.status, i.trigger_price,
-                           i.risk_context, i.quantity_policy, i.provider
+                           i.risk_context, i.quantity_policy, i.provider, i.source_market_date, p.market_date
                     from execution_plan_items i
                     join execution_plans p on p.id = i.execution_plan_id
                     where p.mode = ?
@@ -2453,6 +2499,9 @@ class AutonomousRuntimeCoordinator:
                 close_exit_date=_cached_close_exit_date(row[5]),
                 close_exit_at=rule_close_exit_at_from_context(_cached_json_object(row[5])),
                 rule_origin_present='rule_origin' in _cached_json_object(row[5]),
+                prewarm_source=_prewarm_source(
+                    source_date=row[8], plan_date=row[9], policy=_cached_json_object(row[6]), now=loaded_at,
+                ) if len(row) > 9 else None,
                 provider=str(row[7] or "").strip().lower() or None,
                 exchange=_cached_item_exchange(
                     symbol=str(row[1]),
@@ -2672,6 +2721,8 @@ class AutonomousRuntimeCoordinator:
                 ExecutionPlanItem.risk_context,
                 ExecutionPlanItem.quantity_policy,
                 ExecutionPlanItem.provider,
+                ExecutionPlanItem.source_market_date,
+                ExecutionPlan.market_date,
             )
             .join(ExecutionPlanItem.plan)
             .where(
@@ -2739,6 +2790,10 @@ class AutonomousRuntimeCoordinator:
         cached_items = [
             CachedMonitoringItem(
                 id=str(item.id),
+                prewarm_source=_prewarm_source(
+                    source_date=item.source_market_date, plan_date=item.market_date,
+                    policy=item.quantity_policy, now=loaded_at,
+                ) if item.intent in WATCH_BUY_INTENTS else None,
                 symbol=str(item.symbol),
                 intent=str(item.intent),
                 status=str(item.status),
@@ -2779,6 +2834,99 @@ class AutonomousRuntimeCoordinator:
             execution_scope=_active_kis_execution_scope_payload(self.settings),
         )
 
+    async def _watch_evidence_loop(self, lane: str) -> None:
+        # Independent, drained workers. A slow sector must not delay quotes, exits or account reads.
+        while not self._stopping:
+            delay = 1
+            try:
+                now = datetime.now(UTC)
+                if not _is_regular_market_session(now=now, market_timezone=str(KRX_TIMEZONE)):
+                    await asyncio.sleep(5)
+                    continue
+                delay = await self._run_in_thread(self._prepare_watch_evidence, lane, now)
+            except Exception as exc:
+                LOGGER.warning("watch_evidence_preparation_failed lane=%s kind=%s", lane, type(exc).__name__)
+                delay = 5
+                with self._lock:
+                    self._prewarm_status[lane] = {"status": "failed", "at": datetime.now(UTC).isoformat()}
+            await asyncio.sleep(delay)
+
+    def _prepare_watch_evidence(self, lane: str, now: datetime) -> int:
+        settings = self.settings
+        today = now.astimezone(KRX_TIMEZONE).date()
+        with self._lock:
+            snapshot = self._monitoring_runtime_snapshot
+            asks = dict(self._watch_asks)
+        if (
+            not snapshot or not snapshot.items or snapshot.loaded_at.astimezone(KRX_TIMEZONE).date() != today
+            or settings.runtime_mode != "live" or not settings.automation_enabled or settings.runtime_broker_provider != "kis"
+            or not _is_regular_market_session(now=now, market_timezone=str(KRX_TIMEZONE))
+            or not _monitoring_market_sessions(
+                settings=settings, now=now, domestic_trading_days=self._krx_trading_days_snapshot(),
+            )["domestic"]["active"]
+        ):
+            return 1
+        active = [
+            item for item in snapshot.items
+            if item.prewarm_source and item.prewarm_source[1] > now
+            and item.provider == "kis" and item.exchange in KRX_EXCHANGES
+            and item.status in ACTIVE_WATCH_MONITORING_STATUSES and item.intent in WATCH_BUY_INTENTS
+            and item.status not in AGENT_ACTIVE_MONITORING_STATUSES | PENDING_DISPATCH_MONITORING_STATUSES
+            and item.trigger_price and item.trigger_price > 0
+        ]
+        if not active or (lane != "account" and not settings.market_context_enabled):
+            return 1
+        if lane == "market":
+            result = load_live_market_regime_context(settings=settings, prewarm=True)
+            status = str(result.get("market_context_status", "unavailable"))
+            delay = 15 if status == "ready" else 5
+        else:
+            close: list[tuple[Decimal, str, date]] = []
+            for item in active:
+                price = asks.get(item.symbol)
+                if (
+                    not price or not price.ask or not item.trigger_price or not item.prewarm_source
+                    or _quote_stale_reason(settings=settings, price=price, cycle_at=now)
+                    or _live_automated_quote_trust_reason_for_side(
+                        settings=settings, provider="kis", side="buy", price=price,
+                    )
+                ):
+                    continue
+                distance = abs(price.ask - item.trigger_price) / item.trigger_price
+                if distance <= Decimal("0.02"):
+                    close.append((distance, item.symbol, item.prewarm_source[0]))
+            if not close:
+                return 1
+            if lane == "account":
+                if (
+                    settings.watch_buy_liquidity_policy != "order_relative_v1"
+                    or self._monitoring_cycle_mutex.locked()
+                    or min(close)[0] > Decimal("0.01")
+                ):
+                    return 1
+                ready = prewarm_watch_account(settings=settings, adapter=self._broker_adapter_for_cycle())
+                status, delay = ("ready", 10) if ready else ("deferred", 5)
+            else:
+                # Give every new near-trigger name one turn before repeating a slow cohort.
+                self._sector_due = {key: due for key, due in self._sector_due.items() if due.date() == now.date()}
+                due = [
+                    (self._sector_due.get((symbol, source), datetime.min.replace(tzinfo=UTC)), d, symbol, source)
+                    for d, symbol, source in close
+                ]
+                next_at, _, symbol, source = min(due)
+                if next_at > now:
+                    return 1
+                result = load_live_sector_regime_context(
+                    settings=settings, symbol=symbol, source_market_date=source, prewarm=True,
+                )
+                status = str(result.get("sector_context_status", "unavailable"))
+                seconds = min(45, settings.market_context_cache_ttl_seconds * 0.75) if status == "ready" else 5
+                self._sector_due[symbol, source] = now + timedelta(seconds=seconds)
+                delay = 5
+        with self._lock:
+            self._prewarm_status[lane] = {"status": status, "at": now.isoformat()}
+        return delay
+
     def _evaluate_cached_monitoring_cycle(
         self,
         *,
@@ -2788,6 +2936,11 @@ class AutonomousRuntimeCoordinator:
     ) -> dict[str, object]:
         record_stock_observation_prices(settings=self.settings, prices=prices, received_at=datetime.now(UTC))
         prices_by_symbol = {price.symbol: price for price in prices}
+        if self.settings.runtime_mode == "live" and self.settings.automation_enabled:
+            with self._lock:
+                for item in runtime_snapshot.items:
+                    if item.prewarm_source and item.symbol in prices_by_symbol:
+                        self._watch_asks[item.symbol] = prices_by_symbol[item.symbol]
         evaluated_item_count = 0
         triggered_item_count = 0
         blocked_item_count = 0

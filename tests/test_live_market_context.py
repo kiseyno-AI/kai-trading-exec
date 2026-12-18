@@ -1827,3 +1827,101 @@ def test_interrupted_early_sector_retry_waits_for_original_ttl(monkeypatch: pyte
         read(5)
     assert read(59) == "unavailable"
     assert read(60) == "ready"
+
+
+def test_sector_prewarm_serves_touch_during_refresh_without_extending_failed_proof(monkeypatch):
+    start = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
+    settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test")
+    args = dict(settings=settings, symbol="005930", source_market_date="2026-11-04")
+    _clear_sector_cache()
+    calls = []
+
+    def fetch(**kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            touch = load_live_sector_regime_context(**args, now=start + timedelta(seconds=47))
+            assert touch["sector_context_status"] == "ready"
+            raise TimeoutError()
+        return _live_sector_projection()
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fetch)
+    for seconds in (0, 12, 46):
+        load_live_sector_regime_context(**args, now=start + timedelta(seconds=seconds), prewarm=True)
+    assert len(calls) == 2
+    assert load_cached_live_sector_regime_context(**args, now=start + timedelta(seconds=59))["sector_context_status"] == "ready"
+    assert load_cached_live_sector_regime_context(**args, now=start + timedelta(seconds=60))["sector_context_status"] != "ready"
+
+
+def test_market_prewarm_refreshes_before_expiry_but_cannot_discard_veto_on_error(monkeypatch):
+    start = datetime(2026, 7, 20, 5, 6, tzinfo=UTC)
+    settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test/warm")
+    calls = []
+
+    def fetch(**kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise TimeoutError()
+        return _snapshot_with_market(_ready_market("KOSPI", start.isoformat()))
+
+    monkeypatch.setattr(live_market_context, "_fetch_market_snapshot", fetch)
+    for seconds in (0, 4, 15):
+        load_live_market_regime_context(settings=settings, now=start + timedelta(seconds=seconds), prewarm=True)
+    assert len(calls) == 2
+    cached = load_cached_live_market_regime_context(settings=settings, now=start + timedelta(seconds=59))
+    assert "KOSPI" in cached["market_regime_context"]["markets"]
+    expired = load_cached_live_market_regime_context(settings=settings, now=start + timedelta(seconds=60))
+    assert expired["market_context_status"] == "unavailable"
+
+
+def test_prewarm_rechecks_transient_gaps_with_backoff_while_core_builds(monkeypatch):
+    start = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
+    settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test")
+    args = dict(settings=settings, symbol="005930", source_market_date="2026-11-04")
+    _clear_sector_cache()
+    calls = []
+
+    def fetch(**kwargs):
+        calls.append(second)
+        if len(calls) == 1:
+            return _live_sector_projection(
+                status="unavailable", reason="current_session_sector_quote_coverage_below_threshold",
+            )
+        if len(calls) <= 3:
+            raise TimeoutError()
+        return _live_sector_projection()
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fetch)
+    for second in range(36):
+        result = load_live_sector_regime_context(**args, now=start + timedelta(seconds=second), prewarm=True)
+    assert calls == [0, 5, 15, 35]
+    assert result["sector_context_status"] == "ready"
+
+
+def test_background_and_touch_share_one_cold_fetch(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    start = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
+    settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test")
+    args = dict(settings=settings, symbol="005930", source_market_date="2026-11-04", now=start)
+    _clear_sector_cache()
+    started, release = Event(), Event()
+    calls = []
+
+    def fetch(**kwargs):
+        calls.append(1)
+        started.set()
+        assert release.wait(2)
+        return _live_sector_projection()
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", fetch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(load_live_sector_regime_context, **args, prewarm=True)
+        try:
+            assert started.wait(1)
+            assert load_live_sector_regime_context(**args)["sector_context_status"] == "unavailable"
+        finally:
+            release.set()
+        future.result()
+    assert load_live_sector_regime_context(**args)["sector_context_status"] == "ready"
+    assert calls == [1]

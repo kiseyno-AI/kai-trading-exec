@@ -407,6 +407,13 @@ class _TokenInvalidatingJsonHttpClient:
         return self._request(self._delegate.get_json, kwargs)
 
     def post_json(self, **kwargs: object) -> JsonHttpResponse:
+        if self._settings.runtime_mode == "live" and str(kwargs.get("url")).endswith(
+            (KIS_ORDER_CASH_PATH, KIS_ORDER_CANCEL_PATH)
+        ):
+            from app.services.watch_account_prewarm import changing_watch_account
+
+            with changing_watch_account():
+                return self._request(self._delegate.post_json, kwargs)
         return self._request(self._delegate.post_json, kwargs)
 
     def _request(self, operation, kwargs: dict[str, object]) -> JsonHttpResponse:
