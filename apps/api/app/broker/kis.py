@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException, InvalidOperation
 from hashlib import sha256
+from http.client import HTTPException
 from typing import Any, Callable, Protocol
 from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
@@ -155,11 +156,25 @@ class JsonHttpClient(Protocol):
     ) -> JsonHttpResponse: ...
 
 
+class KisHashkeyError(BrokerAdapterError):
+    """Signing failed locally before any order or cancel POST could start."""
+
+
 def kis_ledger_rate_limited(exc: Exception) -> bool:
     if not isinstance(exc, BrokerAdapterError):
         return False
     codes = (exc.code, *(exc.response_payload.get(key) for key in ("msg_cd", "error_code", "code")))
     return "EGW00215" in codes and all(code in (None, "EGW00215") for code in codes)
+
+
+def _network_error(exc: Exception) -> BrokerAdapterError:
+    return BrokerAdapterError(
+        safe_broker_error_message(exc.reason if isinstance(exc, URLError) else exc),
+        status_code=503,
+        classification=BrokerErrorClassification.NETWORK,
+        retryable=True,
+        normalized_status=NormalizedBrokerOrderStatus.RETRY_PENDING,
+    )
 
 
 class UrllibJsonHttpClient:
@@ -362,31 +377,23 @@ class UrllibJsonHttpClient:
                 )
         except HTTPError as exc:
             http_ms = (time.monotonic_ns() - sent_ns) // 1_000_000
+            try:
+                raw_body = exc.read().decode("utf-8", errors="replace")
+            except (OSError, HTTPException) as read_error:
+                raise _network_error(read_error) from read_error
             error = _http_error(
                 status_code=exc.code,
                 headers={str(key).lower(): str(value) for key, value in (exc.headers or {}).items()},
-                raw_body=exc.read().decode("utf-8", errors="replace"),
+                raw_body=raw_body,
             )
             if shared_wait_ms is not None:
                 error.request_metadata["shared_wait_ms"] = shared_wait_ms
                 error.request_metadata["http_ms"] = http_ms
             raise error from exc
-        except URLError as exc:
-            raise BrokerAdapterError(
-                safe_broker_error_message(exc.reason),
-                status_code=503,
-                classification=BrokerErrorClassification.NETWORK,
-                retryable=True,
-                normalized_status=NormalizedBrokerOrderStatus.RETRY_PENDING,
-            ) from exc
-        except TimeoutError as exc:
-            raise BrokerAdapterError(
-                safe_broker_error_message(exc),
-                status_code=503,
-                classification=BrokerErrorClassification.NETWORK,
-                retryable=True,
-                normalized_status=NormalizedBrokerOrderStatus.RETRY_PENDING,
-            ) from exc
+        except (OSError, HTTPException) as exc:
+            raise _network_error(exc) from exc
+        except UnicodeDecodeError as exc:
+            raise BrokerAdapterError("KIS returned invalid UTF-8", status_code=502) from exc
 
     def _wait_for_request_slot(self) -> None:
         if self._min_request_interval_seconds <= 0:
@@ -689,25 +696,12 @@ class KisBrokerAdapter(BrokerAdapter):
             ) from exc
 
         body = response.payload
-        if _optional_string(body.get("rt_cd")) != "0":
-            raise _business_error(
-                payload=body,
-                request_metadata=request_metadata,
-                request_payload=request_payload,
-                domestic_stock_buy=request.side == "buy" and request.asset_class == "stock",
-            )
-
-        output = body.get("output")
-        if not isinstance(output, dict):
-            raise BrokerAdapterError(
-                "KIS order response is missing output payload",
-                status_code=502,
-                classification=BrokerErrorClassification.UNKNOWN,
-                request_metadata=request_metadata,
-                request_payload=request_payload,
-                response_payload=_safe_error_payload(body),
-            )
-
+        output = _order_output(
+            payload=body,
+            request_metadata=request_metadata,
+            request_payload=request_payload,
+            domestic_stock_buy=request.side == "buy" and request.asset_class == "stock",
+        )
         observed_at = datetime.now(UTC)
         response_metadata = {
             "status_code": response.status_code,
@@ -847,21 +841,11 @@ class KisBrokerAdapter(BrokerAdapter):
                 observed_at=exc.observed_at,
             ) from exc
         body = response.payload
-        if _optional_string(body.get("rt_cd")) != "0":
-            raise _business_error(
-                payload=body,
-                request_metadata=request_metadata,
-                request_payload=request_payload,
-            )
-        output = body.get("output")
-        if not isinstance(output, dict):
-            raise BrokerAdapterError(
-                "KIS overseas order response is missing output payload",
-                status_code=502,
-                request_metadata=request_metadata,
-                request_payload=request_payload,
-                response_payload=_safe_error_payload(body),
-            )
+        output = _order_output(
+            payload=body,
+            request_metadata=request_metadata,
+            request_payload=request_payload,
+        )
         observed_at = datetime.now(UTC)
         return BrokerOrderPlacement(
             broker_order_id=_optional_string(output.get("ODNO")),
@@ -1957,6 +1941,20 @@ class KisBrokerAdapter(BrokerAdapter):
             row_keys=("output1", "output2"),
         )
         _raise_if_business_error(balance_response.payload)
+        available_cash = _parse_available_cash(balance_response.payload)
+        # A portfolio total includes securities. Preserve holdings for
+        # protective exits, but never present that value as buying power.
+        balance_summary = _parse_balance_summary(balance_response.payload)
+        total = balance_summary["total_asset_value"]
+        if available_cash is None and (total is None or total < 0):
+            raise BrokerAdapterError(
+                "KIS account balance response is missing available cash",
+                status_code=502,
+                classification=BrokerErrorClassification.UNKNOWN,
+                response_payload=balance_response.payload,
+                observed_at=observed_at,
+            )
+
         open_orders_error = None
         try:
             open_orders_response = _get_domestic_paginated_json(
@@ -1996,17 +1994,6 @@ class KisBrokerAdapter(BrokerAdapter):
                     "reason": "broker_rejected_daily_order_query",
                 },
             )
-        available_cash = _parse_available_cash(balance_response.payload)
-        if available_cash is None:
-            raise BrokerAdapterError(
-                "KIS account balance response is missing available cash",
-                status_code=502,
-                classification=BrokerErrorClassification.UNKNOWN,
-                response_payload=balance_response.payload,
-                observed_at=observed_at,
-            )
-
-        balance_summary = _parse_balance_summary(balance_response.payload)
         holdings = _parse_holdings(balance_response.payload)
         open_orders = (
             []
@@ -2575,19 +2562,37 @@ class KisBrokerAdapter(BrokerAdapter):
             return None
 
         config = self._configured()
-        response = self.http_client.post_json(
-            url=f"{config.api_base_url}{KIS_HASHKEY_PATH}",
-            headers=self.build_headers(access_token),
-            payload=request_payload,
-            timeout_seconds=self.settings.kis_request_timeout_seconds,
-        )
+        metadata = {"provider": self.provider, "endpoint": KIS_HASHKEY_PATH, "method": "POST"}
+        try:
+            response = self.http_client.post_json(
+                url=f"{config.api_base_url}{KIS_HASHKEY_PATH}",
+                headers=self.build_headers(access_token),
+                payload=request_payload,
+                timeout_seconds=self.settings.kis_request_timeout_seconds,
+            )
+        except BrokerAdapterError as exc:
+            raise KisHashkeyError(
+                str(exc),
+                status_code=exc.status_code,
+                classification=exc.classification,
+                code=exc.code,
+                retryable=exc.retryable,
+                normalized_status=(
+                    NormalizedBrokerOrderStatus.RETRY_PENDING if exc.retryable
+                    else NormalizedBrokerOrderStatus.FAILED
+                ),
+                request_metadata=metadata,
+                request_payload=request_payload,
+                response_metadata=exc.response_metadata,
+                response_payload=exc.response_payload,
+            ) from exc
         hashkey = _optional_string(response.payload.get("HASH"))
         if not hashkey:
-            raise BrokerAdapterError(
+            raise KisHashkeyError(
                 "KIS hashkey response is missing HASH",
                 status_code=502,
                 classification=BrokerErrorClassification.AUTH,
-                normalized_status=NormalizedBrokerOrderStatus.FAILED,
+                request_metadata=metadata,
                 request_payload=request_payload,
                 response_payload=response.payload,
             )
@@ -2847,6 +2852,29 @@ def _extract_reconcile_order_info(
         remaining_quantity=remaining_quantity,
         filled_quantity=filled_quantity,
     )
+    # KIS can report a partial fill with the remainder canceled and no
+    # status label. A zero remainder alone does not prove a full fill.
+    canceled, has_canceled = _first_integral_evidence(row, ("cnc_cfrm_qty",))
+    rejected, has_rejected = _first_integral_evidence(row, ("rjct_qty",))
+    if (has_canceled and canceled is None) or (has_rejected and rejected is None):
+        return None
+    cancel_flag = _optional_string(row.get("cncl_yn"))
+    if canceled or rejected or cancel_flag == "Y":
+        if (
+            remaining_quantity != 0
+            or _parse_int(row.get("tot_ccld_qty")) != filled_quantity
+            or _parse_int(row.get("rmn_qty")) != 0
+        ):
+            return None
+        if cancel_flag == "Y" and not rejected and canceled == requested_quantity - filled_quantity > 0:
+            terminal = "canceled"
+        elif cancel_flag == "N" and not canceled and not filled_quantity and rejected == requested_quantity:
+            terminal = "rejected"
+        else:
+            return None
+        if raw_status and status != terminal:
+            return None
+        status = terminal
     if not _reconcile_status_matches_quantities(
         status=status,
         requested_quantity=requested_quantity,
@@ -4038,7 +4066,6 @@ def _parse_available_cash(payload: dict[str, object]) -> Decimal | None:
             "dnca_tot_amt",
             "nxdy_excc_amt",
             "prvs_rcdl_excc_amt",
-            "tot_evlu_amt",
         ):
             amount = _parse_decimal(row.get(key))
             if amount is not None and amount >= 0:
@@ -4562,6 +4589,52 @@ def _domestic_buy_rejection_code(message: object) -> str:
     if len(matches) != 1 or any(word in text for word in ("해제", "아닙니다", "아님")):
         return "KIS_UNCLASSIFIED"
     return matches[0]
+
+
+def kis_order_rejection_evidence(payload: dict[str, object]) -> bool | None:
+    """Only a valid nonzero KIS status without an order ID proves rejection."""
+    output = payload.get("output")
+    rows = output if isinstance(output, list) else [output]
+    if any(
+        str(key).casefold() == "odno" and value is not None and str(value).strip()
+        for row in (payload, *rows) if isinstance(row, dict)
+        for key, value in row.items()
+    ):
+        return False
+    if "rt_cd" not in payload:
+        return None  # No KIS status. Preserve the generic HTTP/auth checks.
+    code = _optional_string(payload["rt_cd"])
+    return bool(code and re.fullmatch(r"-?[1-9][0-9]{0,2}", code.strip()))
+
+
+def _order_output(
+    *,
+    payload: dict[str, object],
+    request_metadata: dict[str, object],
+    request_payload: dict[str, object],
+    domestic_stock_buy: bool = False,
+) -> dict[str, object]:
+    rt_cd = _optional_string(payload.get("rt_cd"))
+    output = payload.get("output")
+    number = _optional_string(output.get("ODNO")) if isinstance(output, dict) else None
+    if rt_cd == "0" and isinstance(output, dict) and number and number.strip().strip("0"):
+        return output
+    if kis_order_rejection_evidence(payload):
+        raise _business_error(
+            payload=payload,
+            request_metadata=request_metadata,
+            request_payload=request_payload,
+            domestic_stock_buy=domestic_stock_buy,
+        )
+    # An invalid status must never serve as rejection evidence. The order
+    # may have reached KIS, so leave it for reconciliation without replay.
+    raise BrokerAdapterError(
+        "KIS order acknowledgement is incomplete",
+        status_code=502,
+        request_metadata=request_metadata,
+        request_payload=request_payload,
+        response_payload={"rt_cd": "0"} if rt_cd == "0" else {},
+    )
 
 
 def _business_error(

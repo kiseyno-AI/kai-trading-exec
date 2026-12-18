@@ -40,7 +40,13 @@ from app.broker.error_safety import (
     safe_broker_error_message,
     sanitize_broker_error_payload,
 )
-from app.broker.kis import KIS_SINGLE_PRICE_BLOCKS, KIS_SINGLE_PRICE_UNAVAILABLE, kis_ledger_rate_limited
+from app.broker.kis import (
+    KIS_SINGLE_PRICE_BLOCKS,
+    KIS_SINGLE_PRICE_UNAVAILABLE,
+    KisHashkeyError,
+    kis_ledger_rate_limited,
+    kis_order_rejection_evidence,
+)
 from app.core.config import Settings
 from app.models.runtime import (
     BrokerOrder,
@@ -4908,7 +4914,12 @@ def _place_broker_order_serialized(
             observed_at=observed_at,
             request_observed_at=request_observed_at,
         )
-        rejection_acknowledged = _broker_error_has_rejection_acknowledgement(exc)
+        # Only the local signer can prove the order request never started.
+        # Do not infer this from a broker code, message, or missing order ID.
+        signing_failed = isinstance(exc, KisHashkeyError)
+        if signing_failed:
+            broker_call_started = False
+        rejection_acknowledged = not signing_failed and _broker_error_has_rejection_acknowledgement(exc)
         outcome_unknown = broker_call_started and not rejection_acknowledged
         if outcome_unknown:
             status = NormalizedBrokerOrderStatus.MANUAL_REVIEW_REQUIRED.value
@@ -4926,7 +4937,7 @@ def _place_broker_order_serialized(
                 exc.code,
                 provider=adapter.provider,
             )
-            event_type = "submit_failed"
+            event_type = "submit_failed_before_broker_call" if signing_failed else "submit_failed"
             retryable = exc.retryable
             error_message = safe_broker_error_message(exc)
         apply_broker_order_status(order=order, status=status)
@@ -5599,9 +5610,9 @@ def _recover_degraded_replay(
 def _broker_error_has_rejection_acknowledgement(exc: BrokerAdapterError) -> bool:
     """Return whether structured broker evidence proves that no order was accepted."""
     response_payload = exc.response_payload if isinstance(exc.response_payload, dict) else {}
-    rt_cd = response_payload.get("rt_cd")
-    if rt_cd is not None:
-        return str(rt_cd).strip() not in {"", "0"}
+    kis_evidence = kis_order_rejection_evidence(response_payload)
+    if kis_evidence is not None:
+        return kis_evidence
 
     if (
         exc.normalized_status == NormalizedBrokerOrderStatus.REJECTED

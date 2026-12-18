@@ -62,6 +62,27 @@ def _response(
     )
 
 
+def test_domestic_snapshot_keeps_holdings_without_treating_assets_as_cash():
+    http = QueueHttpClient([
+        _response({
+            "output1": [{"pdno": "005930", "hldg_qty": "4", "ord_psbl_qty": "4"}],
+            "output2": [{"tot_evlu_amt": "57200", "scts_evlu_amt": "57200"}],
+        }),
+        _response({"output1": []}),
+    ])
+    snapshot = KisBrokerAdapter(settings=_settings(), http_client=http).get_account_snapshot("token")
+    assert snapshot.total_asset_value == Decimal("57200")
+    assert snapshot.holdings_complete and snapshot.holdings[0].sellable_quantity == 4
+    assert snapshot.available_cash is None and snapshot.buying_power is None
+
+
+def test_domestic_snapshot_skips_order_query_when_balance_is_unusable():
+    http = QueueHttpClient([_response({"output1": [], "output2": [{}]})])
+    with pytest.raises(BrokerAdapterError, match="missing available cash"):
+        KisBrokerAdapter(settings=_settings(), http_client=http).get_account_snapshot("token")
+    assert len(http.get_calls) == 1
+
+
 def test_domestic_snapshot_paginates_balance_and_open_orders_without_changing_route() -> None:
     http = QueueHttpClient(
         [
@@ -488,6 +509,43 @@ def test_domestic_reconciliation_rejects_inexact_or_inconsistent_quantity_eviden
     assert result is not None
     assert result["status"] == "unknown"
     assert "filled_quantity" not in result
+
+
+@pytest.mark.parametrize(
+    ("patch", "status"),
+    [
+        ({}, "canceled"),
+        ({"cnc_cfrm_qty": "2", "tot_ccld_qty": "0"}, "canceled"),
+        ({"cncl_yn": "N", "cnc_cfrm_qty": "0", "rjct_qty": "2", "tot_ccld_qty": "0"}, "rejected"),
+        ({"cncl_yn": "N"}, "unknown"),
+        ({"cnc_cfrm_qty": "0"}, "unknown"),
+        ({"cnc_cfrm_qty": "3"}, "unknown"),
+        ({"rjct_qty": "1"}, "unknown"),
+        ({"tot_ccld_qty": "2"}, "unknown"),
+        ({"tot_ccld_qty": "0", "cnc_cfrm_qty": "bad"}, "unknown"),
+        ({"tot_ccld_qty": None, "cnc_cfrm_qty": "2"}, "unknown"),
+        ({"ord_st_dvsn_cd_name": "체결"}, "unknown"),
+        ({"rmn_qty": "1"}, "unknown"),
+    ],
+)
+def test_domestic_reconciliation_checks_explicit_termination_quantities(patch, status):
+    row = {
+        "odno": "cancel-test", "pdno": "005930", "excg_id_dvsn_Cd": "KRX",
+        "ord_dt": "20260910", "ord_qty": "2", "tot_ccld_qty": "1", "avg_prvs": "14300",
+        "cncl_yn": "Y", "cnc_cfrm_qty": "1", "rjct_qty": "0", "rmn_qty": "0",
+        **patch,
+    }
+    http = QueueHttpClient([_response({"output1": [row]})])
+    result = KisBrokerAdapter(settings=_settings(), http_client=http).reconcile_order(
+        "token", "cancel-test", submitted_at=datetime(2026, 9, 10, tzinfo=UTC),
+        expected_symbol="005930",
+    )
+    assert result["status"] == status
+    if status != "unknown":
+        assert result["filled_quantity"] == int(row["tot_ccld_qty"])
+        assert result["remaining_quantity"] == 0
+        if result["filled_quantity"]:
+            assert result["average_fill_price"] == Decimal("14300")
 
 
 def test_domestic_reconciliation_never_skips_corrupt_exact_identity_for_a_later_row() -> None:
