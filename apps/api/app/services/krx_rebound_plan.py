@@ -49,22 +49,22 @@ def entry_band(item: ExecutionPlanItem) -> dict | None:
     return band
 
 
-def _fresh_quality(price: MonitoringPriceRequest, now: datetime, max_age: int) -> bool:
+def _fresh_low_at(price: MonitoringPriceRequest, now: datetime, max_age: int) -> str | None:
     fields = (price.provenance or {}).get("field_sources")
     if not isinstance(fields, dict) or not price.day_low or price.day_low > price.price or not price.turnover:
-        return False
+        return None
     for key in ("turnover", "day_low"):
         source = fields.get(key)
         if not isinstance(source, dict) or source.get("source") != "broker_current_price_payload":
-            return False
+            return None
         try:
             at = datetime.fromisoformat(str(source.get("observed_at")))
         except ValueError:
-            return False
+            return None
         if (at.utcoffset() is None or at.astimezone(core_quantity.KST).date() != now.astimezone(core_quantity.KST).date()
                 or not 0 <= (now - at).total_seconds() <= max_age):
-            return False
-    return True
+            return None
+    return str(fields["day_low"]["observed_at"])
 
 
 def review_rebound(
@@ -108,12 +108,13 @@ def review_rebound(
     previous = ctx.get(TRACKER)
     if TRACKER in ctx and (not isinstance(previous, dict) or not previous):
         return INVALID
-    fresh = _fresh_quality(price, now, settings.monitoring_max_quote_age_seconds)
+    low_at = _fresh_low_at(price, now, settings.monitoring_max_quote_age_seconds)
     try:
         tracking = advance_rebound(
             previous, observed_at=at, ask=price.ask, bid=price.bid,
-            turnover=price.turnover if fresh else None, day_low=price.day_low if fresh else None,
+            turnover=price.turnover if low_at else None, day_low=price.day_low if low_at else None,
             trigger=item.trigger_price, stop=stop,
+            low_observed_at=low_at,
         )
     except (TypeError, ValueError, KeyError, ArithmeticError):
         return INVALID
@@ -148,11 +149,23 @@ def review_rebound(
     # A lower trigger with an unchanged limit could leave a falling stock unsold.
     if any(i.limit_price is not None for i in exits):
         return "krx_rebound_exit_limit"
+    if previous and not previous.get("low_source"):
+        legacy_low = previous.get("legacy_low") or previous.get("low")
+        if legacy_low and not tracking.get("low"):
+            # Keep the old number solely for the eventual correction audit.
+            tracking["legacy_low"] = legacy_low
+        elif legacy_low:
+            db.add(ExecutionPlanItemAudit(
+                execution_plan_item_id=item.id, event_type="krx_rebound_low_rebased",
+                source="autonomous_monitoring", occurred_at=now,
+                summary={"previous_low": legacy_low, "low": tracking["low"]},
+                payload={"previous_low": legacy_low, **tracking},
+            ))
     ctx = {**(item.risk_context or {}), TRACKER: tracking}
-    new_stop, target = Decimal(tracking["stop"]), Decimal(tracking["target"])
     ceiling = core_quantity.core_entry_price_ceiling(item)
     cap = None
-    if tracking.get("confirmed_at") and fresh and price.bid and ceiling:
+    if tracking.get("confirmed_at") and low_at and price.bid and ceiling:
+        new_stop, target = Decimal(tracking["stop"]), Decimal(tracking["target"])
         candidate = price_cap(
             settings=settings, stop=new_stop, target=target, spread=price.ask - price.bid,
             short_term=is_short_term_watch_buy_intent(item.intent),

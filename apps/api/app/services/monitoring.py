@@ -38,6 +38,7 @@ from app.broker.base import (
     BrokerIntradayLiquiditySnapshot,
     NormalizedBrokerOrderStatus,
 )
+from app.broker.kis import KIS_SINGLE_PRICE_BLOCKS, KIS_SINGLE_PRICE_UNAVAILABLE
 from app.core.config import Settings
 from app.services.krx_rebound_plan import entry_band, has_rebound, review_rebound
 from app.models.runtime import (
@@ -295,6 +296,7 @@ RETRYABLE_WATCH_BUY_APPROVAL_REASONS = frozenset(
         "krx_calendar_unavailable",
         "krx_market_closed",
         "live_buy_orderbook_unavailable",
+        "live_buy_single_price_unavailable",
         "live_buy_orderbook_identity_mismatch",
         "live_buy_quote_untrusted",
         "live_buy_quote_timestamp_invalid",
@@ -329,6 +331,13 @@ BLOCKED_WATCH_BUY_APPROVAL_REASONS = frozenset(
         "same_lane_existing_holding",
     }
 )
+
+
+def single_price_block_reason(price: MonitoringPriceRequest | None) -> str | None:
+    reason = (price.provenance or {}).get("single_price_reason") if price else None
+    if isinstance(reason, str) and (reason in KIS_SINGLE_PRICE_BLOCKS or reason == KIS_SINGLE_PRICE_UNAVAILABLE):
+        return reason
+    return None
 
 
 def _watch_buy_approval_reason_is_transient(reason: object) -> bool:
@@ -3566,6 +3575,29 @@ def _evaluate_monitoring_cycle(
                         else "untrusted_quote_provenance"
                     ),
                     message=quote_rejection_reason,
+                )
+                continue
+
+        if _is_watch_buy_item(item) and price is not None and quote_freshness_at is not None:
+            auction_reason = single_price_block_reason(price)
+            if auction_reason:
+                # A legacy watch can carry an indicative ask as its low. Allow
+                # an unfilled tracker to reconcile, never to confirm an entry.
+                if has_rebound(item):
+                    review_rebound(
+                        db=db, settings=settings, item=item, now=quote_freshness_at,
+                        price=price.model_copy(update={"bid": None}),
+                    )
+                last_watch_event = _loaded_risk_context(item).get("last_monitoring_event")
+                if not isinstance(last_watch_event, dict) or last_watch_event.get("reason") != auction_reason:
+                    _record_monitoring_event(item=item, event={
+                        "event": "watch_buy_continuous_trading_required", "reason": auction_reason,
+                        "recorded_at": triggered_at.isoformat(),
+                    })
+                blocked_item_count += 1
+                result_by_item_id[item.id] = _monitoring_result_payload(
+                    item=item, observed_price=observed_price, outcome="monitoring",
+                    block_reason=auction_reason, message="New KRX entries require verified continuous trading",
                 )
                 continue
 

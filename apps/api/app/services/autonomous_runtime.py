@@ -55,11 +55,13 @@ from app.services.monitoring import (
     _retired_trigger_time_buy_agent_payload_is_rearmable,
     list_autonomous_monitoring_symbols,
     run_autonomous_monitoring_cycle,
+    single_price_block_reason,
     _load_core_monitoring_symbol_handoff,
 )
 from app.services.live_market_context import load_live_market_regime_context, load_live_sector_regime_context
 from app.services.watch_account_prewarm import invalidate_watch_account, prewarm_watch_account
 from app.services.monitoring_price_source import is_us_regular_session
+from app.services.krx_rebound_plan import TRACKER
 from app.services.krx_stock_observations import record_stock_observation_prices
 from app.services.rule_execution import rule_close_exit_at_from_context
 from app.services.runtime_transitions import (
@@ -353,6 +355,23 @@ class CachedMonitoringItem:
     close_exit_at: datetime | None = None
     rule_origin_present: bool = False
     prewarm_source: tuple[date, datetime] | None = None
+    last_watch_reason: str | None = None
+    legacy_rebound_low: bool = False
+
+
+def _last_watch_reason(risk_context: object) -> str | None:
+    event = _cached_json_object(risk_context).get("last_monitoring_event")
+    reason = event.get("reason") if isinstance(event, dict) else None
+    return reason if isinstance(reason, str) else None
+
+
+def _legacy_rebound_low(risk_context: object, plan_date: object, now: datetime) -> bool:
+    tracker = _cached_json_object(risk_context).get(TRACKER)
+    return bool(
+        isinstance(tracker, dict) and not tracker.get("low_source")
+        and (tracker.get("low") or tracker.get("legacy_low"))
+        and str(plan_date) == now.astimezone(KRX_TIMEZONE).date().isoformat()
+    )
 
 
 def _prewarm_source(
@@ -1562,10 +1581,13 @@ class AutonomousRuntimeCoordinator:
             for symbol in cached_payload.get("rearmable_sell_symbols", [])
             if isinstance(symbol, str) and symbol
         }
+        watch_reviews = cached_payload.get("watch_review_symbols")
+        watch_review_symbols = set(watch_reviews) if isinstance(watch_reviews, list) else set()
         if (
             cached_payload["triggered_item_count"] == 0
             and prices
             and not rearmable_sell_symbols
+            and not watch_review_symbols
         ):
             payload = {
                 "status_code": 200,
@@ -1740,8 +1762,8 @@ class AutonomousRuntimeCoordinator:
             }
             self._store_cycle_payload(worker_key="monitoring", payload=payload)
             return payload
-        db_evaluation_symbols = triggered_symbols | rearmable_sell_symbols
-        if db_evaluation_symbols:
+        evaluation_scope = triggered_symbols | rearmable_sell_symbols | watch_review_symbols
+        if evaluation_scope:
             evaluated_at = datetime.now(UTC)
             broker_action_limit = max(int(self.settings.monitoring_max_broker_actions_per_cycle), 1)
             sell_evaluation_symbols = (
@@ -1771,8 +1793,8 @@ class AutonomousRuntimeCoordinator:
             dispatch_symbols = selected_sells + selected_buys
             # Persist every detected cross, even when only a subset can submit this cycle.
             symbols = [*dispatch_symbols, *[symbol for symbol in symbols
-                if symbol in db_evaluation_symbols and symbol not in dispatch_symbols]]
-            prices = [price for price in prices if price.symbol in db_evaluation_symbols]
+                if symbol in evaluation_scope and symbol not in dispatch_symbols]]
+            prices = [price for price in prices if price.symbol in evaluation_scope]
             with self._cycle_session_factory() as db:
                 adapter = self._broker_adapter_for_cycle()
                 result = run_autonomous_monitoring_cycle(
@@ -2502,6 +2524,8 @@ class AutonomousRuntimeCoordinator:
                 prewarm_source=_prewarm_source(
                     source_date=row[8], plan_date=row[9], policy=_cached_json_object(row[6]), now=loaded_at,
                 ) if len(row) > 9 else None,
+                last_watch_reason=_last_watch_reason(row[5]) if len(row) > 9 else None,
+                legacy_rebound_low=len(row) > 9 and _legacy_rebound_low(row[5], row[9], loaded_at),
                 provider=str(row[7] or "").strip().lower() or None,
                 exchange=_cached_item_exchange(
                     symbol=str(row[1]),
@@ -2794,6 +2818,10 @@ class AutonomousRuntimeCoordinator:
                     source_date=item.source_market_date, plan_date=item.market_date,
                     policy=item.quantity_policy, now=loaded_at,
                 ) if item.intent in WATCH_BUY_INTENTS else None,
+                last_watch_reason=_last_watch_reason(item.risk_context) if item.intent in WATCH_BUY_INTENTS else None,
+                legacy_rebound_low=item.intent in WATCH_BUY_INTENTS and _legacy_rebound_low(
+                    item.risk_context, item.market_date, loaded_at,
+                ),
                 symbol=str(item.symbol),
                 intent=str(item.intent),
                 status=str(item.status),
@@ -2954,6 +2982,7 @@ class AutonomousRuntimeCoordinator:
         triggered_sell_symbols: set[str] = set()
         triggered_buy_symbols: set[str] = set()
         rearmable_sell_symbols: set[str] = set()
+        watch_review_symbols: set[str] = set()
         results: list[dict[str, object]] = []
         for item in runtime_snapshot.items:
             position = runtime_snapshot.positions_by_symbol.get(item.symbol)
@@ -2987,7 +3016,19 @@ class AutonomousRuntimeCoordinator:
             )
             if item.intent in WATCH_BUY_INTENTS and item.status in PENDING_DISPATCH_MONITORING_STATUSES:
                 triggered = True
-            if item.status in AGENT_ACTIVE_MONITORING_STATUSES:
+            block_reason = single_price_block_reason(price) if item.intent in WATCH_BUY_INTENTS else None
+            repair_low = (
+                self.settings.krx_watch_rebound_enabled and item.legacy_rebound_low
+                and price is not None and price.day_low is not None
+            )
+            if block_reason or repair_low:
+                # Repair even above the trigger, without reserving a broker action.
+                if repair_low or block_reason != item.last_watch_reason:
+                    watch_review_symbols.add(item.symbol)
+                if block_reason:
+                    blocked_item_count += 1
+                outcome = "monitoring"
+            elif item.status in AGENT_ACTIVE_MONITORING_STATUSES:
                 blocked_item_count += 1
                 outcome = "agent_pending"
             elif triggered:
@@ -3032,6 +3073,7 @@ class AutonomousRuntimeCoordinator:
                     "trigger_price": str(item.trigger_price) if item.trigger_price is not None else None,
                     "observed_price": str(observed_price) if observed_price is not None else None,
                     "outcome": outcome,
+                    **({"block_reason": block_reason} if block_reason else {}),
                 }
             )
         return {
@@ -3047,6 +3089,7 @@ class AutonomousRuntimeCoordinator:
             "triggered_symbols": sorted(triggered_symbols),
             "triggered_sell_symbols": sorted(triggered_sell_symbols),
             "triggered_buy_symbols": sorted(triggered_buy_symbols),
+            "watch_review_symbols": sorted(watch_review_symbols),
             "rearmable_sell_symbols": sorted(rearmable_sell_symbols),
             "submitted_symbols": [],
             "protective_stop_coverage": {

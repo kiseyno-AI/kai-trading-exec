@@ -398,6 +398,12 @@ class StubBrokerAdapter:
             payload={"output": {"stck_prpr": str(price)}},
         )
 
+    def krx_entry_block_reason(self, access_token: str, *, symbol: str, market_date: date) -> None:
+        return None
+
+    def cached_krx_entry_block_reason(self, *, symbol: str, market_date: date) -> None:
+        return None
+
     def is_krx_trading_day(self, access_token: str, *, market_date: date) -> bool | None:
         self.krx_calendar_calls.append(market_date)
         if self.krx_calendar_error is not None:

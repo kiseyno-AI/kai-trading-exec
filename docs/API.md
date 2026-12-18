@@ -1546,6 +1546,34 @@ Current response includes:
 
 ### `POST /monitoring/evaluate`
 
+Live KRX buy-only monitoring reads [KIS quote 2](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_price_2/chk_inquire_price_2.py#L38-L68)
+in the usual quote slot. A low-liquidity designation, liquidation or active
+short-term overheating designation or extension excludes new entries. The
+respective reasons are `single_price_low_liquidity`, `single_price_liquidation`
+and `single_price_short_overheat`. Advance notices alone do not qualify.
+The broker adapter verifies the KST date and the configured quote age at
+entry, then rechecks the latest cached classification without I/O before
+submission. A cold or expired cache needs one read. Confirmed exclusions
+end scheduled entry attempts for that plan. Unavailable evidence waits for a new observation
+for that symbol (`live_buy_single_price_unavailable`). Sell and mixed watches
+keep their original quote route. Existing exit protection is unchanged.
+
+An indicative ask may start a breach watch. Only a fresh broker trade low
+may set its floor and protective stop. Missing evidence keeps the watch
+unconfirmed. Replacing a legacy low discards earlier confirmation and records
+an audit for the unfilled watch. The final broker low must match the bound
+low exactly.
+
+Before writing a low correction or touching either exit, `review_rebound`
+in [krx_rebound_plan.py](../apps/api/app/services/krx_rebound_plan.py) locks
+the unfilled watch and requires its entire positive Core target to remain
+executable. [core_quantity.py](../apps/api/app/services/core_quantity.py)
+subtracts fills and open quantities in `core_quantity_state`. Its
+`executable_core_quantity` returns zero on an uncertain submission.
+A shortfall triggers `krx_rebound_exposure` and leaves both exits and the
+tracker intact. [The exposure regression](../tests/test_krx_rebound_plan.py)
+covers open orders, submission uncertainty and a partial fill after cancellation.
+
 With `KAI_EXEC_KRX_WATCH_REBOUND_ENABLED=true` (default false), only the
 autonomous KIS feed can advance a breached Core-sized KRX pullback watch.
 Caller prices on this route return `krx_rebound_automatic_feed_required`
