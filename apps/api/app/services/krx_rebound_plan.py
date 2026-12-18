@@ -149,13 +149,18 @@ def review_rebound(
     # A lower trigger with an unchanged limit could leave a falling stock unsold.
     if any(i.limit_price is not None for i in exits):
         return "krx_rebound_exit_limit"
-    if previous and previous.get("low") and not previous.get("low_source"):
-        db.add(ExecutionPlanItemAudit(
-            execution_plan_item_id=item.id, event_type="krx_rebound_low_rebased",
-            source="autonomous_monitoring", occurred_at=now,
-            summary={"previous_low": previous["low"], "low": tracking.get("low")},
-            payload={"previous_low": previous["low"], **tracking},
-        ))
+    if previous and not previous.get("low_source"):
+        legacy_low = previous.get("legacy_low") or previous.get("low")
+        if legacy_low and not tracking.get("low"):
+            # Keep the old number solely for the eventual correction audit.
+            tracking["legacy_low"] = legacy_low
+        elif legacy_low:
+            db.add(ExecutionPlanItemAudit(
+                execution_plan_item_id=item.id, event_type="krx_rebound_low_rebased",
+                source="autonomous_monitoring", occurred_at=now,
+                summary={"previous_low": legacy_low, "low": tracking["low"]},
+                payload={"previous_low": legacy_low, **tracking},
+            ))
     ctx = {**(item.risk_context or {}), TRACKER: tracking}
     ceiling = core_quantity.core_entry_price_ceiling(item)
     cap = None

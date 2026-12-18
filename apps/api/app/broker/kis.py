@@ -74,6 +74,9 @@ KIS_CURRENT_PRICE_PATH = "/uapi/domestic-stock/v1/quotations/inquire-price"
 KIS_ENTRY_PRICE_PATH = "/uapi/domestic-stock/v1/quotations/inquire-price-2"
 KIS_ENTRY_PRICE_TR_ID = "FHPST01010000"
 KIS_SINGLE_PRICE_UNAVAILABLE = "live_buy_single_price_unavailable"
+KIS_SINGLE_PRICE_BLOCKS = frozenset({
+    "single_price_low_liquidity", "single_price_liquidation", "single_price_short_overheat",
+})
 KIS_BALANCE_PATH = "/uapi/domestic-stock/v1/trading/inquire-balance"
 KIS_DOMESTIC_CASH_CAPACITY_PATH = "/uapi/domestic-stock/v1/trading/inquire-psbl-order"
 KIS_OPEN_ORDERS_PATH = "/uapi/domestic-stock/v1/trading/inquire-daily-ccld"
@@ -943,7 +946,9 @@ class KisBrokerAdapter(BrokerAdapter):
             # Invalidate an earlier permission before I/O, even on malformed responses.
             pending = (requested_at, KIS_SINGLE_PRICE_UNAVAILABLE)
             with self._krx_entry_lock:
-                self._krx_entry_status[symbol] = pending
+                prior = self._krx_entry_status.get(symbol)
+                if prior is None or requested_at >= prior[0]:
+                    self._krx_entry_status[symbol] = pending
         request_metadata = {
             "provider": self.provider,
             "endpoint": path,
@@ -1026,7 +1031,11 @@ class KisBrokerAdapter(BrokerAdapter):
             # in-flight quote must not overwrite a newer designation.
             with self._krx_entry_lock:
                 if self._krx_entry_status.get(symbol) is pending:
+                    if not self._krx_entry_current(requested_at, received_at):
+                        reason = KIS_SINGLE_PRICE_UNAVAILABLE
                     self._krx_entry_status[symbol] = (requested_at, reason)
+                else:
+                    reason = KIS_SINGLE_PRICE_UNAVAILABLE
             body = {**body, "endpoint": path, "single_price_reason": reason}
         return BrokerCurrentPrice(
             symbol=symbol,
@@ -1037,24 +1046,34 @@ class KisBrokerAdapter(BrokerAdapter):
             freshness_source="transport_received_at_untrusted",
         )
 
+    def _krx_entry_current(self, requested_at: datetime, now: datetime) -> bool:
+        return (
+            requested_at.astimezone(KIS_TIMEZONE).date() == now.astimezone(KIS_TIMEZONE).date()
+            and 0 <= (now - requested_at).total_seconds() <= self.settings.monitoring_max_quote_age_seconds
+        )
+
+    def cached_krx_entry_block_reason(self, *, symbol: str, market_date: date) -> str | None:
+        """Read without I/O at the final order boundary. Include request time in quote age."""
+        with self._krx_entry_lock:
+            cached = self._krx_entry_status.get(symbol)
+            now = datetime.now(UTC)
+        if (
+            cached is None
+            or now.astimezone(KIS_TIMEZONE).date() != market_date
+            or not self._krx_entry_current(cached[0], now)
+        ):
+            return KIS_SINGLE_PRICE_UNAVAILABLE
+        return cached[1]
+
     def krx_entry_block_reason(
         self, access_token: str, *, symbol: str, market_date: date,
     ) -> str | None:
-        """Use only this adapter's live, same-session KIS designation."""
-        with self._krx_entry_lock:
-            cached = self._krx_entry_status.get(symbol)
-        if (
-            cached and cached[0].astimezone(KIS_TIMEZONE).date() == market_date
-            and cached[1] != KIS_SINGLE_PRICE_UNAVAILABLE
-        ):
-            return cached[1]
+        reason = self.cached_krx_entry_block_reason(symbol=symbol, market_date=market_date)
+        if reason != KIS_SINGLE_PRICE_UNAVAILABLE:
+            return reason
         # Mixed buy/sell monitoring keeps the original sell quote endpoint.
         self.get_current_price(access_token, symbol=symbol, krx_buy_watch=True)
-        with self._krx_entry_lock:
-            refreshed = self._krx_entry_status.get(symbol)
-        if not refreshed or refreshed[0].astimezone(KIS_TIMEZONE).date() != market_date:
-            return KIS_SINGLE_PRICE_UNAVAILABLE
-        return refreshed[1]
+        return self.cached_krx_entry_block_reason(symbol=symbol, market_date=market_date)
 
     def is_krx_trading_day(
         self,

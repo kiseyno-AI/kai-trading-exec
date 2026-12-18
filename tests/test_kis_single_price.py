@@ -128,25 +128,90 @@ def test_exit_and_paper_price_paths_stay_on_the_original_endpoint(mode, sides):
     assert "single_price_reason" not in price.provenance
 
 
-def test_krx_date_boundary_expires_classification(monkeypatch):
+@pytest.fixture
+def entry_clock(monkeypatch):
     from app.broker import kis
 
     class Clock(datetime):
-        current = datetime(2026, 12, 17, 14, 59, tzinfo=UTC)
+        current = datetime(2026, 12, 17, 1, 0, tzinfo=UTC)
 
         @classmethod
         def now(cls, tz=None):
             return cls.current.astimezone(tz)
 
     monkeypatch.setattr(kis, "datetime", Clock)
+    return Clock
+
+
+def test_krx_date_boundary_expires_classification(entry_clock):
+    from app.broker import kis
+
+    entry_clock.current = datetime(2026, 12, 17, 14, 59, 59, tzinfo=UTC)
     adapter, http = _adapter()
     http.get_json.side_effect = [_response(), _response(low_current_yn="Y")]
     _monitor(adapter)
-    Clock.current += timedelta(minutes=2)
+    entry_clock.current += timedelta(seconds=2)
     assert adapter.krx_entry_block_reason(
-        "test", symbol="005745", market_date=Clock.now(kis.KIS_TIMEZONE).date(),
+        "test", symbol="005745", market_date=entry_clock.now(kis.KIS_TIMEZONE).date(),
     ) == "single_price_low_liquidity"
     assert http.get_json.call_count == 2
+
+
+@pytest.mark.parametrize(("flag", "reason"), [("N", None), ("Y", "single_price_low_liquidity")])
+def test_entry_cache_bounds_clear_and_denied_reads_without_io(entry_clock, flag, reason):
+    adapter, http = _adapter()
+    http.get_json.side_effect = [_response(low_current_yn=flag), _response(sltr_yn="Y")]
+    params = {"symbol": "005745", "market_date": entry_clock.current.date()}
+    read = adapter.cached_krx_entry_block_reason
+    assert read(**params) == "live_buy_single_price_unavailable"
+    _monitor(adapter)
+    start = entry_clock.current
+    entry_clock.current = start - timedelta(seconds=1)
+    assert read(**params) == "live_buy_single_price_unavailable"
+    entry_clock.current = start + timedelta(seconds=adapter.settings.monitoring_max_quote_age_seconds)
+    assert read(**params) == reason
+    entry_clock.current += timedelta(microseconds=1)
+    assert read(**params) == "live_buy_single_price_unavailable"
+    http.get_json.assert_called_once()
+    assert adapter.krx_entry_block_reason("test", **params) == "single_price_liquidation"
+    assert http.get_json.call_count == 2
+
+
+def test_inflight_and_superseded_quotes_cannot_authorize_entry(entry_clock):
+    adapter, http = _adapter()
+    params = {"symbol": "005745", "market_date": entry_clock.current.date()}
+    read = adapter.cached_krx_entry_block_reason
+    http.get_json.return_value = _response()
+    _monitor(adapter)
+    assert read(**params) is None
+
+    def complete_newer_request(**kwargs):
+        assert read(**params) == "live_buy_single_price_unavailable"
+        http.get_json.side_effect = None
+        http.get_json.return_value = _response(low_current_yn="Y")
+        entry_clock.current += timedelta(seconds=1)
+        adapter.get_current_price("test", symbol="005745", krx_buy_watch=True)
+        return _response()
+
+    http.get_json.side_effect = complete_newer_request
+    assert _monitor(adapter).provenance["single_price_reason"] == "live_buy_single_price_unavailable"
+    assert read(**params) == "single_price_low_liquidity"
+    assert http.get_json.call_count == 3
+
+
+@pytest.mark.parametrize("seconds", [-1, 31])
+def test_reply_regression_or_lock_wait_cannot_extend_validity(entry_clock, seconds):
+    adapter, http = _adapter()
+
+    def delayed(**kwargs):
+        entry_clock.current += timedelta(seconds=seconds)
+        return _response()
+
+    http.get_json.side_effect = delayed
+    assert _monitor(adapter).provenance["single_price_reason"] == "live_buy_single_price_unavailable"
+    assert adapter.cached_krx_entry_block_reason(
+        symbol="005745", market_date=entry_clock.current.date(),
+    ) == "live_buy_single_price_unavailable"
 
 
 def test_failed_refresh_cannot_reuse_previous_clear_status():
@@ -189,3 +254,59 @@ def test_unknown_auction_status_requires_a_new_touch_before_retry(monkeypatch, t
         assert len(adapter.order_calls) == 1
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+def test_next_open_only_retries_unconfirmed_single_price_status(monkeypatch, tmp_path, blocked):
+    from app.models.runtime import ExecutionPlanItem
+    from app.services import broker_orders, execution_jobs
+    from test_execution_job_safety import _next_open_app
+
+    app, engine, adapter, item_id = _next_open_app(tmp_path, plan_id="auction-entry")
+    reason = "single_price_low_liquidity" if blocked else "live_buy_single_price_unavailable"
+    monkeypatch.setattr(broker_orders, "_load_automated_kis_buy_market_evidence", lambda **kwargs:
+                        broker_orders.AutomatedKisBuyMarketEvidence(
+                            context=None, is_domestic=True, failure=(reason, "auction check")))
+    try:
+        with app.state.db_session_factory() as db:
+            result = execution_jobs.dispatch_due_execution_jobs(
+                settings=app.state.settings, db=db, adapter=adapter,
+                now=datetime(2026, 7, 28, 0, 0, tzinfo=UTC),
+            )
+            assert not adapter.order_calls
+            assert result.payload["jobs"][0]["status"] == ("failed" if blocked else "scheduled"), result.payload
+            if blocked:
+                assert db.get(ExecutionPlanItem, item_id).status == "next_open_buy_failed"
+    finally:
+        engine.dispose()
+
+
+def test_unsupported_automated_adapter_cannot_skip_the_auction_gate():
+    from types import SimpleNamespace
+
+    adapter = SimpleNamespace(provider="kis", settings=Settings(runtime_mode="live"),
+                              get_live_market_context=Mock(return_value=Mock()))
+    assert _evidence(adapter) == "live_buy_single_price_unavailable"
+    adapter.get_live_market_context.assert_not_called()
+
+
+def test_newer_auction_status_is_checked_again_without_network_io():
+    from app.services.broker_orders import _automated_kis_buy_market_evidence_failure
+
+    adapter, http = _adapter()
+    http.get_json.side_effect = [_response(), _response(low_current_yn="Y")]
+    adapter.is_krx_trading_day = Mock(return_value=True)
+    adapter.get_live_market_context.return_value = Mock()
+    command = PlaceOrderRequest(idempotency_key="test", symbol="005745", side="buy", quantity=1, limit_price=7800)
+    evidence = _load_automated_kis_buy_market_evidence(
+        settings=adapter.settings, adapter=adapter, access_token="test", command=command,
+        plan_item=None, request_source="monitoring:intraday_target_stop_monitor", reference_at=datetime.now(UTC),
+    )
+    assert evidence and not evidence.failure
+    _monitor(adapter)
+    failure = _automated_kis_buy_market_evidence_failure(
+        settings=adapter.settings, adapter=adapter, command=command, plan_item=None,
+        evidence=evidence, reference_at=datetime.now(UTC),
+    )
+    assert failure[0] == "single_price_low_liquidity"
+    assert http.get_json.call_count == 2

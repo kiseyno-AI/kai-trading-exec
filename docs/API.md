@@ -1551,8 +1551,10 @@ in the usual quote slot. A low-liquidity designation, liquidation or active
 short-term overheating designation or extension excludes new entries. The
 respective reasons are `single_price_low_liquidity`, `single_price_liquidation`
 and `single_price_short_overheat`. Advance notices alone do not qualify.
-The broker adapter checks the same KST day's evidence at automated entry.
-A cold cache needs one read. Unavailable evidence waits for a new observation
+The broker adapter verifies the KST date and the configured quote age at
+entry, then rechecks the latest cached classification without I/O before
+submission. A cold or expired cache needs one read. Confirmed exclusions
+end scheduled entry attempts for that plan. Unavailable evidence waits for a new observation
 for that symbol (`live_buy_single_price_unavailable`). Sell and mixed watches
 keep their original quote route. Existing exit protection is unchanged.
 

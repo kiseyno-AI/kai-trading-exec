@@ -243,3 +243,59 @@ def test_single_price_quote_blocks_watch_and_repairs_only_an_unfilled_legacy_low
             ))
             assert audit.payload["previous_low"] == "3000" and audit.payload["low"] == "3580"
     engine.dispose()
+
+
+def test_missing_low_retires_the_claim_but_keeps_legacy_audit_until_trade_evidence():
+    from app.models.runtime import ExecutionPlanItemAudit
+
+    app, engine = _build_test_app()
+    with TestClient(app) as client:
+        assert client.post("/v4/execution-plans", json=rebound_plan()).status_code == 201
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            entry.risk_context = {**entry.risk_context, "krx_rebound_v1": {
+                "low": "3000", "observed_at": NOW.isoformat(), "ready": True,
+                "original_stop": "3675", "target": "3760",
+            }}
+            for second in (10, 20):
+                assert observe(db, entry, second, 3620, low=None) == "krx_rebound_wait"
+                db.commit()
+                tracker = entry.risk_context["krx_rebound_v1"]
+                assert not tracker["ready"] and "low" not in tracker
+            assert observe(db, entry, 30, 3620) == "krx_rebound_wait"
+            db.commit()
+            audit, = db.scalars(select(ExecutionPlanItemAudit).where(
+                ExecutionPlanItemAudit.event_type == "krx_rebound_low_rebased",
+            ))
+            assert audit.payload["previous_low"] == "3000"
+            assert audit.payload["low"] == "3580"
+            assert "legacy_low" not in entry.risk_context["krx_rebound_v1"]
+    engine.dispose()
+
+
+def test_legacy_low_repair_never_overwrites_an_open_uncertain_or_filled_watch():
+    from app.models.runtime import BrokerOrder, ExecutionPlanItemAudit
+
+    for status, order_id, filled in (("submitted", "open", 0), ("submission_pending", None, 0), ("canceled", "partial", 4)):
+        app, engine = _build_test_app()
+        with TestClient(app) as client:
+            assert client.post("/v4/execution-plans", json=rebound_plan()).status_code == 201
+            with app.state.db_session_factory() as db:
+                entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+                legacy = {"low": "3000", "observed_at": NOW.isoformat(), "ready": False,
+                          "original_stop": "3675", "target": "3760"}
+                entry.risk_context = {**entry.risk_context, "krx_rebound_v1": legacy}
+                db.add(BrokerOrder(
+                    execution_plan_item_id=entry.id, broker_name="kis", mode="mock",
+                    idempotency_key="low-test", broker_order_id=order_id, symbol="005930",
+                    side="buy", status=status, quantity=5, response_metadata={"filled_quantity": filled},
+                ))
+                db.commit()
+                assert observe(db, entry, 60, 3610) == "krx_rebound_exposure"
+                db.commit()
+                assert entry.risk_context["krx_rebound_v1"] == legacy
+                assert [i.trigger_price for i in entry.plan.items[1:]] == [4325, 3675]
+                assert db.scalar(select(ExecutionPlanItemAudit).where(
+                    ExecutionPlanItemAudit.event_type == "krx_rebound_low_rebased",
+                )) is None
+        engine.dispose()

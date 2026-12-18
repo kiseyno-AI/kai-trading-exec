@@ -5840,3 +5840,111 @@ def test_monitoring_coverage_survives_workset_priority_reordering():
     changed = [symbols[-1], '999999']
     coordinator._select_monitoring_cycle_symbols(snapshot, changed, None)
     assert coordinator._monitoring_quote_order == changed
+
+
+def _watch_dispatch_cycle(monkeypatch, items, prices, *, positions=None):
+    from contextlib import nullcontext
+
+    now = datetime(2026, 11, 10, 1, tzinfo=UTC)
+    coordinator = AutonomousRuntimeCoordinator(
+        settings=Settings(runtime_mode="live", krx_watch_rebound_enabled=True,
+                          monitoring_max_broker_actions_per_cycle=1),
+        session_factory=None, broker_adapter_factory=lambda _: object(),
+    )
+    snapshot = MonitoringRuntimeSnapshot(
+        loaded_at=now, symbols=[price.symbol for price in prices],
+        positions_by_symbol=positions or {}, items=items, filled_today_symbols=[],
+    )
+    coordinator._monitoring_runtime_snapshot = snapshot
+    coordinator._cycle_session_factory = lambda: nullcontext(object())
+    monkeypatch.setattr(coordinator, "_load_monitoring_prices", lambda **_: prices)
+    monkeypatch.setattr(coordinator, "_repair_post_entry_exit_monitors_for_cached_cycle", lambda **_: (0, 0))
+    monkeypatch.setattr(coordinator, "_refresh_monitoring_runtime_snapshot", lambda **_: snapshot)
+    evaluate = Mock(return_value=SimpleNamespace(status_code=200, payload={"submitted_order_count": 0}))
+    monkeypatch.setattr(autonomous_runtime, "run_autonomous_monitoring_cycle", evaluate)
+    result = coordinator._monitoring_cycle_sync(now)
+    return result, evaluate
+
+
+def test_single_price_watch_does_not_take_the_only_dispatch_slot(monkeypatch):
+    items = [
+        CachedMonitoringItem(symbol, symbol, "intraday_watch_buy", "watch_monitoring_active",
+                             Decimal(7870), provider="kis", exchange="KRX")
+        for symbol in ("005745", "005930")
+    ]
+    prices = [
+        MonitoringPriceRequest(symbol="005745", price=8230, day_low=7640, ask=6600,
+                               provenance={"single_price_reason": "single_price_low_liquidity"}),
+        MonitoringPriceRequest(symbol="005930", price=7800, ask=7800),
+    ]
+    _, evaluate = _watch_dispatch_cycle(monkeypatch, items, prices)
+    assert evaluate.call_args.kwargs["dispatch_symbols"] == ["005930"]
+    assert set(evaluate.call_args.kwargs["symbols"]) == {"005930", "005745"}
+
+
+def test_single_price_buy_block_never_suppresses_same_symbol_stop(monkeypatch):
+    symbol = "005745"
+    items = [
+        CachedMonitoringItem("watch", symbol, "intraday_watch_buy", "watch_monitoring_active",
+                             Decimal(7870), provider="kis", exchange="KRX"),
+        CachedMonitoringItem("stop", symbol, "stop_sell", "stop_sell_monitoring",
+                             Decimal(7720), provider="kis", exchange="KRX"),
+    ]
+    price = MonitoringPriceRequest(symbol=symbol, price=7640, bid=7640, ask=7650,
+                                   provenance={"single_price_reason": "live_buy_single_price_unavailable"})
+    _, evaluate = _watch_dispatch_cycle(
+        monkeypatch, items, [price], positions={symbol: CachedMonitoringPosition(symbol, 1, "kis", "KRX")},
+    )
+    assert evaluate.call_args.kwargs["dispatch_symbols"] == [symbol]
+
+
+@pytest.mark.parametrize("sqlite", [True, False])
+@pytest.mark.parametrize(("tracker", "reason", "needs_review"), [
+    ({"low": "6600"}, None, True),
+    ({"legacy_low": "6600"}, "single_price_low_liquidity", True),
+    ({"low": "7640", "low_source": "broker_current_price_payload"}, "single_price_low_liquidity", False),
+])
+def test_legacy_low_reaches_review_above_trigger_without_dispatch(monkeypatch, sqlite, tracker, reason, needs_review):
+    import json
+    from contextlib import nullcontext
+
+    now = datetime(2026, 11, 10, 1, tzinfo=UTC)
+    settings = Settings(runtime_mode="live", krx_watch_rebound_enabled=True,
+                        database_url="sqlite:///mock.db", kis_account_number="12345678",
+                        account_drawdown_recovery_scope_secret="test-monitoring-scope-at-least-32-bytes")
+    coordinator = AutonomousRuntimeCoordinator(
+        settings=settings, session_factory=None, broker_adapter_factory=lambda _: None,
+    )
+    ctx, policy = bind_kis_account_route(
+        settings=settings, provider="kis", risk_context={
+            "exchange": "KRX", "trigger_direction": "at_or_below",
+            "krx_rebound_v1": tracker, "last_monitoring_event": {"reason": reason},
+        }, quantity_policy={"type": "core_sized", "target_quantity": 5},
+    )
+    db = Mock()
+    if sqlite:
+        row = ("buy", "005745", "intraday_watch_buy", "watch_monitoring_active", 7870,
+               json.dumps(ctx), json.dumps(policy), "kis", "2026-11-09", "2026-11-10")
+        db.execute.return_value.fetchall.side_effect = [[], [row], []]
+        monkeypatch.setattr(autonomous_runtime.sqlite3, "connect", lambda *args, **kwargs: nullcontext(db))
+        snapshot = coordinator._load_monitoring_runtime_snapshot_for_symbols(loaded_at=now, symbols=["005745"])
+    else:
+        row = SimpleNamespace(
+            id="buy", symbol="005745", intent="intraday_watch_buy", status="watch_monitoring_active",
+            trigger_price=Decimal(7870), risk_context=ctx, quantity_policy=policy, provider="kis",
+            source_market_date=date(2026, 11, 9), market_date=now.date(),
+        )
+        db.execute.return_value.all.side_effect = [[], [row], []]
+        monkeypatch.setattr(autonomous_runtime, "_load_filled_today_symbols", lambda **_: [])
+        snapshot = coordinator._load_monitoring_runtime_snapshot_for_symbols_with_session(
+            db=db, loaded_at=now, symbols=["005745"],
+        )
+    price = MonitoringPriceRequest(symbol="005745", price=8230, ask=8230, day_low=7640,
+                                   provenance={"single_price_reason": reason})
+    result, evaluate = _watch_dispatch_cycle(monkeypatch, snapshot.items, [price])
+    if needs_review:
+        assert result["db_evaluation_symbols"] == ["005745"]
+        assert evaluate.call_args.kwargs["dispatch_symbols"] == []
+    else:
+        evaluate.assert_not_called()
+        assert result["items"][0]["block_reason"] == reason
