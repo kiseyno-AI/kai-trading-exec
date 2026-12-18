@@ -114,3 +114,18 @@ def test_refresh_drops_removed_symbols_from_prewarm(monkeypatch):
     monkeypatch.setattr(c, "_load_monitoring_runtime_snapshot", lambda _: snapshot)
     c._refresh_monitoring_runtime_snapshot(loaded_at=NOW, reason="new watch", reconcile_broker=False)
     assert set(c._watch_asks) == {"000660"}
+
+
+def test_reused_proof_does_not_postpone_the_next_refresh_past_expiry(monkeypatch):
+    c = _coordinator()
+    snapshot = runtime.MonitoringRuntimeSnapshot(NOW, ["000660"], {}, [_watch("000660")], [])
+    c._monitoring_runtime_snapshot = snapshot
+    c._watch_asks = {"000660": _price("000660", 10010)}
+    sector = Mock(return_value={
+        "sector_context_status": "ready",
+        "sector_context_fetched_at": (NOW - timedelta(seconds=49)).isoformat(),
+    })
+    monkeypatch.setattr(runtime, "load_live_sector_regime_context", sector)
+    for seconds in (0, 1, 5):
+        c._prepare_watch_evidence("sector", NOW + timedelta(seconds=seconds))
+    assert sector.call_count == 2

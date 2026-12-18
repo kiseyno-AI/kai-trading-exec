@@ -2920,8 +2920,13 @@ class AutonomousRuntimeCoordinator:
                     settings=settings, symbol=symbol, source_market_date=source, prewarm=True,
                 )
                 status = str(result.get("sector_context_status", "unavailable"))
-                seconds = min(45, settings.market_context_cache_ttl_seconds * 0.75) if status == "ready" else 5
-                self._sector_due[symbol, source] = now + timedelta(seconds=seconds)
+                next_read = now + timedelta(seconds=5)
+                if status == "ready":
+                    # A failed refresh may have returned the old still-valid observation.
+                    fetched = _strict_queue_evidence_datetime(result.get("sector_context_fetched_at"))
+                    interval = timedelta(seconds=min(45, settings.market_context_cache_ttl_seconds * 0.75))
+                    next_read = max(next_read, min(fetched or now, now) + interval)
+                self._sector_due[symbol, source] = next_read
                 delay = 5
         with self._lock:
             self._prewarm_status[lane] = {"status": status, "at": now.isoformat()}

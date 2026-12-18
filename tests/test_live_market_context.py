@@ -1925,3 +1925,26 @@ def test_background_and_touch_share_one_cold_fetch(monkeypatch):
         future.result()
     assert load_live_sector_regime_context(**args)["sector_context_status"] == "ready"
     assert calls == [1]
+
+
+def test_slow_build_is_collected_inside_cores_thirty_second_cache_lifetime(monkeypatch):
+    start = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
+    settings = Settings(market_context_enabled=True, market_context_base_url="http://core.test")
+    args = dict(settings=settings, symbol="005930", source_market_date="2026-11-04")
+    _clear_sector_cache()
+    calls = []
+
+    def slow_build(**kwargs):
+        calls.append(second)
+        # A build finishes just after a timeout at 40s, then expires at 71s.
+        if 41 <= second < 71:
+            return _live_sector_projection()
+        raise TimeoutError()
+
+    monkeypatch.setattr(live_market_context, "_fetch_live_sector_projection", slow_build)
+    for second in range(0, 71, 5):
+        result = load_live_sector_regime_context(**args, now=start + timedelta(seconds=second), prewarm=True)
+        if result["sector_context_status"] == "ready":
+            break
+    assert calls == [0, 5, 15, 35, 55]
+    assert result["sector_context_status"] == "ready"

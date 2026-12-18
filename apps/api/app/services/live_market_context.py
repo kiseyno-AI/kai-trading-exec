@@ -33,6 +33,8 @@ _CACHE: dict[str, object] = {
 }
 _SECTOR_TIMEOUT_RECHECK = timedelta(seconds=10)
 _SECTOR_SUBMISSION_TIMEOUT_RECHECK = timedelta(seconds=5)
+# Keep a paced reader eligible before Core drops a completed 30-second projection.
+_SECTOR_BUILD_RECHECK_CAP_SECONDS = 20
 _SECTOR_CACHE_LOCK = threading.Lock()
 _SECTOR_CACHE: dict[tuple[object, ...], dict[str, object]] = {}
 
@@ -328,7 +330,7 @@ def _read_or_fetch_sector(
         ):
             return cached
 
-    transient_error = False
+    transient_error = timed_out = False
     try:
         payload = _fetch_live_sector_projection(
             settings=settings,
@@ -394,6 +396,7 @@ def _read_or_fetch_sector(
         _SECTOR_CACHE[cache_key] = {
             # Foreground readers get one early retry. Only the paced worker may continue.
             "failures": attempts,
+            "timed_out": timed_out,
             "timeout_retry": "available" if attempts == 1 else None,
             "loaded_at": checked_at,
             "context": dict(context),
@@ -1111,7 +1114,8 @@ def _load_cached_sector_context(
             return None
         failures = entry.get("failures")
         if prewarm and isinstance(failures, int) and failures >= 2:
-            if age >= timedelta(seconds=min(60, 5 * 2 ** (failures - 1))):
+            cap = _SECTOR_BUILD_RECHECK_CAP_SECONDS if entry.get("timed_out") else 60
+            if age >= timedelta(seconds=min(cap, 5 * 2 ** (failures - 1))):
                 return None
         # Core can finish a projection after our HTTP timeout. Let a later pre-lock
         # read join that work or pick up its cache. Locked reads remain cache-only.
