@@ -1562,7 +1562,17 @@ An indicative ask may start a breach watch. Only a fresh broker trade low
 may set its floor and protective stop. Missing evidence keeps the watch
 unconfirmed. Replacing a legacy low discards earlier confirmation and records
 an audit for the unfilled watch. The final broker low must match the bound
-low exactly. No rebasing occurs on an open, uncertain or partially filled order.
+low exactly.
+
+Before writing a low correction or touching either exit, `review_rebound`
+in [krx_rebound_plan.py](../apps/api/app/services/krx_rebound_plan.py) locks
+the unfilled watch and requires its entire positive Core target to remain
+executable. [core_quantity.py](../apps/api/app/services/core_quantity.py)
+subtracts fills and open quantities in `core_quantity_state`. Its
+`executable_core_quantity` returns zero on an uncertain submission.
+A shortfall triggers `krx_rebound_exposure` and leaves both exits and the
+tracker intact. [The exposure regression](../tests/test_krx_rebound_plan.py)
+covers open orders, submission uncertainty and a partial fill after cancellation.
 
 With `KAI_EXEC_KRX_WATCH_REBOUND_ENABLED=true` (default false), only the
 autonomous KIS feed can advance a breached Core-sized KRX pullback watch.

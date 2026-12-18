@@ -310,3 +310,15 @@ def test_newer_auction_status_is_checked_again_without_network_io():
     )
     assert failure[0] == "single_price_low_liquidity"
     assert http.get_json.call_count == 2
+
+
+def test_resumed_quote_without_designation_cannot_reuse_an_earlier_clear():
+    adapter, http = _adapter()
+    resumed = _response(trht_yn="N")
+    del resumed.payload["output"]["low_current_yn"]
+    http.get_json.side_effect = [_response(), resumed, _response(low_current_yn="Y")]
+    assert "single_price_reason" not in _monitor(adapter).provenance
+    assert _monitor(adapter).provenance["single_price_reason"] == "live_buy_single_price_unavailable"
+    assert _monitor(adapter).provenance["single_price_reason"] == "single_price_low_liquidity"
+    assert http.get_json.call_count == 3
+    http.post_json.assert_not_called()
