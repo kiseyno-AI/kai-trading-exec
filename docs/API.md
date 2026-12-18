@@ -1116,6 +1116,14 @@ are local to the process that accepted the observation. Other processes retain
 the normal cache deadline and block conflicting observations. An interrupted
 sector retry consumes the foreground attempt until the original cache expires.
 
+For holdings and remaining buy orders, Exec reuses verified sector identity
+from a fresh full projection or requests Core's
+`GET /market/live-sector-projection?symbol=005930&source_market_date=2026-11-04&identity_only=true`.
+The classification has its own cache and in-flight request key. It cannot
+satisfy the live entry check. Older Core versions may return the full
+projection for this query. The final locked account check uses cached
+evidence only and requires a verified mapping for every exposed symbol.
+
 The live KIS monitor prepares read-only evidence in independent workers during
 the regular session for current, positively allocated Core watch plans.
 `GET /runtime/status` exposes the most recent attempt per lane under

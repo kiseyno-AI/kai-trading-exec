@@ -1,7 +1,10 @@
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from io import BytesIO
+import json
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -1454,12 +1457,76 @@ def _clear_sector_cache() -> None:
         live_market_context._SECTOR_CACHE.clear()
 
 
+def test_account_identity_reads_never_warm_or_replace_live_sector_authority(monkeypatch) -> None:
+    _clear_sector_cache()
+    queries = []
+
+    def read(request, *, timeout):
+        query = parse_qs(urlsplit(request.full_url).query)
+        queries.append(query)
+        payload = _live_sector_projection()
+        if query.get("identity_only") == ["true"]:
+            payload = _live_sector_projection(status="identity_only")
+            payload["source"] = "core_verified_pykrx_sector_identity"
+        return BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(live_market_context, "urlopen", read)
+    common = dict(
+        settings=Settings(market_context_enabled=True, market_context_base_url="http://core.test"),
+        source_market_date="2026-11-04",
+        now=datetime(2026, 11, 5, 1, 0, 10, tzinfo=UTC),
+    )
+    account = {
+        "holdings_complete": True,
+        "open_orders_complete": True,
+        "holdings": [{"symbol": "005930", "quantity": 1}],
+        "open_orders": [{"symbol": "005930", "remaining_quantity": 1, "side": "buy"}],
+    }
+    for locked in (False, True):
+        mapped = enrich_account_context_with_live_sector_identity(**common, account_context=account, cached_only=locked)
+        assert mapped["sector_mapping_complete"]
+        assert mapped["open_orders"][0]["sector_name"] == "반도체"
+    base_query = {"symbol": ["005930"], "source_market_date": ["2026-11-04"]}
+    assert queries == [{**base_query, "identity_only": ["true"]}]
+    assert "sector_context" not in load_cached_live_sector_regime_context(**common, symbol="005930")
+    expired = {**common, "now": common["now"] + timedelta(seconds=common["settings"].market_context_cache_ttl_seconds)}
+    assert not enrich_account_context_with_live_sector_identity(
+        **expired, account_context=account, cached_only=True,
+    )["sector_mapping_complete"]
+    assert load_live_sector_regime_context(**common, symbol="005930")["sector_context_status"] == "ready"
+    assert queries[-1] == base_query
+
+    _clear_sector_cache()
+    load_live_sector_regime_context(**common, symbol="005930")
+    assert enrich_account_context_with_live_sector_identity(**common, account_context=account)["sector_mapping_complete"]
+    assert len(queries) == 3
+
+
+def test_account_identity_requires_current_verified_mapping_and_cannot_authorize_entry() -> None:
+    payload = _live_sector_projection(status="identity_only")
+    payload["source"] = "core_verified_pykrx_sector_identity"
+    args = dict(symbol="005930", source_market_date=date(2026, 11, 4), fetched_at=datetime(2026, 11, 5, 1, tzinfo=UTC))
+    parse = live_market_context.live_sector_regime_context_from_projection
+    assert "sector_identity" not in parse(payload, **args)
+    for patch in (
+        {"market_date": "2026-11-04"},
+        {"source": "other"},
+        {"symbol": "000660"},
+        {"sector_identity": {**payload["sector_identity"], "universe_market_complete": False}},
+        {"sector_identity": {**payload["sector_identity"], "mapping_date": "2026-11-03"}},
+    ):
+        invalid = parse({**payload, **patch}, **args, identity_only=True)
+        assert invalid["sector_context_status"] == "unavailable"
+        assert "sector_identity" not in invalid
+
+
 def test_live_sector_projection_ready_is_cached_and_final_boundary_readable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[str, date]] = []
 
-    def fake_fetch(*, settings: Settings, symbol: str, source_market_date: date):
+    def fake_fetch(*, settings: Settings, symbol: str, source_market_date: date, identity_only: bool):
+        assert not identity_only
         del settings
         calls.append((symbol, source_market_date))
         return _live_sector_projection(symbol=symbol)
@@ -1586,7 +1653,8 @@ def test_stale_ready_sector_projection_is_not_cached_as_execution_authority(
 def test_account_sector_enrichment_uses_pending_verified_identity_and_marks_gaps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_fetch(*, settings: Settings, symbol: str, source_market_date: date):
+    def fake_fetch(*, settings: Settings, symbol: str, source_market_date: date, identity_only: bool):
+        assert identity_only
         del settings, source_market_date
         if symbol == "000660":
             payload = _live_sector_projection(
