@@ -553,6 +553,13 @@ def test_core_admission_is_rechecked_after_final_authority_lock(monkeypatch, tmp
         "new_kospi": "core_buy_authority_superseded", "new_kosdaq": "core_buy_authority_superseded",
         "same_time_correction": "core_buy_authority_superseded",
     }[change]
+    if change in {"same_time_correction", "new_kospi", "new_kosdaq"}:
+        event = adapter.dispatch_results[-1]["order"]["events"][-1]
+        proof = event["payload"]["final_evidence"]["market_authority"]
+        assert proof["market"] == ("KOSPI" if change == "new_kospi" else "KOSDAQ")
+        assert proof["mismatch"] == ("same_time_correction" if change == "same_time_correction" else "newer_observation")
+        assert proof["approved_observed_at"] == NOW.isoformat()
+        assert proof["cached_observed_at"] == markets[proof["market"]]["observed_at"]
 
 
 @pytest.mark.parametrize("final_evidence", ["market_missing", "market_stale", "sector_missing", "sector_stale"])

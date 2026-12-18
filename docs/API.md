@@ -1101,6 +1101,21 @@ meet the trigger again. The new cross replaces the cutoff and the watch
 rechecks all submission controls. A cash POST with an uncertain outcome
 retains its reconciliation requirements.
 
+A confirmed domestic KIS stock buy rejection can carry a local
+`order_rejection.code` in order response metadata and the submission failure
+event. Explicit broker text maps to `KIS_SELF_TRADE`, `KIS_INSUFFICIENT_BALANCE`,
+`KIS_INVALID_QUANTITY`, `KIS_INVALID_PRICE_TICK`, or `KIS_TRADING_RESTRICTED`.
+Ambiguous responses use `KIS_UNCLASSIFIED`. The raw text stays redacted.
+This diagnostic has no effect on retries or reconciliation.
+
+A final `core_buy_authority_superseded` fence can include
+`final_evidence.market_authority` with `market`, `approved_observed_at`,
+`cached_observed_at` and `mismatch` (`newer_observation` or `same_time_correction`).
+Each submission attempt retains its own evidence. Early correction reads
+are local to the process that accepted the observation. Other processes retain
+the normal cache deadline and block conflicting observations. An interrupted
+sector retry consumes the one early attempt until the original cache expires.
+
 Final turnover or market/sector evidence fences also persist an optional
 `final_evidence` object in order `response_metadata`, the `submission_blocked`
 order event, and the plan-item status audit. `turnover` records the evaluated and

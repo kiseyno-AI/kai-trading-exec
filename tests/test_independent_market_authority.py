@@ -299,3 +299,82 @@ def test_http_contract_keeps_legacy_shape_and_restores_after_legacy_block():
     fresh = post(packet(second=4, allow=("KOSPI", "KOSDAQ")))
     assert fresh["allowed_markets"] == ["KOSPI", "KOSDAQ"] and not fresh["fence_active"]
     engine.dispose()
+
+
+@pytest.mark.parametrize("refresh", ["corrected", "older", "timeout", "newer", "peer_missing", "missing_hash", "unchanged"])
+@pytest.mark.parametrize("watch", [True, False])
+def test_same_minute_core_correction_rechecks_only_on_next_unlocked_read(
+    runtime, monkeypatch, refresh, watch,
+):
+    from app.services import live_market_context as market
+
+    env, pi, dq = runtime
+    env["settings"] = env["settings"].model_copy(update={
+        "market_context_enabled": True, "market_context_base_url": "http://core.test",
+    })
+    settings = env["settings"]
+    both = ("KOSPI", "KOSDAQ")
+    before = packet(allow=both)
+    apply(env, before)
+    now = START + timedelta(seconds=2)
+    def context(letter, observed=START):
+        return {"market_context_status": "ready", "market_regime_context": {"markets": {
+            label: {
+                "source": "kai-trading-core:/market/snapshot", "market": label,
+                "observed_at": (observed if label == "KOSPI" else START).isoformat(),
+                "market_date": START.date().isoformat(),
+                "breadth_fingerprint": (letter if label == "KOSPI" else "b") * 64,
+            } for label in both
+        }}}
+    monkeypatch.setattr(market, "_CACHE", {
+        "context": context("a"), "identity": market._market_context_cache_identity(settings),
+        "loaded_at": START, "last_refresh_at": START,
+    })
+    fetches = []
+    def fetch(**kwargs):
+        fetches.append(True)
+        if refresh == "timeout":
+            raise TimeoutError
+        offset = {"older": -60, "newer": 1}.get(refresh, 0)
+        result = context("a" if refresh == "unchanged" else "c", START + timedelta(seconds=offset))
+        if refresh == "peer_missing":
+            del result["market_regime_context"]["markets"]["KOSDAQ"]
+        if refresh == "missing_hash":
+            del result["market_regime_context"]["markets"]["KOSPI"]["breadth_fingerprint"]
+        return result
+    monkeypatch.setattr(market, "_fetch_market_snapshot", fetch)
+    monkeypatch.setattr(market, "market_regime_context_from_market_snapshot", lambda body, **kw: body)
+    assert reason(env, pi, 1) is None
+    market.load_live_market_regime_context(settings=settings, now=START + timedelta(seconds=1))
+    assert not fetches
+    corrected = packet(allow=both, second=2, kospi_time=START, kospi_hash="c")
+    apply(env, corrected)
+    details = {}
+    assert reason(env, pi, 2, authority_details=details) == "core_buy_authority_superseded"
+    assert reason(env, dq, 2) is None
+    assert not fetches
+    expected = None if refresh == "corrected" else "core_buy_authority_superseded"
+    if watch:
+        from app.services.monitoring import _watch_buy_runtime_veto
+        from app.services.runtime_controls import ensure_runtime_control_state
+
+        monkeypatch.setattr(
+            "app.services.core_handoff_v4.persisted_core_plan_contract_ack",
+            lambda _: {"item_acks": [{"execution_plan_item_id": pi.id}]},
+        )
+        ensure_runtime_control_state(**env).paused = False
+        env["db"].commit()
+        veto = _watch_buy_runtime_veto(**env, item=pi, now=now)
+        assert (veto.reason if veto else None) == expected
+    else:
+        market.load_live_market_regime_context(settings=settings, now=now)
+    assert len(fetches) == 1
+    assert reason(env, pi, 2) == expected
+    if refresh not in {"corrected", "newer"}:
+        assert market._CACHE["loaded_at"] == START
+    assert details["mismatch"] == "same_time_correction"
+    assert details["market"] == "KOSPI"
+    assert details["cached_observed_at"] == details["approved_observed_at"]
+    apply(env, corrected)
+    market.load_live_market_regime_context(settings=settings, now=now + timedelta(seconds=1))
+    assert len(fetches) == 1

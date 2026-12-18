@@ -14500,20 +14500,29 @@ def _watch_buy_runtime_veto(
     *, settings: Settings, db: Session, item: ExecutionPlanItem, now: datetime,
 ) -> WatchBuyOrderApproval | None:
     details: dict[str, object] = {}
-    reason = market_scoped_automated_buy_submission_block_reason(
-        ensure_runtime_control_state(settings=settings, db=db),
-        settings=settings,
-        provider=item.provider,
-        asset_class=item.asset_class,
-        exchange=_plan_item_exchange(item),
-        symbol=item.symbol,
-        venue=item.venue,
-        risk_context=item.risk_context,
-        plan_item=item,
-        db=db,
-        now=now,
-        authority_details=details,
-    )
+    # This admission check precedes the normal market read. Consume at most one
+    # pending Core correction here, never from a serialized broker check.
+    def check() -> str | None:
+        return market_scoped_automated_buy_submission_block_reason(
+            ensure_runtime_control_state(settings=settings, db=db),
+            settings=settings,
+            provider=item.provider,
+            asset_class=item.asset_class,
+            exchange=_plan_item_exchange(item),
+            symbol=item.symbol,
+            venue=item.venue,
+            risk_context=item.risk_context,
+            plan_item=item,
+            db=db,
+            now=now,
+            authority_details=details,
+        )
+
+    reason = check()
+    if reason == "core_buy_authority_superseded" and details.get("mismatch") == "same_time_correction":
+        load_live_market_regime_context(settings=settings, now=now, correction_only=True)
+        details.clear()
+        reason = check()
     if reason is None:
         return None
     message = {
