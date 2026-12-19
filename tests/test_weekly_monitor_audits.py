@@ -71,10 +71,30 @@ def test_export_joins_live_krx_target_day_and_projects_only_bounded_evidence(db)
             "decision_snapshot_id": "43", "decision_agent_name": "signal-decider",
             "symbol": "005930", "market_date": "2025-05-12", "event_type": VETO,
             "reason_code": "market_breadth_risk_off", "count": 2,
+            "event_times": ["2025-05-12T00:00:00+09:00", "2025-05-12T00:00:12+09:00"],
             "first_at": "2025-05-12T00:00:00+09:00", "last_at": "2025-05-12T00:00:12+09:00",
         }],
     }
     assert digest == hashlib.sha256(json.dumps(report, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def test_preserve_interleaved_authority_events_and_same_time_retries(db):
+    row = item(db)
+    for seconds in (15, 0, 9, 9):
+        audit(db, row, at=START + timedelta(seconds=seconds), event="core_buy_authority_blocked")
+    audit(db, row, at=START + timedelta(seconds=8, microseconds=1), event="core_buy_authority_recovered")
+    db.commit()
+
+    report = generate_weekly_monitor_audits(db, week_start=MONDAY)
+    blocked, recovered = report["rows"]
+    assert blocked["event_type"] == "core_buy_authority_blocked"
+    assert blocked["count"] == 4
+    assert blocked["event_times"] == [
+        "2025-05-12T00:00:00+09:00", "2025-05-12T00:00:09+09:00",
+        "2025-05-12T00:00:09+09:00", "2025-05-12T00:00:15+09:00",
+    ]
+    assert recovered["event_type"] == "core_buy_authority_recovered"
+    assert recovered["event_times"] == ["2025-05-12T00:00:08.000001+09:00"]
 
 
 def test_shadow_late_gate_is_distinct_and_untrusted_codes_are_never_published(db):
