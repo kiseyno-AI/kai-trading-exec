@@ -105,18 +105,19 @@ def generate_weekly_monitor_audits(db: Session, *, week_start: date) -> dict:
         stamp = event.occurred_at
         if stamp.tzinfo is None:  # SQLite fixtures store UTC without its offset.
             stamp = stamp.replace(tzinfo=UTC)
-        at = stamp.astimezone(KST).isoformat()
         key = (event.market_date, event.decision_snapshot_id, event.decision_agent_name,
                event.symbol, event.event_type, code or "")
         row = groups.setdefault(key, {
             "market_date": event.market_date.isoformat(), "decision_snapshot_id": event.decision_snapshot_id,
             "decision_agent_name": event.decision_agent_name, "symbol": event.symbol,
             "event_type": event.event_type, "reason_code": code,
-            "count": 0, "first_at": at, "last_at": at,
+            "event_times": [],
         })
-        row["first_at"] = min(row["first_at"], at)
-        row["last_at"] = max(row["last_at"], at)
-        row["count"] += 1
+        row["event_times"].append(stamp.astimezone(KST))
+    for row in groups.values():
+        # Equal timestamps can be separate attempts.
+        times = [stamp.isoformat() for stamp in sorted(row["event_times"])]
+        row.update(event_times=times, count=len(times), first_at=times[0], last_at=times[-1])
     result = {
         "schema_version": "weekly-monitor-audits-v1", "runtime_mode": "live",
         "week_start": week_start.isoformat(), "rows": [groups[key] for key in sorted(groups)],
