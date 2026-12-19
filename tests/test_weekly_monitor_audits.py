@@ -95,6 +95,10 @@ def test_preserve_interleaved_authority_events_and_same_time_retries(db):
     ]
     assert recovered["event_type"] == "core_buy_authority_recovered"
     assert recovered["event_times"] == ["2025-05-12T00:00:08.000001+09:00"]
+    for group in report["rows"]:
+        assert group["count"] == len(group["event_times"])
+        assert group["first_at"] == group["event_times"][0]
+        assert group["last_at"] == group["event_times"][-1]
 
 
 def test_shadow_late_gate_is_distinct_and_untrusted_codes_are_never_published(db):
