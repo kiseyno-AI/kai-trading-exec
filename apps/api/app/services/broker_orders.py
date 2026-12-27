@@ -605,6 +605,34 @@ def _due_signal_day_exit(item: ExecutionPlanItem, fills: list[ExecutionFill], no
     )
 
 
+def _quarantined_fill_for_risk(item: ExecutionPlanItem, observed: datetime, evaluated: datetime) -> bool:
+    """A legacy authority fence can preserve an already filled lot for accounting only."""
+    from sqlalchemy.orm import object_session
+
+    from app.services.core_handoff_v4 import _unique_latest_plan_item_audit
+
+    db = object_session(item)
+    if db is None or item.status != "manual_review_required" or item.plan.status != "manual_review_required":
+        return False
+    events = db.scalars(
+        select(ExecutionPlanItemAudit)
+        .where(ExecutionPlanItemAudit.execution_plan_item_id == item.id)
+        .options(undefer(ExecutionPlanItemAudit.summary), undefer(ExecutionPlanItemAudit.payload))
+        .order_by(ExecutionPlanItemAudit.occurred_at.desc(), ExecutionPlanItemAudit.id.desc())
+        .limit(2)
+    ).all()
+    event = _unique_latest_plan_item_audit(events)
+    return bool(
+        event is not None and event.source == "kai-trading-exec"
+        and event.event_type == "legacy_core_authority_quarantined"
+        and observed <= _normalize_utc_datetime(event.occurred_at) <= evaluated
+        and isinstance(event.summary, dict) and event.summary.get("prior_status") == "filled"
+        and event.summary.get("protective_exits_preserved") is True
+        and isinstance(event.payload, dict) and event.payload.get("manual_review_required") is True
+        and event.payload.get("reason_code") == "persisted_v4_contract_not_proven"
+    )
+
+
 def _single_reconciled_krx_exit_ledger(
     *,
     fills: list[ExecutionFill],
@@ -612,6 +640,7 @@ def _single_reconciled_krx_exit_ledger(
     through: datetime,
     evaluated_at: datetime,
     latest_flat_boundary: datetime | None,
+    risk_evidence_only: bool = False,
 ) -> StrategyFamilyLedgerReplay | None:
     """Prove a single intact lot and KRX order day without inferring fill time."""
     if position is None or len(fills) != 1 or latest_flat_boundary is not None:
@@ -643,7 +672,12 @@ def _single_reconciled_krx_exit_ledger(
         and order.mode == item.plan.mode == position.mode
         and order.symbol == item.symbol == position.symbol == fill.symbol
         and order.side == item.side == fill.side == "buy"
-        and order.status == item.status == "filled"
+        and order.status == "filled"
+        and (item.status == "filled" or (
+            risk_evidence_only and _quarantined_fill_for_risk(
+                item, _normalize_utc_datetime(fill.filled_at), _normalize_utc_datetime(evaluated_at),
+            )
+        ))
         and item.plan.source == "kai-trading-core"
         and is_watch_buy_intent(item.intent)
         and isinstance(item.quantity_policy, dict)

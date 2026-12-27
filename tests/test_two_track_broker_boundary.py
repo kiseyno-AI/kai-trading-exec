@@ -7424,3 +7424,49 @@ def test_bounded_krx_reloaded_average_keeps_broker_notional_authoritative(tmp_pa
         assert linked
         assert [row.remaining_quantity for row in inventories] == ([3] if conflict is None else [])
     engine.dispose()
+
+
+@pytest.mark.parametrize("conflict", [None, "not_filled", "no_preservation", "newer_review", "quantity"])
+def test_quarantined_completed_lot_can_only_prove_full_mark_risk(tmp_path, conflict):
+    from app.models.runtime import ExecutionPlanItemAudit
+    from app.services.core_quantity import runtime_core_quantity_account
+
+    settings = _settings(tmp_path, "legacy-risk.db")
+    adapter = _adapter()
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    with app.state.db_session_factory() as db:
+        position, order, stop = _bounded_krx_position(db, settings, "stop_sell")
+        entry = order.plan_item
+        entry.status = entry.plan.status = "manual_review_required"
+        at = datetime.now(UTC) - timedelta(seconds=2)
+        db.add(ExecutionPlanItemAudit(
+            execution_plan_item_id=entry.id, occurred_at=at, event_type="legacy_core_authority_quarantined",
+            source="kai-trading-exec",
+            summary={"prior_status": "pending" if conflict == "not_filled" else "filled",
+                     "protective_exits_preserved": conflict != "no_preservation"},
+            payload={"reason_code": "persisted_v4_contract_not_proven", "manual_review_required": True},
+        ))
+        if conflict == "newer_review":
+            db.add(ExecutionPlanItemAudit(
+                execution_plan_item_id=entry.id, occurred_at=at + timedelta(seconds=1),
+                event_type="review", source="test",
+            ))
+        if conflict == "quantity":
+            position.quantity = 4
+        db.commit()
+        evidence = runtime_core_quantity_account(db=db, settings=settings, scope_available=True)["portfolio_risk"]
+        if conflict:
+            assert evidence["status"] == "unavailable"
+        else:
+            assert evidence["status"] == "complete", evidence["reason"]
+            family = evidence["positions"][0]["families"][0]
+            assert family["held_quantity"] == 5 and family["risk_basis"] == "quarantined_full_mark"
+            assert family["stop_loss_price"] is None and Decimal(family["protective_stop_price"]) == stop.trigger_price
+            assert evidence["commitments"] == []
+        assert entry.status == entry.plan.status == "manual_review_required"
+        assert monitoring_service._post_entry_family_inventories(
+            settings=settings, db=db, symbol=stop.symbol, position_quantity=position.quantity,
+            through=datetime.now(UTC), exit_position=position,
+        ) == ([], True)
+        assert not db.dirty and not adapter.order_calls
+    engine.dispose()

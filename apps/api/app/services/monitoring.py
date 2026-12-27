@@ -10933,6 +10933,7 @@ def _post_entry_family_inventories(
     position_quantity: int,
     through: datetime,
     exit_position: ExecutionPosition | None = None,
+    risk_evidence_only: bool = False,
 ) -> tuple[list[PostEntryFamilyInventory], bool]:
     """Return fill-proven inventory owned by each exact entry family.
 
@@ -11060,6 +11061,7 @@ def _post_entry_family_inventories(
                 and _single_reconciled_krx_exit_ledger(
                     fills=list(raw_fills),
                     position=exit_position,
+                    risk_evidence_only=risk_evidence_only,
                     through=normalized_through,
                     evaluated_at=datetime.now(UTC),
                     latest_flat_boundary=isolation_cursor.latest_boundary_through(
