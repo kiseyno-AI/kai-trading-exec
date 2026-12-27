@@ -223,10 +223,6 @@ def review_rebound(
     # A lower trigger with an unchanged limit could leave a falling stock unsold.
     if any(i.limit_price is not None for i in exits):
         return "krx_rebound_exit_limit"
-    # Only the current session's unfilled, exact entry family may wake dormant exits.
-    for sibling in exits:
-        if signal and sibling.status == "pending":
-            sibling.status = f"{sibling.intent}_pending_config"
     if previous and not previous.get("low_source"):
         legacy_low = previous.get("legacy_low") or previous.get("low")
         if legacy_low and not tracking.get("low"):
@@ -303,6 +299,10 @@ def review_rebound(
         source="autonomous_monitoring", occurred_at=now,
         summary={"cap": str(cap), "stop": str(new_stop), "target": str(target)}, payload=band,
     ))
+    # Promote dormant siblings atomically with the first fully approved band.
+    for sibling in exits:
+        if signal and sibling.status == "pending":
+            sibling.status = f"{sibling.intent}_pending_config"
     linked["stop_sell"].trigger_price = new_stop
     linked["target_sell"].trigger_price = target
     item.risk_context = {**ctx, BAND: band}

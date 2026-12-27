@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.routes.broker import router as broker_router
@@ -116,8 +117,11 @@ def create_app(
                     if delay:
                         LOGGER.warning("runtime_database_not_ready_retrying", extra={"delay_seconds": delay})
                         await asyncio.sleep(delay)
-                    with db_session_factory() as db:
-                        runtime_schema = check_runtime_schema(db)
+                    try:
+                        with db_session_factory() as db:
+                            runtime_schema = check_runtime_schema(db)
+                    except (OperationalError, InterfaceError) as exc:
+                        runtime_schema = {"status": "error", "error": type(exc).__name__}
                     # Never retry a schema mismatch, a position block or an unknown fault.
                     if (runtime_schema.get("status") != "error"
                             or runtime_schema.get("error") not in ("OperationalError", "InterfaceError")):

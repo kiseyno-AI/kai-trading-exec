@@ -9417,6 +9417,7 @@ def test_runtime_status_counts_are_filtered_to_active_runtime_mode() -> None:
 
 @pytest.mark.parametrize("result,attempts,expected", [
     ("ready", 2, "ready"), ("unavailable", 3, "blocked"), ("missing", 1, "blocked"),
+    ("raised", 2, "ready"),
 ])
 def test_lifespan_rechecks_database_availability_before_enabling_workers(
     monkeypatch: pytest.MonkeyPatch, result: str, attempts: int, expected: str,
@@ -9431,6 +9432,10 @@ def test_lifespan_rechecks_database_availability_before_enabling_workers(
 
     def check(db):
         sessions.append(db)
+        if result == "raised" and len(sessions) == 1:
+            from sqlalchemy.exc import OperationalError
+
+            raise OperationalError("connect", None, ConnectionError())
         if result == "missing":
             return {"status": "missing"}
         if len(sessions) == 1 or result == "unavailable":

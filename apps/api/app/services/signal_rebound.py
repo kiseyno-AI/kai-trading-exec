@@ -119,6 +119,8 @@ def advance_signal(
     # A stop breach invalidates even within a batch that cannot establish confirmation.
     if valid and bid is not None and bid <= stop:
         return {**state, "invalidated": True}
+    # Require evidence that occurred after the last observation was *available*
+    # to us. Distinct exchange ticks buffered before that receipt cannot confirm.
     if previous and observed_at <= receipt:
         return {**previous, "ready": False}
     if previous and "first_ask" in previous:

@@ -352,6 +352,10 @@ def test_signal_wait_requires_observed_rebound_and_protects_the_reduced_position
                 result = review_rebound(db=db, settings=settings, item=entry, price=price, now=price.observed_at)
                 assert result == ("krx_rebound_wait" if second < 10 else None)
                 db.commit()
+                for sibling in entry.plan.items:
+                    if sibling.side == "sell":
+                        expected = "pending" if second < 10 else f"{sibling.intent}_pending_config"
+                        assert sibling.status == expected
         with app.state.db_session_factory() as db:
             entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
             band = entry_band(entry)
