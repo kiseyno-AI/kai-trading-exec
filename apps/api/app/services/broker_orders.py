@@ -585,6 +585,26 @@ def _corroborated_krx_buy_family(order: BrokerOrder) -> dict[str, object] | None
     return identity
 
 
+def _due_signal_day_exit(item: ExecutionPlanItem, fills: list[ExecutionFill], now: datetime) -> bool:
+    """Only the audited fifth-session timer for this same single buy can use day evidence."""
+    if item.intent != "max_holding_close_sell" or len(fills) != 1:
+        return False
+    from app.services.core_handoff_v4 import verified_signal_day_exit
+    from app.services.max_holding_actionability import signal_close_exit_at
+
+    risk = item.risk_context if isinstance(item.risk_context, dict) else {}
+    deadline = signal_close_exit_at(risk)
+    origin = risk.get("entry_context")
+    order = fills[0].broker_order
+    return bool(
+        deadline is not None and deadline <= now
+        and isinstance(origin, dict) and order is not None and order.plan_item is not None
+        and origin.get("execution_plan_item_id") == order.execution_plan_item_id
+        and item.plan is not None and item.execution_plan_id == order.plan_item.execution_plan_id
+        and item in item.plan.items and verified_signal_day_exit(order.plan_item)
+    )
+
+
 def _single_reconciled_krx_exit_ledger(
     *,
     fills: list[ExecutionFill],
@@ -593,7 +613,7 @@ def _single_reconciled_krx_exit_ledger(
     evaluated_at: datetime,
     latest_flat_boundary: datetime | None,
 ) -> StrategyFamilyLedgerReplay | None:
-    """Prove a single intact lot for price protection, without inferring fill time."""
+    """Prove a single intact lot and KRX order day without inferring fill time."""
     if position is None or len(fills) != 1 or latest_flat_boundary is not None:
         return None
     fill = fills[0]
@@ -13215,7 +13235,10 @@ def _evaluate_automated_family_sell_boundary(
         or fill.payload.get("fill_time_precision") != "exact"
         for fill in scoped_post_boundary_fills
     ):
-        if plan_item.intent in ("stop_sell", "target_sell") and local_positions:
+        if local_positions and (
+            plan_item.intent in ("stop_sell", "target_sell")
+            or _due_signal_day_exit(plan_item, all_scoped_raw_fills, ledger_through)
+        ):
             ledger = _single_reconciled_krx_exit_ledger(
                 fills=all_scoped_raw_fills,
                 position=local_positions[0],

@@ -11351,7 +11351,14 @@ def _maintain_post_entry_exit_monitors(
                 triggered_at=triggered_at,
             )
             maintenance_count += target_maintenance_count
-            if bounded_entry:
+            from app.services.core_handoff_v4 import verified_signal_day_exit
+
+            # For a sole reconciled KRX buy, the signed session deadline needs
+            # only the broker-proven order date. Never infer a fill timestamp.
+            if bounded_entry and not (
+                family_inventories and max_holding_sessions == 5
+                and verified_signal_day_exit(entry_item)
+            ):
                 if max_holding_sessions is not None:
                     prior = _loaded_risk_context(stop_item).get("monitoring_events")
                     if not isinstance(prior, list) or not any(

@@ -148,8 +148,11 @@ reconciled holding and original family must agree. For older rows missing the
 original command, both local submission events must corroborate the family.
 A balance refresh may follow the quote, but must be confirmed by evaluation
 time. Any intervening fill invalidates this proof. No clock grace is allowed.
-This evidence grants no entry authority, exact FIFO chronology, or timed exit.
-When a holding limit applies, the stop monitor records why the time exit is
+This evidence grants no entry authority or exact FIFO chronology. For a
+verified signal rebound only, KIS order date and local submission date prove
+the same trading session. The signed fifth-session timer may use this intact
+lot once the clock is due. Exec verifies the original Core contract, audited
+entry and matching timer again at submission. Other time limits remain
 deferred until execution time is proven.
 Broker holdings, open orders and sell reservations are still checked at dispatch.
 

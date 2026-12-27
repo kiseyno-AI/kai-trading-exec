@@ -2658,6 +2658,22 @@ def _persisted_core_plan_intake_ack(
     return _persisted_core_plan_ack(plan=plan, require_current_authority=False)
 
 
+def verified_signal_day_exit(entry: ExecutionPlanItem) -> bool:
+    """Accept only a Core-authored clock attached to the original audited rebound."""
+    from app.services.krx_rebound_plan import entry_band
+    from app.services.signal_rebound import MODEL
+
+    risk = entry.risk_context if isinstance(entry.risk_context, dict) else {}
+    policy = risk.get("max_holding_close_policy")
+    return bool(
+        entry.intent == "intraday_watch_buy" and entry.decision_agent_name == "signal-decider"
+        and isinstance(policy, dict) and policy.get("type") == MODEL
+        and policy.get("enabled") is True and policy.get("max_holding_trading_sessions") == 5
+        and (entry_band(entry) or {}).get("model") == MODEL
+        and entry.plan is not None and persisted_core_plan_contract_ack(entry.plan) is not None
+    )
+
+
 def _signal_close_matches(item: ExecutionPlanItem, entry: ExecutionPlanItem, raw_entry: Any) -> bool:
     """Only the executor's post-fill clock may extend this three-price contract."""
     from app.services.krx_rebound_plan import entry_band

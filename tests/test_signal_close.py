@@ -1,7 +1,7 @@
 """Core signal time exits keep price protection until session five's close window."""
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -23,7 +23,7 @@ HOLIDAYS = {date(2026, 12, 31), date(2027, 1, 1)}
 
 
 @pytest.fixture
-def signal_exit(monkeypatch):
+def signal_fill(monkeypatch):
     settings = Settings(
         krx_watch_rebound_enabled=True, database_url="sqlite:///:memory:", runtime_mode="mock",
         kis_account_number="00000000", kis_account_product_code="00",
@@ -52,20 +52,27 @@ def signal_exit(monkeypatch):
             sessions = monitoring._post_entry_max_holding_sessions(settings=settings, entry_item=entry)
             assert sessions == 5
             entry.status = "filled"
-            held = {
-                "db": db, "entry_item": entry, "quantity": 2, "entry_market_date": ENTRY,
-                "entry_market_date_source": "first_buy_fill_kst", "entry_market_date_status": "authoritative",
-                "entry_market_date_precision": "exact", "triggered_at": price.observed_at,
-            }
-            monitoring._ensure_post_entry_stop_monitor(**held, entry_price=Decimal(3740), stop_price=Decimal(3590))
-            monitoring._ensure_post_entry_target_monitor(**held, settings=settings, entry_price=Decimal(3740))
-            exit_item, _ = monitoring._ensure_post_entry_max_holding_monitor(
-                **held, max_holding_sessions=sessions, krx_trading_day=lambda day: day not in HOLIDAYS,
-            )
-            db.commit()
-            db.expire_all()
-            yield db, settings, entry, exit_item, ack
+            yield db, settings, entry, price, ack
     engine.dispose()
+
+
+@pytest.fixture
+def signal_exit(signal_fill):
+    db, settings, entry, price, ack = signal_fill
+    sessions = monitoring._post_entry_max_holding_sessions(settings=settings, entry_item=entry)
+    held = {
+        "db": db, "entry_item": entry, "quantity": 2, "entry_market_date": ENTRY,
+        "entry_market_date_source": "first_buy_fill_kst", "entry_market_date_status": "authoritative",
+        "entry_market_date_precision": "exact", "triggered_at": price.observed_at,
+    }
+    monitoring._ensure_post_entry_stop_monitor(**held, entry_price=Decimal(3740), stop_price=Decimal(3590))
+    monitoring._ensure_post_entry_target_monitor(**held, settings=settings, entry_price=Decimal(3740))
+    exit_item, _ = monitoring._ensure_post_entry_max_holding_monitor(
+        **held, max_holding_sessions=sessions, krx_trading_day=lambda day: day not in HOLIDAYS,
+    )
+    db.commit()
+    db.expire_all()
+    return db, settings, entry, exit_item, ack
 
 
 def test_signal_closes_at_fifth_session_end_or_overdue_while_price_exits_remain_active(signal_exit):
@@ -128,3 +135,93 @@ def test_malformed_deadline_does_not_fall_back_to_a_session_open(signal_exit):
         max_holding_sessions=5, krx_trading_day=lambda day: day not in HOLIDAYS,
     )
     assert not monitoring._is_triggered(item=timer, triggered_at=OPEN, observed_price=None)
+
+
+@pytest.mark.parametrize("conflict", [None, "wrong_day", "early", "tampered_clock"])
+def test_cumulative_krx_fill_supports_only_its_authenticated_fifth_session(signal_fill, monkeypatch, conflict):
+    from app.services import broker_orders
+    from app.services.krx_rebound_plan import entry_band
+    from test_two_track_broker_boundary import (
+        MONITORING_SOURCE, BrokerAccountHolding, PlaceOrderRequest,
+        _adapter, _held_position, _persist_exact_family_buy_fill,
+    )
+
+    db, settings, entry, price, ack = signal_fill
+    quantity = entry_band(entry)["quantity"]
+    at = price.observed_at + timedelta(seconds=2)
+    position = _held_position(settings=settings, quantity=quantity)
+    position.updated_from = "reconciliation"
+    position.average_price = Decimal(3740)
+    position.last_reconciled_at = at
+    db.add(position)
+    order = _persist_exact_family_buy_fill(
+        settings=settings, session=db, item=entry, exchange="KRX", quantity=quantity,
+        price=Decimal(3740), filled_at=at, suffix="signal",
+    )
+    total = str(3740 * quantity)
+    order.submitted_at = price.observed_at
+    order.last_broker_sync_at = at
+    order.raw_broker_payload = {"order": {
+        "odno": order.broker_order_id, "ord_dt": "20261229" if conflict == "wrong_day" else "20261228",
+        "pdno": entry.symbol, "sll_buy_dvsn_cd": "02", "excg_id_dvsn_cd": "KRX",
+        "ord_qty": str(quantity), "tot_ccld_qty": str(quantity), "tot_ccld_amt": total,
+        "rmn_qty": "0", "rjct_qty": "0",
+    }}
+    db.flush()
+    fill = order.fills[0]
+    fill.quote_notional = Decimal(total)
+    fill.settlement_currency = "KRW"
+    fill.payload = {
+        "fill_time_precision": "observed_upper_bound", "fill_time_source": "reconciliation_observed_at",
+        "price_derivation": "cumulative_notional_delta", "previous_quantity": 0,
+        "cumulative_quantity": quantity, "quantity": quantity, "cumulative_quote_notional": total,
+        "cumulative_average_fill_price": "3740", "symbol": entry.symbol, "side": "buy",
+    }
+    db.commit()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return (OPEN if conflict == "early" else CLOSE).astimezone(tz)
+
+    monkeypatch.setattr(monitoring, "datetime", Clock)
+    monkeypatch.setattr(broker_orders, "datetime", Clock)
+    for _ in range(2):
+        monitoring._maintain_post_entry_exit_monitors(
+            settings=settings, db=db, positions_by_symbol={entry.symbol: position}, prices={},
+            triggered_at=OPEN, krx_trading_day=lambda day: None,
+        )
+        db.commit()
+        db.expire_all()
+    timers = [i for i in entry.plan.items if i.intent == "max_holding_close_sell"]
+    if conflict == "wrong_day":
+        assert not timers
+        return
+    assert len(timers) == 1
+    timer = timers[0]
+    assert fill.payload["fill_time_precision"] == "observed_upper_bound"
+    assert timer.risk_context["entry_market_date_precision"] != "exact"
+    assert timer.risk_context["close_exit_at"] == CLOSE.isoformat()
+    assert persisted_core_plan_contract_ack(entry.plan) == ack
+    if conflict == "tampered_clock":
+        timer.risk_context = {**timer.risk_context, "close_exit_at": (CLOSE - timedelta(days=1)).isoformat(),
+                              "close_exit_date": "2027-01-04"}
+    adapter = _adapter(holdings=[BrokerAccountHolding(
+        symbol=entry.symbol, quantity=quantity, sellable_quantity=quantity, average_price=Decimal(3740),
+    )])
+    command = PlaceOrderRequest(
+        idempotency_key=f"monitoring:{timer.intent}:{timer.id}", execution_plan_item_id=timer.id,
+        provider="kis", venue="kis", asset_class="stock", symbol=entry.symbol, side="sell",
+        quantity=quantity, order_type="limit", limit_price=Decimal(3800), time_in_force="day", exchange="KRX",
+        metadata={"deterministic_sell_quantity_cap": quantity,
+                  broker_orders.STRATEGY_ENTRY_FAMILY_METADATA_KEY: broker_orders._strategy_entry_family_identity(timer)},
+    )
+    result = broker_orders._evaluate_automated_family_sell_boundary(
+        settings=settings, db=db, adapter=adapter, command=command, plan_item=timer, request_source=MONITORING_SOURCE,
+        execution_scope=order.request_metadata["execution_scope"], account_snapshot=adapter.account_snapshot,
+    )
+    if conflict:
+        assert result is not None and result.status_code >= 400
+    else:
+        assert result is None, result.payload
+    assert not adapter.order_calls
