@@ -109,6 +109,7 @@ def core_quantity_policy_matches(*, raw_policy: dict, item: ExecutionPlanItem) -
         current.revision <= original.revision
         or current.sizing_inputs['price_contract_digest'] != original.sizing_inputs['price_contract_digest']
         or current.sizing_inputs.get('sizing_price') != original.sizing_inputs.get('sizing_price')
+        or current.sizing_inputs.get('signal_rebound') != original.sizing_inputs.get('signal_rebound')
     ):
         return False
     binding = (item.risk_context or {}).get(REVISION_BINDING_KEY)
@@ -768,6 +769,8 @@ def revise_core_quantities(*, settings, db: Session, command: CoreQuantityRevisi
                     raise ValueError('quantity_revision_conflict')
                 if new.sizing_inputs['price_contract_digest'] != old.sizing_inputs['price_contract_digest']:
                     raise ValueError('quantity_price_contract_changed')
+                if new.sizing_inputs.get('signal_rebound') != old.sizing_inputs.get('signal_rebound'):
+                    raise ValueError('quantity_signal_rebound_changed')
                 if new.sizing_inputs.get('sizing_price') != old.sizing_inputs.get('sizing_price'):
                     raise ValueError('quantity_entry_price_changed')
                 if rule_origin_for_plan_item(item) is not None:

@@ -941,6 +941,33 @@ def _fetch_live_market_context(
         }
 
 
+def krx_best_level(context: BrokerLiveMarketContext) -> dict[str, str | int]:
+    """Keep the executable size separate from aggregate ten-level depth."""
+    if context.freshness_source != "kis_exchange_orderbook_time" or not isinstance(context.payload, dict):
+        return {}
+    output = context.payload.get("output")
+    meta = context.payload.get("response_metadata")
+    if not isinstance(output, dict) or not isinstance(meta, dict):
+        return {}
+    try:
+        received = datetime.fromisoformat(str(meta.get("received_at")))
+    except ValueError:
+        return {}
+    if (
+        received.utcoffset() is None or context.observed_at.utcoffset() is None
+        or received < context.observed_at
+    ):
+        return {}
+    sizes = {}
+    for side in ("ask", "bid"):
+        key = f"{side}p_rsqn1"
+        raw = str(output.get(key, output.get(key.upper()))).strip()
+        if not raw.isascii() or not raw.isdigit() or len(raw) > 18 or int(raw) <= 0:
+            return {}
+        sizes[f"{side}_size"] = int(raw)
+    return {"received_at": received.isoformat(), **sizes}
+
+
 def _merge_live_market_context(
     base: dict[str, object],
     *,
@@ -993,6 +1020,7 @@ def _merge_live_market_context(
             "endpoint": _endpoint_from_payload(context.payload),
             "observed_at": context.observed_at.isoformat(),
             "freshness_source": context.freshness_source,
+            **krx_best_level(context),
         }
     if context_failure is not None:
         provenance["orderbook"] = {

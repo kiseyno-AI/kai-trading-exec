@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
@@ -22,6 +23,7 @@ from app.services.runtime_transitions import (
     ACTIVE_SELL_MONITORING_STATUSES,
     SELL_AGENT_ACTIVE_STATUSES,
 )
+from app.services.signal_rebound import MODEL as SIGNAL_REBOUND
 
 
 ACTIVE_MAX_HOLDING_STATUSES = tuple(
@@ -35,6 +37,25 @@ ACTIVE_MAX_HOLDING_STATUSES = tuple(
         }
     )
 )
+
+
+def signal_close_exit_at(context: dict) -> datetime | None:
+    """Core's fifth KRX session, one minute before the closing auction."""
+    if context.get("close_exit_calendar_policy") != SIGNAL_REBOUND:
+        return None
+    try:
+        stamp = datetime.fromisoformat(context["close_exit_at"])
+    except (TypeError, KeyError, ValueError):
+        return None
+    if stamp.utcoffset() is None:
+        return None
+    local = stamp.astimezone(ZoneInfo("Asia/Seoul"))
+    if (
+        local.date().isoformat() != context.get("close_exit_date")
+        or local.weekday() >= 5 or local.time() not in (time(15, 19), time(16, 19))
+    ):
+        return None
+    return local
 
 
 def max_holding_actionability_summary(
@@ -87,6 +108,11 @@ def max_holding_actionability_summary(
         context = item.risk_context if isinstance(item.risk_context, dict) else {}
         if "rule_origin" in context:
             deadline = rule_close_exit_at(item)
+            if deadline is not None and reference_at >= deadline:
+                due.append((item, deadline.date().isoformat()))
+            continue
+        if context.get("close_exit_calendar_policy") == SIGNAL_REBOUND:
+            deadline = signal_close_exit_at(context)
             if deadline is not None and reference_at >= deadline:
                 due.append((item, deadline.date().isoformat()))
             continue

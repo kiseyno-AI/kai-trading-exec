@@ -172,7 +172,7 @@ from app.services.market_regime_guardrails import (
     evaluate_market_regime_guardrail,
     market_regime_context_from_item_payloads,
 )
-from app.services.monitoring_price_source import is_us_regular_session, next_us_regular_open
+from app.services.monitoring_price_source import is_us_regular_session, krx_best_level, next_us_regular_open
 from app.services.order_intent_serialization import (
     alpaca_pre_auth_order_intent_account_scope,
     order_intent_file_lock,
@@ -218,6 +218,7 @@ from app.services.runtime_transitions import (
     plan_item_status_for_broker_order_status,
     set_plan_item_status,
 )
+from app.services.signal_rebound import MODEL as SIGNAL_REBOUND_MODEL
 
 UPBIT_PAPER_ALLOWED_SYMBOLS = frozenset({"KRW-BTC", "KRW-ETH"})
 RUNTIME_SAFETY_CONTROL_CLASSIFICATION = "runtime_safety_control"
@@ -8412,11 +8413,16 @@ def _rebound_command_band(item: ExecutionPlanItem | None, command: PlaceOrderReq
     band = entry_band(item)
     tracker = (item.risk_context or {}).get(TRACKER)
     metadata = command.metadata or {}
+    inputs = _json_dict(item.quantity_policy.get("sizing_inputs"))
+    expected_model = SIGNAL_REBOUND_MODEL if "signal_rebound" in inputs else None
     # A prior audit can still protect a position after a newer touch invalidates entry.
     if (
         band is None or metadata.get("krx_rebound_audit_id") != band["audit_id"]
         or not isinstance(tracker, dict) or tracker.get("ready") is not True
-        or any(tracker.get(k) != band[k] for k in ("low", "floor", "target", "stop", "observed_at"))
+        or any(tracker.get(k) != band.get(k) for k in (
+            "low", "floor", "target", "stop", "observed_at", "model", "received_at",
+        ))
+        or band.get("model") != expected_model
         or not (metadata.get("core_quantity_revision") == band["revision"] == item.quantity_policy["revision"])
         or command.order_type != "limit" or command.limit_price is None
         or not Decimal(band["floor"]) <= command.limit_price <= min(Decimal(band["ask"]), Decimal(band["cap"]))
@@ -8592,10 +8598,45 @@ def _automated_kis_buy_market_evidence_failure(
             or evaluated_at - touch_at > timedelta(seconds=settings.monitoring_max_quote_age_seconds)
             or not Decimal(rebound["floor"]) <= executable_ask <= command.limit_price
             or context.bid is None or context.bid <= Decimal(rebound["stop"])
-            or snapshot is None or not isinstance(snapshot.day_low, Decimal) or not snapshot.day_low.is_finite()
+        ):
+            return ("live_buy_rebound_changed", "fresh book no longer supports the audited rebound")
+        if rebound.get("model") == SIGNAL_REBOUND_MODEL:
+            from app.services.core_quantity import core_price_contract_level
+
+            # This confirmation is a sequence of executable asks, not a session-low recovery.
+            level = krx_best_level(context)
+            try:
+                received = datetime.fromisoformat(str(level.get("received_at")))
+                touch_received = datetime.fromisoformat(str(rebound.get("received_at")))
+                original_stop = Decimal(str(rebound.get("original_stop")))
+            except (ValueError, DecimalException):
+                return ("live_buy_rebound_changed", "signal rebound lacks verified top-of-book evidence")
+            if (
+                plan_item_decision_agent_name(plan_item) != "signal-decider"
+                or touch_received.utcoffset() is None or not touch_at <= touch_received <= received <= evaluated_at
+                or evaluated_at - touch_at > timedelta(seconds=3)
+                or command.quantity > level["ask_size"]
+                or not original_stop.is_finite()
+                or original_stop != core_price_contract_level(plan_item, "stop_sell")
+                or Decimal(rebound["target"]) != core_price_contract_level(plan_item, "target_sell")
+                or not original_stop < context.bid < executable_ask
+            ):
+                return ("live_buy_rebound_changed", "signal rebound no longer has a fresh, executable book")
+            from app.services.signal_rebound import positive_edge
+
+            rule = plan_item.quantity_policy["sizing_inputs"]["signal_rebound"]
+            if not isinstance(rule, dict) or rule.get("reason") not in {"score", "positive_net"}:
+                return ("live_buy_rebound_changed", "signal rebound policy is unverified")
+            if rule["reason"] == "positive_net" and not positive_edge(
+                edge=rule.get("edge"), ask=command.limit_price, bid=context.bid,
+                stop=Decimal(rebound["stop"]), target=Decimal(rebound["target"]), settings=settings,
+            ):
+                return ("live_buy_rebound_changed", "signal net expectancy exhausted at the live spread")
+        elif (
+            snapshot is None or not isinstance(snapshot.day_low, Decimal) or not snapshot.day_low.is_finite()
             or snapshot.day_low != Decimal(rebound["low"])
         ):
-            return ("live_buy_rebound_changed", "fresh book and session low no longer support the audited rebound")
+            return ("live_buy_rebound_changed", "session low no longer supports the audited rebound")
         state = core_quantity_state(db=db, item=plan_item, exclude_order_id=current_order.id)
         if state["submission_uncertain"] or state["entry_closed"] or state["filled_quantity"] or state["open_quantity"]:
             return ("live_buy_rebound_changed", "rebound requires an unfilled entry with no other pending orders")

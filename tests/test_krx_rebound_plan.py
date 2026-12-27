@@ -299,3 +299,91 @@ def test_legacy_low_repair_never_overwrites_an_open_uncertain_or_filled_watch():
                     ExecutionPlanItemAudit.event_type == "krx_rebound_low_rebased",
                 )) is None
         engine.dispose()
+
+
+def signal_plan():
+    payload = rebound_plan()
+    payload["items"][0]["risk_context"]["max_holding_close_policy"] = {
+        "enabled": True, "max_holding_trading_sessions": 5, "type": "signal_rebound_v1",
+        "intent": "max_holding_close_sell", "close_exit_at": "2026-09-16T15:19:00+09:00",
+    }
+    payload["items"][0]["quantity_policy"]["sizing_inputs"]["signal_rebound"] = {
+        "model": "signal_rebound_v1", "atr": "200", "reason": "positive_net",
+        "edge": {"net_pct": 1.5673829521276605, "cost_bps": 51, "source_dates": 12, "score": 4.3,
+                 "target_weight": 0.2, "loss_units": 0.45, "gain_pct": 0.1,
+                 "snapshot_id": 101, "symbol": "005930", "entry_session": "2026-09-10",
+                 "trigger": 3760, "stop": 3675, "target": 4325, "chase_limit": 3875},
+    }
+    _refresh_material_fingerprint(payload)
+    return payload
+
+
+def signal_quote(second, ask):
+    price = quote(second, ask)
+    price.provenance["orderbook"] = {
+        "source": "broker_live_market_context", "freshness_source": "kis_exchange_orderbook_time",
+        "observed_at": price.observed_at.isoformat(), "received_at": price.observed_at.isoformat(),
+        "ask_size": 8, "bid_size": 3,
+    }
+    return price
+
+
+def test_signal_wait_requires_observed_rebound_and_protects_the_reduced_position_after_restart():
+    from app.services.krx_rebound_plan import entry_band, has_rebound, review_rebound
+
+    settings = Settings(krx_watch_rebound_enabled=True, database_url="sqlite:///:memory:", runtime_mode="mock")
+    app, engine = _build_test_app(settings=settings)
+    with TestClient(app) as client:
+        response = client.post("/v4/execution-plans", json=signal_plan())
+        assert response.status_code == 201, response.text
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            assert has_rebound(entry) and entry_band(entry) is None
+            # Intake before the plan date leaves protective siblings dormant.
+            for sibling in entry.plan.items:
+                if sibling.side == "sell":
+                    sibling.status = "pending"
+            db.commit()
+            ack = persisted_core_plan_contract_ack(entry.plan)
+            assert ack
+            assert observe(db, entry, 0, 3760) == "krx_rebound_unverified"
+            for second, ask in [(1, 3760), (5, 3730), (10, 3740)]:
+                price = signal_quote(second, ask)
+                result = review_rebound(db=db, settings=settings, item=entry, price=price, now=price.observed_at)
+                assert result == ("krx_rebound_wait" if second < 10 else None)
+                db.commit()
+        with app.state.db_session_factory() as db:
+            entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == "buy"))
+            band = entry_band(entry)
+            assert band["model"] == "signal_rebound_v1"
+            assert D(band["cap"]) == 3740 and 0 < band["quantity"] < 8
+            assert {i.intent: i.trigger_price for i in entry.plan.items if i.side == "sell"} == {
+                "stop_sell": D(3590), "target_sell": D(4325),
+            }
+            assert persisted_core_plan_contract_ack(entry.plan) == ack
+            # KIS can send different books with the same exchange second.
+            price = signal_quote(10, 3675)
+            assert review_rebound(db=db, settings=settings, item=entry, price=price, now=price.observed_at)
+            db.commit()
+            assert entry_band(entry) is None
+            assert entry.risk_context["krx_rebound_v1"]["invalidated"]
+    engine.dispose()
+
+
+
+def test_signal_quantity_revision_cannot_strip_or_replace_the_entry_policy(monkeypatch):
+    from app.services import core_quantity
+    from test_core_quantity import revision_request
+
+    monkeypatch.setattr(core_quantity, "utc_now", lambda: NOW)
+    app, engine = _build_test_app()
+    with TestClient(app) as client:
+        payload = signal_plan()
+        accepted = client.post("/v4/execution-plans", json=payload).json()
+        update = revision_request(accepted, payload, target=6)
+        update["sizing_inputs"].pop("signal_rebound")
+        result = client.post("/v4/execution-plans/quantities", json={"items": [update]}).json()
+        assert result["items"][0]["reason_code"] == "quantity_signal_rebound_changed"
+        update = revision_request(accepted, payload, target=6)
+        assert client.post("/v4/execution-plans/quantities", json={"items": [update]}).json()["updated_count"] == 1
+    engine.dispose()

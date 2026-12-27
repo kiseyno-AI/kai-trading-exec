@@ -64,6 +64,7 @@ from app.services.monitoring_price_source import is_us_regular_session
 from app.services.krx_rebound_plan import TRACKER
 from app.services.krx_stock_observations import record_stock_observation_prices
 from app.services.rule_execution import rule_close_exit_at_from_context
+from app.services.max_holding_actionability import SIGNAL_REBOUND, signal_close_exit_at
 from app.services.runtime_transitions import (
     ACTIVE_SELL_MONITORING_STATUSES,
     ACTIVE_WATCH_MONITORING_STATUSES,
@@ -2519,7 +2520,7 @@ class AutonomousRuntimeCoordinator:
                     else None
                 ),
                 close_exit_date=_cached_close_exit_date(row[5]),
-                close_exit_at=rule_close_exit_at_from_context(_cached_json_object(row[5])),
+                close_exit_at=_cached_close_exit_at(row[5]),
                 rule_origin_present='rule_origin' in _cached_json_object(row[5]),
                 prewarm_source=_prewarm_source(
                     source_date=row[8], plan_date=row[9], policy=_cached_json_object(row[6]), now=loaded_at,
@@ -2835,7 +2836,7 @@ class AutonomousRuntimeCoordinator:
                     else None
                 ),
                 close_exit_date=_cached_close_exit_date(item.risk_context),
-                close_exit_at=rule_close_exit_at_from_context(_cached_json_object(item.risk_context)),
+                close_exit_at=_cached_close_exit_at(item.risk_context),
                 rule_origin_present='rule_origin' in _cached_json_object(item.risk_context),
                 provider=(
                     str(item.provider).strip().lower()
@@ -3616,7 +3617,7 @@ def _cached_monitoring_item_triggered(
     triggered_at: datetime,
 ) -> bool:
     if item.intent == "max_holding_close_sell":
-        if item.rule_origin_present:
+        if item.rule_origin_present or item.close_exit_at is not None:
             return bool(item.close_exit_at is not None and triggered_at.tzinfo is not None and triggered_at >= item.close_exit_at)
         exchange = str(item.exchange or "").strip().upper()
         if exchange in KRX_EXCHANGES:
@@ -3681,9 +3682,16 @@ def _cached_json_object(value: object) -> dict[str, object]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _cached_close_exit_at(risk_context: object) -> datetime | None:
+    context = _cached_json_object(risk_context)
+    if "rule_origin" in context:
+        return rule_close_exit_at_from_context(context)
+    return signal_close_exit_at(context)
+
+
 def _cached_close_exit_date(risk_context: object) -> date | None:
     context = _cached_json_object(risk_context)
-    if 'rule_origin' in context:
+    if 'rule_origin' in context or context.get("close_exit_calendar_policy") == SIGNAL_REBOUND:
         return None
     raw_close_exit_date = context.get("close_exit_date")
     if not isinstance(raw_close_exit_date, str):
