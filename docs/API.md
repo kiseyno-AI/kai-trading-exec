@@ -16,6 +16,9 @@ Current response includes:
 - when any automated runtime is requested, a non-current schema also keeps all
   KIS and Alpaca background coordinators blocked for the process lifetime;
   migrate and restart before expecting dispatch, monitoring, or strategy work
+- at boot only, database operational and interface failures can retry with new
+  connections after 2, 4, 8 and 16 seconds before the gate latches. A missing
+  migration, missing invariant or position block still stops startup immediately
 - database pool checked-in, checked-out, overflow, and size diagnostics
 - `status: ok` only when required dependencies are reachable, migrated, and an
   active live broker route has a stable opaque account scope. KIS is

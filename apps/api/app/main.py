@@ -37,6 +37,10 @@ from app.services.schema import check_runtime_schema, execution_position_readine
 LOGGER = logging.getLogger(__name__)
 
 
+# At host boot PostgreSQL may still be starting on a separate volume.
+_SCHEMA_STARTUP_DELAYS = (2, 4, 8, 16)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -108,8 +112,16 @@ def create_app(
         runtime_schema: dict[str, object] = {"status": "not_checked"}
         if automated_runtime_requested:
             try:
-                with db_session_factory() as db:
-                    runtime_schema = check_runtime_schema(db)
+                for delay in (0, *_SCHEMA_STARTUP_DELAYS):
+                    if delay:
+                        LOGGER.warning("runtime_database_not_ready_retrying", extra={"delay_seconds": delay})
+                        await asyncio.sleep(delay)
+                    with db_session_factory() as db:
+                        runtime_schema = check_runtime_schema(db)
+                    # Never retry a schema mismatch, a position block or an unknown fault.
+                    if (runtime_schema.get("status") != "error"
+                            or runtime_schema.get("error") not in ("OperationalError", "InterfaceError")):
+                        break
             except Exception as exc:
                 LOGGER.exception("runtime_schema_startup_check_failed")
                 runtime_schema = {

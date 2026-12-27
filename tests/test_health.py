@@ -9413,3 +9413,38 @@ def test_runtime_status_counts_are_filtered_to_active_runtime_mode() -> None:
     assert payload["counts"] == {"open_orders": 1, "active_execution_jobs": 1}
 
     engine.dispose()
+
+
+@pytest.mark.parametrize("result,attempts,expected", [
+    ("ready", 2, "ready"), ("unavailable", 3, "blocked"), ("missing", 1, "blocked"),
+])
+def test_lifespan_rechecks_database_availability_before_enabling_workers(
+    monkeypatch: pytest.MonkeyPatch, result: str, attempts: int, expected: str,
+) -> None:
+    from app import main
+
+    app, engine = build_test_app(
+        Settings(database_url="sqlite:///:memory:", runtime_mode="mock"), autonomous_runtime_enabled=True,
+    )
+    sessions = []
+    starts = []
+
+    def check(db):
+        sessions.append(db)
+        if result == "missing":
+            return {"status": "missing"}
+        if len(sessions) == 1 or result == "unavailable":
+            return {"status": "error", "error": "OperationalError"}
+        return schema_service.check_runtime_schema(db)
+
+    async def start():
+        starts.append(True)
+
+    monkeypatch.setattr(main, "_SCHEMA_STARTUP_DELAYS", (0, 0))
+    monkeypatch.setattr(main, "check_runtime_schema", check)
+    monkeypatch.setattr(app.state.autonomous_runtime, "start", start)
+    with TestClient(app):
+        assert app.state.runtime_startup_gate["status"] == expected
+        assert len(set(sessions)) == attempts
+        assert len(starts) == int(expected == "ready")
+    engine.dispose()
