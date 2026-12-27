@@ -148,8 +148,11 @@ reconciled holding and original family must agree. For older rows missing the
 original command, both local submission events must corroborate the family.
 A balance refresh may follow the quote, but must be confirmed by evaluation
 time. Any intervening fill invalidates this proof. No clock grace is allowed.
-This evidence grants no entry authority, exact FIFO chronology, or timed exit.
-When a holding limit applies, the stop monitor records why the time exit is
+This evidence grants no entry authority or exact FIFO chronology. For a
+verified signal rebound only, KIS order date and local submission date prove
+the same trading session. The signed fifth-session timer may use this intact
+lot once the clock is due. Exec verifies the original Core contract, audited
+entry and matching timer again at submission. Other time limits remain
 deferred until execution time is proven.
 Broker holdings, open orders and sell reservations are still checked at dispatch.
 
@@ -268,3 +271,31 @@ To stop new rebound entries, set the flag to false and restart. This keeps
 previously tracked entries on hold and existing exit protection active.
 Do not downgrade to a build without audited exit support while any active
 plan uses a rebound band.
+
+### Core signal watches before the original stop
+
+The signed Core sizing_inputs.signal_rebound policy selects signal_rebound_v1.
+The existing KRX watch rebound switch must be enabled. This opt-in rule
+applies only to unfilled signal-decider KIS stock watches for the plan date.
+It cannot be added, removed or changed by a quantity refresh. Manual quotes
+cannot advance the state machine. Other watches retain the existing behavior.
+
+A fresh executable ask at or below the trigger establishes the first level.
+A distinct lower ask and then a rising ask at least one tick above the low
+and no higher than that first level are required. A verified best bid at or
+below the original stop invalidates the session. Each step requires a new
+exchange time after the previous receipt, positive level-one sizes and an
+uncrossed book. The existing quote supplies depth without extra requests.
+
+The target stays fixed. The protective stop can widen toward 0.75 ATR14
+within the net reward/risk floor of 1.8 or any stricter configured floor.
+Round shares down to retain the original cost-inclusive downside, cap at
+the best ask size, and recheck quantity, costs and prices before sending.
+Sub-threshold entries also require positive projected net payoff under both
+the original and updated geometry. Exit changes use the existing audited
+binding and cannot be repriced after exposure.
+
+For these new positions Core supplies a five-session deadline, including
+entry day, 11 minutes before the scheduled KRX close. The time exit coexists
+with the protective siblings. A live order still requires valid market and
+account evidence. Retain this exit-aware runtime while positions remain open.

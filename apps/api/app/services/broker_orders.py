@@ -172,7 +172,7 @@ from app.services.market_regime_guardrails import (
     evaluate_market_regime_guardrail,
     market_regime_context_from_item_payloads,
 )
-from app.services.monitoring_price_source import is_us_regular_session, next_us_regular_open
+from app.services.monitoring_price_source import is_us_regular_session, krx_best_level, next_us_regular_open
 from app.services.order_intent_serialization import (
     alpaca_pre_auth_order_intent_account_scope,
     order_intent_file_lock,
@@ -218,6 +218,7 @@ from app.services.runtime_transitions import (
     plan_item_status_for_broker_order_status,
     set_plan_item_status,
 )
+from app.services.signal_rebound import MODEL as SIGNAL_REBOUND_MODEL
 
 UPBIT_PAPER_ALLOWED_SYMBOLS = frozenset({"KRW-BTC", "KRW-ETH"})
 RUNTIME_SAFETY_CONTROL_CLASSIFICATION = "runtime_safety_control"
@@ -584,6 +585,54 @@ def _corroborated_krx_buy_family(order: BrokerOrder) -> dict[str, object] | None
     return identity
 
 
+def _due_signal_day_exit(item: ExecutionPlanItem, fills: list[ExecutionFill], now: datetime) -> bool:
+    """Only the audited fifth-session timer for this same single buy can use day evidence."""
+    if item.intent != "max_holding_close_sell" or len(fills) != 1:
+        return False
+    from app.services.core_handoff_v4 import verified_signal_day_exit
+    from app.services.max_holding_actionability import signal_close_exit_at
+
+    risk = item.risk_context if isinstance(item.risk_context, dict) else {}
+    deadline = signal_close_exit_at(risk)
+    origin = risk.get("entry_context")
+    order = fills[0].broker_order
+    return bool(
+        deadline is not None and deadline <= now
+        and isinstance(origin, dict) and order is not None and order.plan_item is not None
+        and origin.get("execution_plan_item_id") == order.execution_plan_item_id
+        and item.plan is not None and item.execution_plan_id == order.plan_item.execution_plan_id
+        and item in item.plan.items and verified_signal_day_exit(order.plan_item)
+    )
+
+
+def _quarantined_fill_for_risk(item: ExecutionPlanItem, observed: datetime, evaluated: datetime) -> bool:
+    """A legacy authority fence can preserve an already filled lot for accounting only."""
+    from sqlalchemy.orm import object_session
+
+    from app.services.core_handoff_v4 import _unique_latest_plan_item_audit
+
+    db = object_session(item)
+    if db is None or item.status != "manual_review_required" or item.plan.status != "manual_review_required":
+        return False
+    events = db.scalars(
+        select(ExecutionPlanItemAudit)
+        .where(ExecutionPlanItemAudit.execution_plan_item_id == item.id)
+        .options(undefer(ExecutionPlanItemAudit.summary), undefer(ExecutionPlanItemAudit.payload))
+        .order_by(ExecutionPlanItemAudit.occurred_at.desc(), ExecutionPlanItemAudit.id.desc())
+        .limit(2)
+    ).all()
+    event = _unique_latest_plan_item_audit(events)
+    return bool(
+        event is not None and event.source == "kai-trading-exec"
+        and event.event_type == "legacy_core_authority_quarantined"
+        and observed <= _normalize_utc_datetime(event.occurred_at) <= evaluated
+        and isinstance(event.summary, dict) and event.summary.get("prior_status") == "filled"
+        and event.summary.get("protective_exits_preserved") is True
+        and isinstance(event.payload, dict) and event.payload.get("manual_review_required") is True
+        and event.payload.get("reason_code") == "persisted_v4_contract_not_proven"
+    )
+
+
 def _single_reconciled_krx_exit_ledger(
     *,
     fills: list[ExecutionFill],
@@ -591,8 +640,9 @@ def _single_reconciled_krx_exit_ledger(
     through: datetime,
     evaluated_at: datetime,
     latest_flat_boundary: datetime | None,
+    risk_evidence_only: bool = False,
 ) -> StrategyFamilyLedgerReplay | None:
-    """Prove a single intact lot for price protection, without inferring fill time."""
+    """Prove a single intact lot and KRX order day without inferring fill time."""
     if position is None or len(fills) != 1 or latest_flat_boundary is not None:
         return None
     fill = fills[0]
@@ -622,7 +672,12 @@ def _single_reconciled_krx_exit_ledger(
         and order.mode == item.plan.mode == position.mode
         and order.symbol == item.symbol == position.symbol == fill.symbol
         and order.side == item.side == fill.side == "buy"
-        and order.status == item.status == "filled"
+        and order.status == "filled"
+        and (item.status == "filled" or (
+            risk_evidence_only and _quarantined_fill_for_risk(
+                item, _normalize_utc_datetime(fill.filled_at), _normalize_utc_datetime(evaluated_at),
+            )
+        ))
         and item.plan.source == "kai-trading-core"
         and is_watch_buy_intent(item.intent)
         and isinstance(item.quantity_policy, dict)
@@ -8412,11 +8467,16 @@ def _rebound_command_band(item: ExecutionPlanItem | None, command: PlaceOrderReq
     band = entry_band(item)
     tracker = (item.risk_context or {}).get(TRACKER)
     metadata = command.metadata or {}
+    inputs = _json_dict(item.quantity_policy.get("sizing_inputs"))
+    expected_model = SIGNAL_REBOUND_MODEL if "signal_rebound" in inputs else None
     # A prior audit can still protect a position after a newer touch invalidates entry.
     if (
         band is None or metadata.get("krx_rebound_audit_id") != band["audit_id"]
         or not isinstance(tracker, dict) or tracker.get("ready") is not True
-        or any(tracker.get(k) != band[k] for k in ("low", "floor", "target", "stop", "observed_at"))
+        or any(tracker.get(k) != band.get(k) for k in (
+            "low", "floor", "target", "stop", "observed_at", "model", "received_at",
+        ))
+        or band.get("model") != expected_model
         or not (metadata.get("core_quantity_revision") == band["revision"] == item.quantity_policy["revision"])
         or command.order_type != "limit" or command.limit_price is None
         or not Decimal(band["floor"]) <= command.limit_price <= min(Decimal(band["ask"]), Decimal(band["cap"]))
@@ -8592,10 +8652,45 @@ def _automated_kis_buy_market_evidence_failure(
             or evaluated_at - touch_at > timedelta(seconds=settings.monitoring_max_quote_age_seconds)
             or not Decimal(rebound["floor"]) <= executable_ask <= command.limit_price
             or context.bid is None or context.bid <= Decimal(rebound["stop"])
-            or snapshot is None or not isinstance(snapshot.day_low, Decimal) or not snapshot.day_low.is_finite()
+        ):
+            return ("live_buy_rebound_changed", "fresh book no longer supports the audited rebound")
+        if rebound.get("model") == SIGNAL_REBOUND_MODEL:
+            from app.services.core_quantity import core_price_contract_level
+
+            # This confirmation is a sequence of executable asks, not a session-low recovery.
+            level = krx_best_level(context)
+            try:
+                received = datetime.fromisoformat(str(level.get("received_at")))
+                touch_received = datetime.fromisoformat(str(rebound.get("received_at")))
+                original_stop = Decimal(str(rebound.get("original_stop")))
+            except (ValueError, DecimalException):
+                return ("live_buy_rebound_changed", "signal rebound lacks verified top-of-book evidence")
+            if (
+                plan_item_decision_agent_name(plan_item) != "signal-decider"
+                or touch_received.utcoffset() is None or not touch_at <= touch_received <= received <= evaluated_at
+                or evaluated_at - touch_at > timedelta(seconds=3)
+                or command.quantity > level["ask_size"]
+                or not original_stop.is_finite()
+                or original_stop != core_price_contract_level(plan_item, "stop_sell")
+                or Decimal(rebound["target"]) != core_price_contract_level(plan_item, "target_sell")
+                or not original_stop < context.bid < executable_ask
+            ):
+                return ("live_buy_rebound_changed", "signal rebound no longer has a fresh, executable book")
+            from app.services.signal_rebound import positive_edge
+
+            rule = plan_item.quantity_policy["sizing_inputs"]["signal_rebound"]
+            if not isinstance(rule, dict) or rule.get("reason") not in {"score", "positive_net"}:
+                return ("live_buy_rebound_changed", "signal rebound policy is unverified")
+            if rule["reason"] == "positive_net" and not positive_edge(
+                edge=rule.get("edge"), ask=command.limit_price, bid=context.bid,
+                stop=Decimal(rebound["stop"]), target=Decimal(rebound["target"]), settings=settings,
+            ):
+                return ("live_buy_rebound_changed", "signal net expectancy exhausted at the live spread")
+        elif (
+            snapshot is None or not isinstance(snapshot.day_low, Decimal) or not snapshot.day_low.is_finite()
             or snapshot.day_low != Decimal(rebound["low"])
         ):
-            return ("live_buy_rebound_changed", "fresh book and session low no longer support the audited rebound")
+            return ("live_buy_rebound_changed", "session low no longer supports the audited rebound")
         state = core_quantity_state(db=db, item=plan_item, exclude_order_id=current_order.id)
         if state["submission_uncertain"] or state["entry_closed"] or state["filled_quantity"] or state["open_quantity"]:
             return ("live_buy_rebound_changed", "rebound requires an unfilled entry with no other pending orders")
@@ -13174,7 +13269,10 @@ def _evaluate_automated_family_sell_boundary(
         or fill.payload.get("fill_time_precision") != "exact"
         for fill in scoped_post_boundary_fills
     ):
-        if plan_item.intent in ("stop_sell", "target_sell") and local_positions:
+        if local_positions and (
+            plan_item.intent in ("stop_sell", "target_sell")
+            or _due_signal_day_exit(plan_item, all_scoped_raw_fills, ledger_through)
+        ):
             ledger = _single_reconciled_krx_exit_ledger(
                 fills=all_scoped_raw_fills,
                 position=local_positions[0],

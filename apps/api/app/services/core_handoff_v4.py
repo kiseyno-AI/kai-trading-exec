@@ -2658,6 +2658,58 @@ def _persisted_core_plan_intake_ack(
     return _persisted_core_plan_ack(plan=plan, require_current_authority=False)
 
 
+def verified_signal_day_exit(entry: ExecutionPlanItem) -> bool:
+    """Accept only a Core-authored clock attached to the original audited rebound."""
+    from app.services.krx_rebound_plan import entry_band
+    from app.services.signal_rebound import MODEL
+
+    risk = entry.risk_context if isinstance(entry.risk_context, dict) else {}
+    policy = risk.get("max_holding_close_policy")
+    return bool(
+        entry.intent == "intraday_watch_buy" and entry.decision_agent_name == "signal-decider"
+        and isinstance(policy, dict) and policy.get("type") == MODEL
+        and policy.get("enabled") is True and policy.get("max_holding_trading_sessions") == 5
+        and (entry_band(entry) or {}).get("model") == MODEL
+        and entry.plan is not None and persisted_core_plan_contract_ack(entry.plan) is not None
+    )
+
+
+def _signal_close_matches(item: ExecutionPlanItem, entry: ExecutionPlanItem, raw_entry: Any) -> bool:
+    """Only the executor's post-fill clock may extend this three-price contract."""
+    from app.services.krx_rebound_plan import entry_band
+    from app.services.max_holding_actionability import (
+        SIGNAL_REBOUND,
+        signal_close_exit_at,
+    )
+    from app.services.plan_item_identity import plan_item_execution_route_key
+
+    risk = item.risk_context or {}
+    policy = (raw_entry.risk_context or {}).get("max_holding_close_policy")
+    inputs = raw_entry.quantity_policy.get("sizing_inputs")
+    return bool(
+        entry.intent == "intraday_watch_buy" and entry.side == "buy"
+        and entry.decision_agent_name == item.decision_agent_name == "signal-decider"
+        and isinstance(inputs, dict) and "signal_rebound" in inputs
+        and isinstance(policy, dict) and policy.get("type") == SIGNAL_REBOUND
+        and (entry.risk_context or {}).get("max_holding_close_policy") == policy
+        and item.intent == "max_holding_close_sell" and item.side == "sell"
+        and item.limit_price is None and item.trigger_price is None
+        and (item.quantity_policy or {}).get("kind") == "position_exit_from_entry"
+        and item.symbol == entry.symbol and item.decision_snapshot_id == entry.decision_snapshot_id
+        and item.decision_run_id == entry.decision_run_id and item.source_market_date == entry.source_market_date
+        and (item.provider, item.venue, item.asset_class) == (entry.provider, entry.venue, entry.asset_class)
+        and plan_item_execution_route_key(item) == plan_item_execution_route_key(entry)
+        and plan_item_execution_route_key(entry) is not None
+        and plan_item_entry_family_key(item) == plan_item_entry_family_key(entry)
+        and risk.get("post_entry_managed") is True and risk.get("max_holding_sessions") == 5
+        and isinstance(risk.get("entry_context"), dict)
+        and risk["entry_context"].get("execution_plan_item_id") == entry.id
+        and risk.get("close_exit_at") == policy.get("close_exit_at")
+        and signal_close_exit_at(risk) is not None
+        and (entry_band(entry) or {}).get("model") == SIGNAL_REBOUND
+    )
+
+
 def _persisted_core_plan_ack(
     *,
     plan: ExecutionPlan,
@@ -2703,6 +2755,20 @@ def _persisted_core_plan_ack(
             ):
                 return None
         persisted_items = [item for item in persisted_items if item not in extras]
+    elif len(persisted_items) > len(command.items):
+        originals = persisted_items[:len(command.items)]
+        seen = set()
+        for index, extra in enumerate(persisted_items[len(command.items):], start=len(command.items)):
+            source = (extra.risk_context or {}).get("entry_context")
+            if not isinstance(source, dict) or extra.plan_item_index != index:
+                return None
+            entry = next((row for row in originals if row.id == source.get("execution_plan_item_id")), None)
+            if entry is None or entry.id in seen or not 0 <= entry.plan_item_index < len(command.items):
+                return None
+            if not _signal_close_matches(extra, entry, command.items[entry.plan_item_index]):
+                return None
+            seen.add(entry.id)
+        persisted_items = originals
     if len(persisted_items) != len(command.items):
         return None
     persisted_by_source_key: dict[str, ExecutionPlanItem] = {}

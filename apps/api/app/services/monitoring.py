@@ -119,6 +119,7 @@ from app.services.broker_orders import (
 )
 from app.services.json_compaction import compact_json_object, json_payload_hash
 from app.services.rule_execution import rule_close_exit_at
+from app.services.max_holding_actionability import SIGNAL_REBOUND, signal_close_exit_at
 from app.services.plan_item_identity import (
     plan_item_decision_agent_name,
     plan_item_strategy_lane,
@@ -10932,6 +10933,7 @@ def _post_entry_family_inventories(
     position_quantity: int,
     through: datetime,
     exit_position: ExecutionPosition | None = None,
+    risk_evidence_only: bool = False,
 ) -> tuple[list[PostEntryFamilyInventory], bool]:
     """Return fill-proven inventory owned by each exact entry family.
 
@@ -11059,6 +11061,7 @@ def _post_entry_family_inventories(
                 and _single_reconciled_krx_exit_ledger(
                     fills=list(raw_fills),
                     position=exit_position,
+                    risk_evidence_only=risk_evidence_only,
                     through=normalized_through,
                     evaluated_at=datetime.now(UTC),
                     latest_flat_boundary=isolation_cursor.latest_boundary_through(
@@ -11350,7 +11353,14 @@ def _maintain_post_entry_exit_monitors(
                 triggered_at=triggered_at,
             )
             maintenance_count += target_maintenance_count
-            if bounded_entry:
+            from app.services.core_handoff_v4 import verified_signal_day_exit
+
+            # For a sole reconciled KRX buy, the signed session deadline needs
+            # only the broker-proven order date. Never infer a fill timestamp.
+            if bounded_entry and not (
+                family_inventories and max_holding_sessions == 5
+                and verified_signal_day_exit(entry_item)
+            ):
                 if max_holding_sessions is not None:
                     prior = _loaded_risk_context(stop_item).get("monitoring_events")
                     if not isinstance(prior, list) or not any(
@@ -13019,7 +13029,27 @@ def _ensure_post_entry_max_holding_monitor(
     # only the remaining sessions so the deadline uses the same inclusive
     # contract (for example, a 3-session hold closes on session three).
     deadline_advance_sessions = max(0, max_holding_sessions - 1)
-    if exchange in KRX_EXCHANGES:
+    close_policy = _loaded_risk_context(entry_item).get("max_holding_close_policy")
+    policy = close_policy if isinstance(close_policy, dict) else {}
+    inputs = entry_item.quantity_policy.get("sizing_inputs") if isinstance(entry_item.quantity_policy, dict) else None
+    signal_close = (
+        exchange in KRX_EXCHANGES and max_holding_sessions == 5
+        and entry_item.intent == "intraday_watch_buy" and entry_item.provider == "kis"
+        and plan_item_strategy_lane(entry_item) == SIGNAL_DECIDER_NAME
+        and isinstance(inputs, dict) and "signal_rebound" in inputs
+        and policy.get("type") == SIGNAL_REBOUND and policy.get("enabled") is True
+    )
+    # The Core deadline already accounts for KRX holidays and exceptional sessions.
+    stamp = policy.get("close_exit_at") if signal_close and entry_market_date == plan.market_date else None
+    close_at = _strict_queue_evidence_datetime(stamp)
+    if close_at is not None:
+        deadline = TradingSessionDeadline(
+            close_date=close_at.astimezone(KRX_TIMEZONE).date(),
+            status="authoritative", source="core_krx_session_close_minus_buffer",
+        )
+        calendar_resolution_status = deadline.status
+        calendar_resolution_source = deadline.source
+    elif exchange in KRX_EXCHANGES:
         calendar_deadline = resolve_krx_session_deadline(
             entry_date=entry_market_date,
             sessions=deadline_advance_sessions,
@@ -13077,6 +13107,8 @@ def _ensure_post_entry_max_holding_monitor(
             else "weekday_calendar"
         ),
     }
+    if signal_close:
+        deadline_context.update(close_exit_at=stamp, close_exit_calendar_policy=SIGNAL_REBOUND)
     rule_deadline = rule_close_exit_at(entry_item)
     if rule_deadline is not None:
         deadline_context.update(
@@ -14409,6 +14441,9 @@ def _max_holding_exit_due(*, item: ExecutionPlanItem, triggered_at: datetime) ->
     risk_context = _loaded_risk_context(item)
     if "rule_origin" in risk_context:
         deadline = rule_close_exit_at(item)
+        return bool(deadline is not None and triggered_at.tzinfo is not None and triggered_at >= deadline)
+    if risk_context.get("close_exit_calendar_policy") == SIGNAL_REBOUND:
+        deadline = signal_close_exit_at(risk_context)
         return bool(deadline is not None and triggered_at.tzinfo is not None and triggered_at >= deadline)
     raw_close_exit_date = risk_context.get("close_exit_date")
     if not isinstance(raw_close_exit_date, str):

@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.routes.broker import router as broker_router
@@ -35,6 +36,10 @@ from app.services.runtime_controls import (
 from app.services.schema import check_runtime_schema, execution_position_readiness
 
 LOGGER = logging.getLogger(__name__)
+
+
+# At host boot PostgreSQL may still be starting on a separate volume.
+_SCHEMA_STARTUP_DELAYS = (2, 4, 8, 16)
 
 
 def create_app(
@@ -108,8 +113,19 @@ def create_app(
         runtime_schema: dict[str, object] = {"status": "not_checked"}
         if automated_runtime_requested:
             try:
-                with db_session_factory() as db:
-                    runtime_schema = check_runtime_schema(db)
+                for delay in (0, *_SCHEMA_STARTUP_DELAYS):
+                    if delay:
+                        LOGGER.warning("runtime_database_not_ready_retrying", extra={"delay_seconds": delay})
+                        await asyncio.sleep(delay)
+                    try:
+                        with db_session_factory() as db:
+                            runtime_schema = check_runtime_schema(db)
+                    except (OperationalError, InterfaceError) as exc:
+                        runtime_schema = {"status": "error", "error": type(exc).__name__}
+                    # Never retry a schema mismatch, a position block or an unknown fault.
+                    if (runtime_schema.get("status") != "error"
+                            or runtime_schema.get("error") not in ("OperationalError", "InterfaceError")):
+                        break
             except Exception as exc:
                 LOGGER.exception("runtime_schema_startup_check_failed")
                 runtime_schema = {

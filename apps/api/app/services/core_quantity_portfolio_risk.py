@@ -106,7 +106,7 @@ def _positions(*, settings, db, scope, now):
         ), MAX_FILL_ROWS_PER_SYMBOL)
         inventories, _ = _post_entry_family_inventories(
             settings=settings, db=db, symbol=position.symbol, position_quantity=position.quantity, through=now,
-            exit_position=position,
+            exit_position=position, risk_evidence_only=True,
         )
         if not inventories or sum(row.remaining_quantity for row in inventories) != position.quantity:
             raise _UnprovenRisk('holding_family_inventory_unproven')
@@ -120,10 +120,17 @@ def _positions(*, settings, db, scope, now):
             executable_stop = _positive(matches[0].item.trigger_price)
             if _positive(matches[0].stop_price) != executable_stop:
                 raise _UnprovenRisk('holding_stop_price_conflict')
-            families.append({
+            family = {
                 'entry_family_key': inventory.entry_family_key, 'held_quantity': inventory.remaining_quantity,
                 'stop_loss_price': str(executable_stop),
-            })
+            }
+            if (inventory.entry_item.status == 'manual_review_required'
+                    and inventory.first_buy_fill.payload.get('fill_time_precision') == 'observed_upper_bound'):
+                # No stop credit when only ownership is proven. Older consumers
+                # will reject the null stop and freeze increases.
+                family.update(risk_basis='quarantined_full_mark', stop_loss_price=None,
+                              protective_stop_price=str(executable_stop))
+            families.append(family)
         result.append({'symbol': position.symbol, 'quantity': position.quantity, 'families': families})
     return result
 
