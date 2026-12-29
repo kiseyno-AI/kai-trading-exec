@@ -6,6 +6,7 @@ from ipaddress import ip_address
 import signal
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Awaitable, Callable
 
 from fastapi import FastAPI, Request
@@ -39,7 +40,11 @@ LOGGER = logging.getLogger(__name__)
 
 
 # At host boot PostgreSQL may still be starting on a separate volume.
-_SCHEMA_STARTUP_DELAYS = (2, 4, 8, 16)
+# Keep the fast probes, then check every ten seconds through a 90 s window.
+_SCHEMA_STARTUP_DELAYS = (2, 4, 8, 16) + (10,) * 6
+_SCHEMA_STARTUP_WINDOW = sum(_SCHEMA_STARTUP_DELAYS)
+# Connection and shutdown/startup conditions only. A refused socket can lack SQLSTATE.
+_STARTUP_TRANSIENT_STATES = {"08000", "08001", "08003", "08006", "57P01", "57P02", "57P03"}
 
 
 def create_app(
@@ -113,15 +118,23 @@ def create_app(
         runtime_schema: dict[str, object] = {"status": "not_checked"}
         if automated_runtime_requested:
             try:
+                deadline = monotonic() + _SCHEMA_STARTUP_WINDOW
                 for delay in (0, *_SCHEMA_STARTUP_DELAYS):
                     if delay:
-                        LOGGER.warning("runtime_database_not_ready_retrying", extra={"delay_seconds": delay})
-                        await asyncio.sleep(delay)
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            break
+                        pause = min(delay, remaining)
+                        LOGGER.warning("runtime_database_not_ready_retrying", extra={"delay_seconds": pause})
+                        await asyncio.sleep(pause)
                     try:
                         with db_session_factory() as db:
-                            runtime_schema = check_runtime_schema(db)
+                            runtime_schema = check_runtime_schema(db, raise_connection_errors=True)
                     except (OperationalError, InterfaceError) as exc:
                         runtime_schema = {"status": "error", "error": type(exc).__name__}
+                        code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+                        if code and code not in _STARTUP_TRANSIENT_STATES:
+                            break
                     # Never retry a schema mismatch, a position block or an unknown fault.
                     if (runtime_schema.get("status") != "error"
                             or runtime_schema.get("error") not in ("OperationalError", "InterfaceError")):

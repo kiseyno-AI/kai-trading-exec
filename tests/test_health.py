@@ -9430,7 +9430,7 @@ def test_lifespan_rechecks_database_availability_before_enabling_workers(
     sessions = []
     starts = []
 
-    def check(db):
+    def check(db, **kwargs):
         sessions.append(db)
         if result == "raised" and len(sessions) == 1:
             from sqlalchemy.exc import OperationalError
@@ -9440,7 +9440,7 @@ def test_lifespan_rechecks_database_availability_before_enabling_workers(
             return {"status": "missing"}
         if len(sessions) == 1 or result == "unavailable":
             return {"status": "error", "error": "OperationalError"}
-        return schema_service.check_runtime_schema(db)
+        return schema_service.check_runtime_schema(db, **kwargs)
 
     async def start():
         starts.append(True)
@@ -9452,4 +9452,78 @@ def test_lifespan_rechecks_database_availability_before_enabling_workers(
         assert app.state.runtime_startup_gate["status"] == expected
         assert len(set(sessions)) == attempts
         assert len(starts) == int(expected == "ready")
+    engine.dispose()
+
+
+def test_lifespan_waits_for_postgres_available_38_seconds_after_host_boot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import main
+
+    app, engine = build_test_app(
+        Settings(database_url="sqlite:///:memory:", runtime_mode="mock"),
+        autonomous_runtime_enabled=True,
+    )
+    elapsed = 0
+    starts: list[int] = []
+
+    async def advance(seconds: int) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    def check(db: Session, **kwargs) -> dict[str, object]:
+        if elapsed < 38:
+            return {"status": "error", "error": "OperationalError"}
+        return schema_service.check_runtime_schema(db, **kwargs)
+
+    async def start() -> None:
+        starts.append(elapsed)
+
+    monkeypatch.setattr(main, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(main.asyncio, "sleep", advance)
+    monkeypatch.setattr(main, "check_runtime_schema", check)
+    monkeypatch.setattr(app.state.autonomous_runtime, "start", start)
+    with TestClient(app):
+        assert app.state.runtime_startup_gate["status"] == "ready"
+        assert 38 <= elapsed <= 48
+        assert starts == [elapsed]
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "code,probe_time,expected_time",
+    [("57P03", 0, 90), ("57P03", 5, 95), ("28P01", 0, 0), ("42501", 0, 0)],
+)
+def test_lifespan_limits_retries_to_database_availability_errors(
+    monkeypatch: pytest.MonkeyPatch, code: str, probe_time: int, expected_time: int,
+) -> None:
+    from app import main
+    from psycopg.errors import lookup
+    from sqlalchemy.exc import OperationalError
+
+    app, engine = build_test_app(
+        Settings(database_url="sqlite:///:memory:", runtime_mode="mock"),
+        autonomous_runtime_enabled=True,
+    )
+    elapsed = 0
+
+    async def advance(seconds: int) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    def unavailable(_bind):
+        nonlocal elapsed
+        elapsed += probe_time
+        raise OperationalError("connect", None, lookup(code)())
+
+    async def forbidden_start() -> None:
+        pytest.fail("an unverified schema must never start workers")
+
+    monkeypatch.setattr(main, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(main.asyncio, "sleep", advance)
+    monkeypatch.setattr(schema_service, "inspect", unavailable)
+    monkeypatch.setattr(app.state.autonomous_runtime, "start", forbidden_start)
+    with TestClient(app):
+        assert app.state.runtime_startup_gate["status"] == "blocked"
+        assert elapsed == expected_time
     engine.dispose()
