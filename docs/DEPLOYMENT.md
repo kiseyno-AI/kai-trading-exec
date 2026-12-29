@@ -372,3 +372,29 @@ the verified backup or fix forward. Once a migration or attribution has stored
 new ownership data, do not force a destructive Alembic downgrade. Preserve the
 paused state, retain the database and backup, and roll forward with a reviewed
 repair.
+
+### One unsubmitted KIS protective stop
+
+A legacy Core buy may remain quarantined even after its sole KRX fill has
+reconciled. A maintained stop or target can use the intact lot only at its
+original Core price, with the preserved-exits audit, linked original entry,
+lane, quantity, account, fill and broker evidence. The normal monitoring and
+broker checks still run. This proof cannot authorize entries or a time exit.
+
+A historical KIS hashkey failure may still reserve the position after a
+replacement stop is active. Use the Exec environment for the intended account
+and the local order primary key. Preview one reviewed order with
+`python scripts/retire_unsent_protective_stop.py --symbol SYMBOL --order-id ID`.
+The preview uses a read-only PostgreSQL transaction. This command applies only
+to a single proven EGW00318 signing failure with no broker submission, unknown
+outcome, competing sell, fill or sell job, and an equivalent replacement.
+
+Before applying, independently reconcile holdings and outstanding orders,
+retain a private before-image, stop dispatch and verify it is stopped.
+Repeat the same command with `--apply --dispatch-stopped`. The serializable
+transaction rechecks the evidence under locks, marks the failed local attempt
+terminal, supersedes its previous monitor and appends an order event and item
+audit. It never sends an order. Verify the replacement quantity and unchanged
+trade history, restart Exec and check both price monitors. Treat any error
+as a reason to inspect the latest state before attempting another correction.
+A code rollback does not reverse a committed audit or rearm the old stop.

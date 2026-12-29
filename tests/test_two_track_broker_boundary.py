@@ -7470,3 +7470,172 @@ def test_quarantined_completed_lot_can_only_prove_full_mark_risk(tmp_path, confl
         ) == ([], True)
         assert not db.dirty and not adapter.order_calls
     engine.dispose()
+
+
+def _preserved_krx_position(db, settings, intent):
+    from app.models.runtime import ExecutionPlanItemAudit
+
+    position, order, sell = _bounded_krx_position(db, settings, intent)
+    entry = order.plan_item
+    entry.status = entry.plan.status = "manual_review_required"
+    entry.decision_snapshot_id = sell.decision_snapshot_id = "original-snapshot"
+    entry.decision_run_id = sell.decision_run_id = "original-run"
+    sell.risk_context = {
+        **sell.risk_context, "post_entry_managed": True,
+        "entry_context": monitoring_service._post_entry_context(
+            entry_item=entry, entry_price=position.average_price, quantity=position.quantity,
+            entry_market_date=entry.plan.market_date, entry_market_date_source="plan_market_date",
+            entry_market_date_status="provisional", entry_market_date_precision="upper_bound_or_unknown",
+        ),
+    }
+    entry.plan.raw_payload = {"items": [{
+        "core_item_key": sell.source_plan_item_id,
+        "intent": intent, "side": "sell", "symbol": sell.symbol, "exchange": "KRX",
+        "asset_class": "stock", "venue": "kis", "provider": "kis",
+        "decision_snapshot_id": entry.decision_snapshot_id, "decision_agent_name": entry.decision_agent_name,
+        "quantity_policy": {"type": "position_exit_from_entry", "linked_entry_item_key": entry.source_plan_item_id},
+        "trigger_price": str(sell.trigger_price), "limit_price": str(sell.limit_price), "time_in_force": "day",
+    }]}
+    db.add(ExecutionPlanItemAudit(
+        execution_plan_item_id=entry.id, occurred_at=datetime.now(UTC) - timedelta(minutes=2),
+        event_type="legacy_core_authority_quarantined", source="kai-trading-exec",
+        summary={"prior_status": "filled", "protective_exits_preserved": True},
+        payload={"reason_code": "persisted_v4_contract_not_proven", "manual_review_required": True},
+    ))
+    db.commit()
+    return position, order, sell
+
+
+@pytest.mark.parametrize("intent", ["stop_sell", "target_sell"])
+def test_preserved_price_exit_uses_only_its_reconciled_lot_after_buy_quarantine(tmp_path, intent):
+    settings = _settings(tmp_path, "preserved.db")
+    adapter = _adapter(holdings=[BrokerAccountHolding(
+        symbol="005930", quantity=5, sellable_quantity=5, average_price=Decimal(100),
+    )])
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    _resume(app)
+    with app.state.db_session_factory() as db:
+        _position, buy, sell = _preserved_krx_position(db, settings, intent)
+        command = _sell_command(sell)
+        _bind_monitoring_authority(sell, command)
+        db.commit()
+        result = broker_orders_service.place_broker_order(
+            settings=settings, db=db, adapter=adapter, command=command, request_source=MONITORING_SOURCE,
+        )
+        assert result.status_code < 300, result.payload
+        assert [(c.side, c.quantity) for c in adapter.order_calls] == [("sell", 5)]
+        assert buy.plan_item.status == buy.plan_item.plan.status == "manual_review_required"
+        assert buy.fills[0].payload["fill_time_precision"] == "observed_upper_bound"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("intent", ["stop_sell", "target_sell"])
+def test_preserved_price_monitor_dispatches_at_trigger_only_once(tmp_path, intent):
+    from app.api.schemas.execution import (
+        MonitoringEvaluationRequest,
+        MonitoringPriceRequest,
+    )
+
+    settings = _settings(tmp_path, "preserved-cycle.db")
+    adapter = _adapter(holdings=[BrokerAccountHolding(
+        symbol="005930", quantity=5, sellable_quantity=5, average_price=Decimal(100),
+    )])
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    _resume(app)
+    with app.state.db_session_factory() as db:
+        position, buy, sell = _preserved_krx_position(db, settings, intent)
+        sell.status = f"{intent}_monitoring"
+        sell.limit_price = None
+        row = buy.plan_item.plan.raw_payload["items"][0]
+        buy.plan_item.plan.raw_payload = {"items": [{**row, "limit_price": None}]}
+        if intent == "target_sell":
+            sell.quantity_policy = row["quantity_policy"].copy()
+        else:
+            sell.quantity_policy = {"kind": "shares", "quantity": position.quantity}
+            sell.source_plan_item_id = "replacement-stop"
+        db.commit()
+
+        def evaluate(price):
+            now = datetime.now(UTC)
+            command = MonitoringEvaluationRequest(prices=[MonitoringPriceRequest(
+                symbol=sell.symbol, price=price, bid=price, ask=price + 1, observed_at=now,
+            )])
+            return monitoring_service.evaluate_monitoring(
+                settings=settings, db=db, adapter=adapter, command=command, now=now,
+            ).payload
+
+        assert evaluate(Decimal(100))["submitted_order_count"] == 0
+        result = evaluate(sell.trigger_price)
+        assert result["submitted_order_count"] == 1, result["items"]
+        assert evaluate(sell.trigger_price)["submitted_order_count"] == 0
+        assert [(c.side, c.quantity) for c in adapter.order_calls] == [("sell", 5)]
+        assert buy.plan_item.status == "manual_review_required"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("conflict", [
+    "source", "snapshot", "lot", "lane", "time_exit", "trigger", "missing_price", "limit",
+    "wrong_date", "superseded", "different_link", "locked_position", "no_preservation",
+    "new_review", "ambiguous_price", "different_plan", "extra_audit_flag", "ambiguous_policy",
+])
+def test_preserved_price_exit_rejects_conflicting_evidence(tmp_path, conflict):
+    from app.models.runtime import ExecutionPlanItemAudit
+
+    settings = _settings(tmp_path, "preserved-negative.db")
+    app, engine = build_test_app(settings=settings)
+    with app.state.db_session_factory() as db:
+        position, buy, sell = _preserved_krx_position(db, settings, "stop_sell")
+        context = dict(sell.risk_context["entry_context"])
+        plan = sell.plan
+        if conflict == "source":
+            context["source_plan_item_id"] = "another"
+        elif conflict == "snapshot":
+            sell.decision_snapshot_id = "different"
+        elif conflict == "lot":
+            context["entry_quantity"] = 6
+        elif conflict == "lane":
+            sell.decision_agent_name = "short-term-decider"
+        elif conflict == "time_exit":
+            sell.intent = "max_holding_close_sell"
+            sell.status = "max_holding_close_sell_triggered_pending_dispatch"
+        elif conflict == "trigger":
+            sell.trigger_price += 1
+        elif conflict == "missing_price":
+            plan.raw_payload = {}
+        elif conflict == "limit":
+            sell.limit_price = None
+        elif conflict == "wrong_date":
+            context["entry_market_date"] = "1999-12-31"
+        elif conflict == "superseded":
+            sell.status = "superseded"
+        elif conflict == "different_link":
+            context["execution_plan_item_id"] = "another"
+        elif conflict == "locked_position":
+            position.raw_payload = {**(position.raw_payload or {}), "_position_sync": {"monitoring_eligible": False}}
+        elif conflict in {"no_preservation", "extra_audit_flag"}:
+            audit = db.scalar(select(ExecutionPlanItemAudit).where(
+                ExecutionPlanItemAudit.event_type == "legacy_core_authority_quarantined"
+            ))
+            if conflict == "no_preservation":
+                audit.summary = {**audit.summary, "protective_exits_preserved": False}
+            else:
+                audit.payload = {**audit.payload, "exits_blocked": True}
+        elif conflict == "new_review":
+            db.add(ExecutionPlanItemAudit(
+                execution_plan_item_id=buy.plan_item.id, occurred_at=datetime.now(UTC),
+                event_type="review", source="operator",
+            ))
+        elif conflict == "ambiguous_price":
+            plan.raw_payload = {"items": plan.raw_payload["items"] * 2}
+        elif conflict == "different_plan":
+            sell.plan = ExecutionPlan(external_plan_id="clone", source=plan.source, mode=plan.mode)
+        elif conflict == "ambiguous_policy":
+            sell.quantity_policy = {"kind": "shares", "quantity": 6}
+        sell.risk_context = {**sell.risk_context, "entry_context": context}
+        db.commit()
+        remaining, _ = monitoring_service._remaining_quantities_by_entry_family(
+            settings=settings, db=db, positions_by_symbol={position.symbol: position},
+            through=datetime.now(UTC), rearmed_plan_item_ids=set(), protective_exit=sell,
+        )
+        assert not any(remaining.values())
+    engine.dispose()
