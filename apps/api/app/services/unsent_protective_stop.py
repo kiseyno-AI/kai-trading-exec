@@ -25,9 +25,13 @@ from app.services.runtime_transitions import (
 )
 
 
+class StopEvidenceError(ValueError):
+    """Fixed, non-sensitive reason for refusing a correction."""
+
+
 def _require(condition: object, reason: str) -> None:
     if not condition:
-        raise ValueError(reason)
+        raise StopEvidenceError(reason)
 
 
 def _verify_hashkey_failure(order: BrokerOrder, events: list[BrokerOrderEvent]) -> None:
@@ -83,6 +87,7 @@ def retire_unsent_protective_stop(
     _require(type(apply) is bool and order_id and symbol, "explicit_order_and_symbol_required")
     _require(not (db.new or db.dirty or db.deleted), "clean_session_required")
     db.expire_all()
+    # The offline CLI requires PostgreSQL. Isolated SQLite tests use a writer lock.
     if apply and db.get_bind().dialect.name == "sqlite":
         connection = db.connection()
         driver = connection.connection.driver_connection
@@ -189,7 +194,7 @@ def retire_unsent_protective_stop(
         apply_broker_order_status(order=order, status="failed")
         order.last_error_retryable = False
         set_plan_item_status(
-            db=db, plan_item=old, status="superseded", source="offline_operator",
+            db=db, plan_item=old, status="superseded", source="operator",
             reason="unsent_hashkey_failure_replaced", payload=evidence, occurred_at=now,
         )
         db.add(BrokerOrderEvent(

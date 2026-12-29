@@ -7530,7 +7530,8 @@ def test_preserved_price_exit_uses_only_its_reconciled_lot_after_buy_quarantine(
 
 
 @pytest.mark.parametrize("intent", ["stop_sell", "target_sell"])
-def test_preserved_price_monitor_dispatches_at_trigger_only_once(tmp_path, intent):
+@pytest.mark.parametrize("retry", [False, True])
+def test_preserved_price_monitor_dispatches_at_trigger_only_once(tmp_path, intent, retry):
     from app.api.schemas.execution import (
         MonitoringEvaluationRequest,
         MonitoringPriceRequest,
@@ -7565,6 +7566,17 @@ def test_preserved_price_monitor_dispatches_at_trigger_only_once(tmp_path, inten
             ).payload
 
         assert evaluate(Decimal(100))["submitted_order_count"] == 0
+        if retry:
+            sell.status = f"{intent}_triggered_blocked"
+            for delta in (60, -1):
+                sell.risk_context = {**sell.risk_context, "last_monitoring_event": {
+                    "event": "sell_monitor_dispatch_deferred",
+                    "retry_after_at": (datetime.now(UTC) + timedelta(seconds=delta)).isoformat(),
+                }}
+                db.commit()
+                if delta > 0:
+                    assert evaluate(sell.trigger_price)["items"][0]["block_reason"] == "retry_cooldown"
+                    assert not adapter.order_calls
         result = evaluate(sell.trigger_price)
         assert result["submitted_order_count"] == 1, result["items"]
         assert evaluate(sell.trigger_price)["submitted_order_count"] == 0

@@ -751,6 +751,7 @@ def _single_reconciled_krx_exit_ledger(
                 and protective_exit.status in {
                     f"{protective_exit.intent}_monitoring",
                     f"{protective_exit.intent}_triggered_pending_dispatch",
+                    f"{protective_exit.intent}_triggered_blocked",
                     "broker_order_submission_pending",
                 }
                 and _preserved_krx_price_exit(item, protective_exit, fill)

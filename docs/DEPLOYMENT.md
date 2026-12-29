@@ -391,7 +391,8 @@ outcome, competing sell, fill or sell job, and an equivalent replacement.
 
 Before applying, independently reconcile holdings and outstanding orders,
 retain a private before-image, stop dispatch and verify it is stopped.
-Repeat the same command with `--apply --dispatch-stopped`. The serializable
+Repeat the same command with `--apply --dispatch-stopped`. The flag records
+the operator's assertion and does not check running processes. The serializable
 transaction rechecks the evidence under locks, marks the failed local attempt
 terminal, supersedes its previous monitor and appends an order event and item
 audit. It never sends an order. Verify the replacement quantity and unchanged

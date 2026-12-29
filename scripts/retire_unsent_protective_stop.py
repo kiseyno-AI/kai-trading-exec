@@ -10,7 +10,10 @@ from sqlalchemy.orm import Session
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/api"))
 from app.core.config import load_settings
-from app.services.unsent_protective_stop import retire_unsent_protective_stop
+from app.services.unsent_protective_stop import (
+    StopEvidenceError,
+    retire_unsent_protective_stop,
+)
 
 
 def main() -> None:
@@ -38,6 +41,8 @@ def main() -> None:
                 symbol=args.symbol, apply=args.apply,
             )
         print(json.dumps({"eligible": result["eligible"], "applied": result["applied"]}))
+    except StopEvidenceError as exc:
+        parser.exit(1, f"Protective stop verification refused ({exc}).\n")
     except Exception as exc:  # noqa: BLE001 - never print account or database details
         parser.exit(1, f"Protective stop verification failed ({type(exc).__name__}).\n")
 

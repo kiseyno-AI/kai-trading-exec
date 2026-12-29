@@ -8,6 +8,7 @@ from app.models.runtime import (
     ExecutionJob,
     ExecutionPlanItemAudit,
 )
+from app.services import monitoring
 from app.services.unsent_protective_stop import retire_unsent_protective_stop
 from sqlalchemy import select
 from test_broker_auth import build_test_app
@@ -95,7 +96,11 @@ def test_preview_writes_nothing_and_apply_is_caller_owned_and_audited(incident):
     audit = db.scalars(select(ExecutionPlanItemAudit).where(
         ExecutionPlanItemAudit.execution_plan_item_id == order.execution_plan_item_id,
     )).one()
-    assert audit.payload["replacement_item_id"] == replacement.id
+    assert audit.source == "operator" and audit.payload["replacement_item_id"] == replacement.id
+    assert not monitoring._reactivate_retryable_protective_stops(
+        settings=args["settings"], db=db, items=[order.plan_item, replacement], triggered_at=datetime.now(UTC),
+    )
+    assert order.plan_item.status == "superseded" and replacement.status == "stop_sell_monitoring"
     assert len(db.scalars(select(BrokerOrderEvent).where(BrokerOrderEvent.broker_order_pk == order.id)).all()) == 4
     with pytest.raises(ValueError):
         retire_unsent_protective_stop(**args, apply=True)
