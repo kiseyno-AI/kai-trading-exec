@@ -605,8 +605,10 @@ def _due_signal_day_exit(item: ExecutionPlanItem, fills: list[ExecutionFill], no
     )
 
 
-def _quarantined_fill_for_risk(item: ExecutionPlanItem, observed: datetime, evaluated: datetime) -> bool:
-    """A legacy authority fence can preserve an already filled lot for accounting only."""
+def _quarantined_fill_for_risk(
+    item: ExecutionPlanItem, observed: datetime, evaluated: datetime, *, for_exit: bool = False,
+) -> bool:
+    """Prove that the V4 fence preserved protection for a previously filled lot."""
     from sqlalchemy.orm import object_session
 
     from app.services.core_handoff_v4 import _unique_latest_plan_item_audit
@@ -630,6 +632,75 @@ def _quarantined_fill_for_risk(item: ExecutionPlanItem, observed: datetime, eval
         and event.summary.get("protective_exits_preserved") is True
         and isinstance(event.payload, dict) and event.payload.get("manual_review_required") is True
         and event.payload.get("reason_code") == "persisted_v4_contract_not_proven"
+        and (not for_exit or (
+            set(event.summary) == {"prior_status", "protective_exits_preserved"}
+            and set(event.payload) == {"reason_code", "manual_review_required"}
+        ))
+    )
+
+
+def _preserved_krx_price_exit(
+    entry: ExecutionPlanItem, exit_item: ExecutionPlanItem, fill: ExecutionFill,
+) -> bool:
+    """Match a maintained stop/target to its actual entry and original Core price."""
+    risk = exit_item.risk_context
+    if not isinstance(risk, dict):
+        return False
+    context = risk.get("entry_context")
+    family = _strategy_entry_family_identity(entry)
+    if not (
+        entry.plan is not None and entry.plan.source == "kai-trading-core"
+        and entry.plan.market_date is not None and entry.id and entry.execution_plan_id
+        and exit_item.execution_plan_id == entry.execution_plan_id == entry.plan.id
+        and exit_item.side == "sell" and exit_item.intent in {"stop_sell", "target_sell"}
+        and exit_item.symbol == entry.symbol and family is not None
+        and _strategy_entry_family_identity(exit_item) == family
+        and isinstance(context, dict) and risk.get("post_entry_managed") is True
+        and risk.get("exchange") == "KRX"
+        and context.get("execution_plan_item_id") == entry.id
+        and entry.source_plan_item_id and context.get("source_plan_item_id") == entry.source_plan_item_id
+        and entry.decision_run_id
+        and context.get("decision_run_id") == entry.decision_run_id == exit_item.decision_run_id
+        and entry.decision_snapshot_id
+        and context.get("decision_snapshot_id") == entry.decision_snapshot_id == exit_item.decision_snapshot_id
+        and context.get("entry_market_date") == entry.plan.market_date.isoformat()
+        and type(context.get("entry_quantity")) is int and context["entry_quantity"] == fill.quantity
+        and _positive_decimal(context.get("entry_price")) == fill.price
+    ):
+        return False
+    policy = exit_item.quantity_policy
+    if not isinstance(policy, dict):
+        return False
+    if policy.get("kind") == "shares":
+        if type(policy.get("quantity")) is not int or policy["quantity"] != context.get("entry_quantity"):
+            return False
+    elif policy.get("type") != "position_exit_from_entry" or policy.get("linked_entry_item_key") != entry.source_plan_item_id:
+        return False
+    raw = entry.plan.raw_payload
+    rows = raw.get("items") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return False
+    matches = [
+        row for row in rows if isinstance(row, dict) and row.get("intent") == exit_item.intent
+        and isinstance(row.get("quantity_policy"), dict)
+        and row["quantity_policy"].get("linked_entry_item_key") == entry.source_plan_item_id
+    ]
+    if len(matches) != 1:
+        return False
+    row = matches[0]
+    return bool(
+        row.get("side") == "sell" and row.get("symbol") == entry.symbol
+        and row.get("exchange") == "KRX" and row.get("venue") == exit_item.venue == "kis"
+        and row.get("provider") == exit_item.provider == "kis"
+        and row.get("asset_class") == exit_item.asset_class == "stock"
+        and row.get("decision_snapshot_id") == entry.decision_snapshot_id
+        and row.get("decision_agent_name") == exit_item.decision_agent_name == entry.decision_agent_name
+        and row.get("time_in_force") == exit_item.time_in_force
+        and row["quantity_policy"].get("type") == "position_exit_from_entry"
+        and exit_item.trigger_price is not None
+        and _positive_decimal(row.get("trigger_price")) == exit_item.trigger_price
+        and ((row.get("limit_price") is None and exit_item.limit_price is None)
+             or (exit_item.limit_price is not None and _positive_decimal(row.get("limit_price")) == exit_item.limit_price))
     )
 
 
@@ -641,6 +712,7 @@ def _single_reconciled_krx_exit_ledger(
     evaluated_at: datetime,
     latest_flat_boundary: datetime | None,
     risk_evidence_only: bool = False,
+    protective_exit: ExecutionPlanItem | None = None,
 ) -> StrategyFamilyLedgerReplay | None:
     """Prove a single intact lot and KRX order day without inferring fill time."""
     if position is None or len(fills) != 1 or latest_flat_boundary is not None:
@@ -674,8 +746,18 @@ def _single_reconciled_krx_exit_ledger(
         and order.side == item.side == fill.side == "buy"
         and order.status == "filled"
         and (item.status == "filled" or (
-            risk_evidence_only and _quarantined_fill_for_risk(
+            (risk_evidence_only or (
+                protective_exit is not None
+                and protective_exit.status in {
+                    f"{protective_exit.intent}_monitoring",
+                    f"{protective_exit.intent}_triggered_pending_dispatch",
+                    f"{protective_exit.intent}_triggered_blocked",
+                    "broker_order_submission_pending",
+                }
+                and _preserved_krx_price_exit(item, protective_exit, fill)
+            )) and _quarantined_fill_for_risk(
                 item, _normalize_utc_datetime(fill.filled_at), _normalize_utc_datetime(evaluated_at),
+                for_exit=not risk_evidence_only,
             )
         ))
         and item.plan.source == "kai-trading-core"
@@ -13276,6 +13358,7 @@ def _evaluate_automated_family_sell_boundary(
             ledger = _single_reconciled_krx_exit_ledger(
                 fills=all_scoped_raw_fills,
                 position=local_positions[0],
+                protective_exit=plan_item if request_source == AUTOMATED_MONITORING_SOURCE else None,
                 through=ledger_through,
                 evaluated_at=ledger_through,
                 latest_flat_boundary=latest_flat_boundary,

@@ -4167,6 +4167,26 @@ def _evaluate_monitoring_cycle(
                 remaining_quantities_by_symbol=remaining_quantities_by_symbol,
                 remaining_quantities_by_family=remaining_quantities_by_family,
             )
+            exit_quantities = remaining_quantities_by_family
+            exit_prices = entry_prices_by_family
+            if (
+                sell_remaining_quantity is None
+                and action.item.intent in {"stop_sell", "target_sell"}
+                and remaining_quantities_by_symbol.get(symbol, 0) > 0
+                and (symbol, "", None) in remaining_quantities_by_family
+                and (position := positions_by_symbol.get(symbol)) is not None
+            ):
+                # Only the triggered exit can claim a preserved lot. Never publish
+                # this proof to sibling timers, entry creation or maintenance.
+                exit_quantities, exit_prices = _remaining_quantities_by_entry_family(
+                    settings=settings, db=db, positions_by_symbol={symbol: position},
+                    through=triggered_at, rearmed_plan_item_ids=rearmed_protective_stop_item_ids,
+                    protective_exit=action.item,
+                )
+                sell_remaining_quantity = _sell_remaining_quantity(
+                    item=action.item, remaining_quantities_by_symbol=remaining_quantities_by_symbol,
+                    remaining_quantities_by_family=exit_quantities,
+                )
             quantity = _resolve_sell_quantity(
                 item=action.item,
                 remaining_quantity=sell_remaining_quantity,
@@ -4310,8 +4330,8 @@ def _evaluate_monitoring_cycle(
                     remaining_quantities_by_symbol=remaining_quantities_by_symbol,
                     submitted_quantity=quantity,
                     recorded_at=triggered_at,
-                    remaining_quantities_by_family=remaining_quantities_by_family,
-                    entry_prices_by_family=entry_prices_by_family,
+                    remaining_quantities_by_family=exit_quantities,
+                    entry_prices_by_family=exit_prices,
                 )
             else:
                 control_state = ensure_runtime_control_state(settings=settings, db=db)
@@ -10934,6 +10954,7 @@ def _post_entry_family_inventories(
     through: datetime,
     exit_position: ExecutionPosition | None = None,
     risk_evidence_only: bool = False,
+    protective_exit: ExecutionPlanItem | None = None,
 ) -> tuple[list[PostEntryFamilyInventory], bool]:
     """Return fill-proven inventory owned by each exact entry family.
 
@@ -11062,6 +11083,7 @@ def _post_entry_family_inventories(
                     fills=list(raw_fills),
                     position=exit_position,
                     risk_evidence_only=risk_evidence_only,
+                    protective_exit=protective_exit,
                     through=normalized_through,
                     evaluated_at=datetime.now(UTC),
                     latest_flat_boundary=isolation_cursor.latest_boundary_through(
@@ -16687,6 +16709,7 @@ def _remaining_quantities_by_entry_family(
     positions_by_symbol: dict[str, ExecutionPosition],
     through: datetime,
     rearmed_plan_item_ids: set[str],
+    protective_exit: ExecutionPlanItem | None = None,
 ) -> tuple[
     dict[
         tuple[
@@ -16727,6 +16750,7 @@ def _remaining_quantities_by_entry_family(
             db=db,
             symbol=symbol,
             exit_position=position,
+            protective_exit=protective_exit,
             position_quantity=position.quantity,
             through=through,
         )
