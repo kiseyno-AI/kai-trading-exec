@@ -286,7 +286,7 @@ def test_explicit_live_mode_needs_its_own_control_and_current_market_evidence(co
 
     context["settings"] = context["settings"].model_copy(update={"runtime_mode": "live"})
     policy = _write_policy(context["settings"], tmp_path, monkeypatch)
-    _signed(context["settings"], policy)
+    _signed(context["settings"], policy, monkeypatch)
     context["ledger_path"] = policy.with_name(policy.name + ".sqlite")
     _reserve(context)
     db = context["db"]

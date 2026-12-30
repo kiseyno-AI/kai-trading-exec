@@ -1,6 +1,7 @@
 """Synthetic funding policy only. No broker or operating account."""
 
 import json
+import os
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -259,9 +260,10 @@ def test_full_paper_submission_stops_before_adapter_when_configured_policy_is_un
         engine.dispose()
 
 
-def _signed(settings, manifest, **updates):
+def _signed(settings, manifest, monkeypatch, **updates):
     import hmac
     from datetime import UTC
+    from hashlib import sha256
 
     ledger = str(manifest) + ".sqlite"
     proof = {
@@ -277,6 +279,8 @@ def _signed(settings, manifest, **updates):
     }
     encoded = json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
     message = b"kai:four-funding:v1\0" + ledger.encode() + b"\0" + encoded
+    static = json.dumps({k: v for k, v in proof.items() if k != "verified_at"}, sort_keys=True, separators=(",", ":"))
+    monkeypatch.setenv("KAI_EXEC_FOUR_FUNDING_EVIDENCE_SHA256", sha256(static.encode()).hexdigest())
     proof["signature"] = hmac.digest(
         settings.account_drawdown_recovery_scope_secret.encode(), message, "sha256"
     ).hex()
@@ -292,28 +296,28 @@ def _live_book(settings, manifest):
     return FourLedger(str(manifest) + ".sqlite", mode="live", account_scope=recovery_account_fingerprint(settings))
 
 
-def test_no_unsigned_initialization_or_book_creation_without_verification(settings, manifest):
+def test_no_unsigned_initialization_or_book_creation_without_verification(settings, manifest, monkeypatch):
     book = _live_book(settings, manifest)
     with pytest.raises(ValueError):
         book.initialize(5_000_000)
     with pytest.raises(ValueError):
         book.initialize_live(settings)
-    proof = _signed(settings, manifest)
+    proof = _signed(settings, manifest, monkeypatch)
     proof.write_text(proof.read_text().replace("3000001", "9000001"))
     with pytest.raises(ValueError):
         book.initialize_live(settings)
     assert not manifest.with_name(manifest.name + ".sqlite").exists()
 
 
-def test_live_stock_first_then_verified_deposit_once_without_top_up(settings, manifest):
+def test_live_stock_first_then_verified_deposit_once_without_top_up(settings, manifest, monkeypatch):
     book = _live_book(settings, manifest)
-    _signed(settings, manifest)
+    _signed(settings, manifest, monkeypatch)
     book.initialize_live(settings)
     assert book.snapshot("plain")["cash"] == book.snapshot("leveraged")["cash"] == 0
     assert book.snapshot("short")["cash"] == book.snapshot("signal")["cash"] == 1_500_000
     with pytest.raises(ValueError):
         book.reserve("x", "plain", "069500", "buy", 1, 10000)
-    _signed(settings, manifest, additional_deposit_krw=10_000_000, deposit_digest="b" * 64)
+    _signed(settings, manifest, monkeypatch, additional_deposit_krw=10_000_000, deposit_digest="b" * 64)
     book.initialize_live(settings)
     book.reserve("etf", "plain", "069500", "buy", 2, 10_000)
     book.bind("etf", "20270104:KRX:1")
@@ -327,7 +331,7 @@ def test_live_stock_first_then_verified_deposit_once_without_top_up(settings, ma
         {"existing_digest": "c" * 64},
         {"deposit_digest": "d" * 64},
     ):
-        _signed(settings, manifest, **{"additional_deposit_krw": 10_000_000, "deposit_digest": "b" * 64, **changed})
+        _signed(settings, manifest, monkeypatch, **{"additional_deposit_krw": 10_000_000, "deposit_digest": "b" * 64, **changed})
         with pytest.raises(ValueError):
             book.initialize_live(settings)
     assert book.snapshot("short")["cash"] == 1_500_000
@@ -342,13 +346,13 @@ def test_no_io_on_final_cash_path(settings, manifest, monkeypatch):
     assert boundary(settings).gate_name == "legacy_buy_budget_zero"
 
 
-def test_bound_evidence_cannot_bootstrap_another_or_missing_ledger(settings, manifest, tmp_path):
+def test_bound_evidence_cannot_bootstrap_another_or_missing_ledger(settings, manifest, tmp_path, monkeypatch):
     from shutil import copyfile
 
     from app.services.four_ledger import FourLedger
 
     book = _live_book(settings, manifest)
-    _signed(settings, manifest, additional_deposit_krw=10_000_000, deposit_digest="b" * 64)
+    _signed(settings, manifest, monkeypatch, additional_deposit_krw=10_000_000, deposit_digest="b" * 64)
     book.initialize_live(settings)
     path = manifest.with_name(manifest.name + ".sqlite")
     other = tmp_path / "copied.db"
@@ -364,13 +368,79 @@ def test_bound_evidence_cannot_bootstrap_another_or_missing_ledger(settings, man
         book.initialize_live(settings)
 
 
-def test_private_attestation_must_be_reverified_before_enrollment(settings, manifest):
+def test_private_attestation_must_be_reverified_before_enrollment(settings, manifest, monkeypatch):
     from datetime import UTC
 
     book = _live_book(settings, manifest)
-    _signed(settings, manifest, verified_at=(datetime.now(UTC) - timedelta(hours=1)).isoformat())
+    _signed(settings, manifest, monkeypatch, verified_at=(datetime.now(UTC) - timedelta(hours=1)).isoformat())
     with pytest.raises(ValueError):
         book.initialize_live(settings)
-    _signed(settings, manifest)
+    _signed(settings, manifest, monkeypatch)
     book.initialize_live(settings)
     assert book.snapshot("short")["cash"] == 1_500_000
+
+
+def test_signed_evidence_requires_a_deployment_pin_independent_of_the_hmac(settings, manifest, monkeypatch):
+    from datetime import UTC
+
+    book = _live_book(settings, manifest)
+    key = "KAI_EXEC_FOUR_FUNDING_EVIDENCE_SHA256"
+    _signed(settings, manifest, monkeypatch)
+    monkeypatch.delenv(key)
+    with pytest.raises(ValueError):
+        book.initialize_live(settings)
+    _signed(settings, manifest, monkeypatch)
+    pin = os.environ[key]
+    _signed(settings, manifest, monkeypatch, additional_deposit_krw=10_000_000, deposit_digest="b" * 64)
+    monkeypatch.setenv(key, pin)
+    with pytest.raises(ValueError):
+        book.initialize_live(settings)
+    _signed(settings, manifest, monkeypatch, verified_at=(datetime.now(UTC) - timedelta(seconds=1)).isoformat())
+    assert os.environ[key] == pin
+    book.initialize_live(settings)
+    assert book.snapshot("plain")["cash"] == 0
+
+
+def test_future_opening_can_be_verified_without_lifting_the_legacy_gate(settings, manifest):
+    from app.services.four_funding import FundingEvidence, read_four_funding
+
+    before_open = CLOCK - timedelta(days=4)
+
+    def read(**scope):
+        return FundingEvidence(**scope, existing_disposable_krw=3_000_001, existing_digest="a" * 64, verified_at=before_open)
+
+    assert read_four_funding(settings, now=before_open, read_evidence=read).short_krw == 1_500_000
+    assert boundary(settings, now=before_open).gate_name == "legacy_buy_budget_zero"
+
+
+@pytest.mark.parametrize("has_marker", [False, True])
+def test_interrupted_initial_enrollment(settings, manifest, monkeypatch, has_marker):
+    path = manifest.with_name(manifest.name + ".sqlite")
+    path.touch(mode=0o600)
+    book = _live_book(settings, manifest)
+    _signed(settings, manifest, monkeypatch)
+    if has_marker:
+        path.with_name(path.name + ".enrolled").touch(mode=0o600)
+        with pytest.raises(ValueError, match="restore the enrolled ledger"):
+            book.initialize_live(settings)
+    else:
+        book.initialize_live(settings)
+        assert book.snapshot("signal")["cash"] == 1_500_000
+
+
+def test_unattested_prior_live_book_requires_reconciliation_without_reseeding(settings, manifest, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    path = manifest.with_name(manifest.name + ".sqlite")
+    path.touch(mode=0o600)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE funding(id INTEGER, mode TEXT, scope TEXT, stock_capital INTEGER)")
+        db.execute("INSERT INTO funding VALUES(1,'live',?,3000001)", (recovery_account_fingerprint(settings),))
+    before = path.read_bytes()
+    _signed(settings, manifest, monkeypatch)
+    book = _live_book(settings, manifest)
+    with pytest.raises(ValueError, match="live funding evidence required"):
+        book.initialize_live(settings)
+    assert path.read_bytes() == before
+    assert not path.with_name(path.name + ".enrolled").exists()

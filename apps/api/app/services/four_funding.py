@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -140,6 +141,14 @@ def _private_evidence(path: Path, settings: Settings) -> FundingEvidence | None:
     expected = hmac.digest(secret, message, "sha256").hex()
     if not hmac.compare_digest(signature, expected):
         raise ValueError("invalid funding attestation")
+    # The HMAC key is shared with Exec. Bind the static facts separately to
+    # the operator's independently checked process configuration so a newly
+    # signed file alone cannot add funds. Reverification changes only the time.
+    payload.pop("verified_at", None)
+    facts = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    pin = os.environ.get("KAI_EXEC_FOUR_FUNDING_EVIDENCE_SHA256", "")
+    if not hmac.compare_digest(pin, sha256(facts).hexdigest()):
+        raise ValueError("unapproved opening capital")
     return FundingEvidence.model_validate_json(body)
 
 
