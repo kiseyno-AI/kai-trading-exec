@@ -1414,7 +1414,11 @@ Its digest includes all of their IDs, both prices, the action and the filings.
 Review the preview, stop every dispatch writer, and recheck the same digest
 and flags before adding `--apply --dispatch-stopped --expected-digest "$DIGEST"`.
 Omitting `--convert-reviewed-exits` selects retirement with both exits held for
-manual review. The two operations are mutually exclusive and single-use.
+manual review. Manual protection is then required. The two operations are
+mutually exclusive and single-use. The digest pins the reviewed identities
+and price inputs, immutable submission event evidence and fill data.
+Fresh holdings, event history and other evidence are
+rechecked inside the locked transaction because reconciliation can advance.
 
 Conversion supersedes both original monitors and creates two fresh identities
 with one third of each original price. Original Core prices, historical orders,

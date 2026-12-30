@@ -221,3 +221,99 @@ def test_marker_alone_never_authorizes_adjusted_price(case, monkeypatch, fault):
             audit.payload = {**audit.payload, "issue": {}}
     db.flush()
     assert not broker._preserved_krx_price_exit(fill.broker_order.plan_item, stop, fill)
+
+
+@pytest.mark.parametrize("bid", [28800, 35400])
+def test_monitor_requires_new_trusted_quote_after_replacement(case, monkeypatch, bid):
+    from app.api.schemas.execution import MonitoringPriceRequest
+    from app.services import reviewed_krx_ex_rights as rights
+    from app.broker.base import BrokerAccountHolding, BrokerLiveMarketContext
+    from app.services.runtime_controls import ControlCommand, resume_runtime
+    from test_two_track_broker_boundary import _adapter
+
+    args, _, _, _, _ = case
+    db, settings = args["db"], args["settings"]
+    monkeypatch.setattr(rights, "_now", lambda: NOW)
+    rights.recover_unsent_krx_stop(**args, apply=True, convert=True)
+    db.commit()
+    resume_runtime(settings=settings, db=db, command=ControlCommand(actor="test", source="test"))
+    adapter = _adapter(holdings=[BrokerAccountHolding(
+        symbol=ISSUER, quantity=1, sellable_quantity=1, average_price=Decimal(90000),
+    )])
+    from dataclasses import replace
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (NOW + timedelta(seconds=3)).astimezone(tz)
+
+    monkeypatch.setattr(broker, "datetime", Clock)
+    monkeypatch.setattr(monitoring, "datetime", Clock)
+    adapter.account_snapshot = replace(adapter.account_snapshot, observed_at=NOW + timedelta(seconds=3))
+
+    def fresh_bid(access_token, *, symbol, exchange, **kwargs):
+        endpoint = "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn"
+        return BrokerLiveMarketContext(
+            symbol=symbol, exchange=exchange, observed_at=NOW + timedelta(seconds=3),
+            freshness_source="kis_exchange_orderbook_time", bid=Decimal(bid), ask=Decimal(bid + 50),
+            normal_ordering_available=True,
+            payload={"provider": "kis", "endpoint": endpoint, "tr_id": "FHKST01010200",
+                     "field_sources": {"bid": {"endpoint": endpoint, "tr_id": "FHKST01010200", "field": "bidp1"}}},
+        )
+
+    adapter.get_live_market_context = fresh_bid
+
+    def evaluate(price, offset):
+        at = NOW + timedelta(seconds=offset)
+        source = "kis_exchange_orderbook_time"
+        quotes = [] if price is None else [MonitoringPriceRequest(
+            symbol=ISSUER, price=Decimal(price), bid=Decimal(price), observed_at=at,
+            freshness_source=source, provenance={"field_sources": {"bid": {
+                "freshness_source": source, "observed_at": at.isoformat(),
+            }}},
+        )]
+        return monitoring.run_autonomous_monitoring_cycle(
+            settings=settings, db=db, adapter=adapter, prices=quotes,
+            symbols=[ISSUER], now=NOW + timedelta(seconds=3),
+        ).payload
+
+    historical = evaluate(bid, -1)
+    assert historical["triggered_item_count"] == 0
+    assert historical["items"][0]["block_reason"] == "fresh_post_conversion_quote_required"
+    assert evaluate(32150, 1)["triggered_item_count"] == 0
+    assert not adapter.order_calls
+    current = evaluate(bid, 2)
+    assert current["submitted_order_count"] == 1, current["items"]
+    assert evaluate(None, 3)["triggered_item_count"] == 0
+    assert [(call.side, call.quantity) for call in adapter.order_calls] == [("sell", 1)]
+
+
+@pytest.mark.parametrize(("price", "change"), [("31000", "1000"), ("29000", "-1000"), ("30000", "0")])
+def test_signed_change_must_recover_the_published_ex_reference(case, monkeypatch, price, change):
+    from app.services import reviewed_krx_ex_rights as rights
+    args, _, _, pos, _ = case
+    monkeypatch.setattr(rights, "_now", lambda: NOW)
+    row = {**pos.raw_payload["balance"]["output1"][0], "prpr": price, "bfdy_cprs_icdc": change}
+    pos.raw_payload = {**pos.raw_payload, "balance": {"rt_cd": "0", "output1": [row]}}
+    args["db"].commit()
+    assert rights.recover_unsent_krx_stop(**args, convert=True)["eligible"]
+
+
+def test_preview_binds_submission_evidence_but_allows_new_balance(case):
+    from scripts.recover_unsent_krx_stop import resolve_case
+
+    args, _, _, pos, _ = case
+    db = args["db"]
+
+    def digest(convert=True):
+        return resolve_case(db, ISSUER, Decimal(86400), Decimal(106200), convert)[1]
+
+    reviewed = digest()
+    assert reviewed != digest(False)
+    pos.last_reconciled_at = NOW
+    db.commit()
+    assert reviewed == digest()
+    failed = db.get(BrokerOrderEvent, args["failure_event_id"])
+    failed.payload = {**failed.payload, "broker_call_started": True}
+    db.commit()
+    assert digest() != reviewed

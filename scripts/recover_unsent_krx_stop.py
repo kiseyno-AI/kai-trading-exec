@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/api"))
 from app.core.config import load_settings
-from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionPlanItem
+from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill, ExecutionPlanItem
 from app.services.reviewed_krx_ex_rights import ISSUE, recover_unsent_krx_stop
 from app.services.unsent_protective_stop import StopEvidenceError
 
@@ -33,7 +33,31 @@ def resolve_case(db, symbol, expected_stop, expected_target, convert):
     values = dict(symbol=symbol, order_id=order.id, item_id=order.execution_plan_item_id,
                   failure_event_id=failed.id, target_item_id=target.id, expected_stop=expected_stop,
                   expected_target=expected_target, convert=convert)
-    digest = hashlib.sha256(json.dumps([values, ISSUE], sort_keys=True, default=str).encode()).hexdigest()
+    # Bind immutable order and event evidence to the preview. Live holdings
+    # and prices must advance and are independently rechecked under lock.
+    history = db.scalars(select(BrokerOrder).where(
+        BrokerOrder.mode == "live", BrokerOrder.broker_name == "kis", BrokerOrder.symbol == symbol,
+    ).order_by(BrokerOrder.id)).all()
+    ids = [row.id for row in history]
+    events = db.scalars(select(BrokerOrderEvent).where(
+        BrokerOrderEvent.broker_order_pk.in_(ids),
+    ).order_by(BrokerOrderEvent.id)).all()
+    fills = db.scalars(select(ExecutionFill).where(
+        ExecutionFill.broker_order_pk.in_(ids),
+    ).order_by(ExecutionFill.id)).all()
+    evidence = [
+        values, ISSUE, order.plan_item.execution_plan_id,
+        [[i.id, i.source_plan_item_id, i.decision_snapshot_id, i.decision_run_id, i.trigger_price,
+          i.limit_price, i.quantity_policy] for i in (order.plan_item, target)],
+        [[row.id, row.execution_plan_item_id, row.idempotency_key, row.side, row.status, row.quantity,
+          row.broker_order_id, row.submitted_at, row.request_metadata.get("execution_scope")
+          if isinstance(row.request_metadata, dict) else None] for row in history],
+        [[e.id, e.broker_order_pk, e.event_type, e.event_source, e.observed_at, e.normalized_status,
+          e.retryable, e.broker_status, e.error_classification, e.request_payload, e.response_payload, e.payload]
+         for e in events],
+        [[f.id, f.broker_order_pk, f.filled_at, f.quantity, f.price, f.payload] for f in fills],
+    ]
+    digest = hashlib.sha256(json.dumps(evidence, sort_keys=True, default=str).encode()).hexdigest()
     return values, digest
 
 

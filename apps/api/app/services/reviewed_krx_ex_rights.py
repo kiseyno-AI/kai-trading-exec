@@ -1,6 +1,6 @@
 """Offline correction for one reviewed KRX ex-rights incident. No broker access."""
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -184,7 +184,8 @@ def recover_unsent_krx_stop(
         and len(restoration) == 1 and restoration[0].summary.get("reason") == "protective_stop_fresh_reconciliation"
         and restoration[0].payload.get("order_id") == old.id
         and restoration[0].payload.get("replacement_item_id") == item_id
-        and prior[-2].observed_at < retired.observed_at < restoration[0].occurred_at < events[0].observed_at
+        and m._normalize_utc(prior[-2].observed_at) < m._normalize_utc(retired.observed_at)
+        < m._normalize_utc(restoration[0].occurred_at) < m._normalize_utc(events[0].observed_at)
         and m._normalize_utc(prior[-2].observed_at).astimezone(KST).date() == date(2026, 12, 21)
         and m._normalize_utc(current.created_at).astimezone(KST).strftime("%Y%m%d%H%M%S") == "20261230131449"
         and m._normalize_utc(events[-1].observed_at) < m._normalize_utc(pos.last_reconciled_at),
@@ -214,11 +215,13 @@ def recover_unsent_krx_stop(
     holding = _fresh_unreserved_holding(settings=settings, position=pos, stop=stop, now=now)
     quote = events[1].payload
     auth = stop.risk_context.get("protective_stop_reauthorization") or {}
+    quoted_at = m._parse_event_datetime(quote.get("observed_at")) if isinstance(quote, dict) else None
     _require(
         isinstance(quote, dict) and quote.get("provider") == "kis" and quote.get("exchange") == "KRX"
         and quote.get("symbol") == symbol and quote.get("freshness_source") == "kis_exchange_orderbook_time"
         and b._positive_decimal(quote.get("executable_bid")) and Decimal(quote["executable_bid"]) <= expected_stop
-        and m._parse_event_datetime(quote.get("observed_at")).astimezone(KST).date() == EX_DAY
+        and quoted_at is not None and quoted_at.astimezone(KST).date() == EX_DAY
+        and quoted_at <= m._normalize_utc(events[1].observed_at)
         and auth.get("status") == "approved" and auth.get("execution_plan_item_id") == stop.id
         and auth["position"]["position_id"] == pos.id and auth["position"]["quantity"] == auth["request"]["quantity"] == 1
         and stop.risk_context["monitoring_order_authority"]["command"]["idempotency_key"] == current.idempotency_key
@@ -246,6 +249,7 @@ def recover_unsent_krx_stop(
     _require(not (db.dirty or db.new or db.deleted), "preview_not_clean")
     if apply:
         at = _now()
+        _require(at.astimezone(KST).date() == EX_DAY, "outside_reviewed_session")
         _require_fresh_position(settings, pos, at)
         evidence = {"issue": ISSUE, "failure_event_id": failure_event_id, "order_id": order_id,
                     "stop_id": stop.id, "target_id": target.id, "broker_call_started": False}
@@ -274,4 +278,5 @@ def recover_unsent_krx_stop(
                         latest_flat_boundary=None, protective_exit=item,
                     ) is not None, "replacement_lineage_failed",
                 )
+        _require_fresh_position(settings, pos, _now())
     return {"eligible": True, "applied": apply, "converted": apply and convert}
