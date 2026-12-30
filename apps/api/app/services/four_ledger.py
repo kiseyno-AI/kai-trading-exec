@@ -1,0 +1,294 @@
+"""Durable KRW subaccounts. No broker, order submission or trading authority.
+
+One private file belongs to exactly one runtime and opaque account scope. Only
+confirmed fills recorded here own shares. Never import the account's aggregate
+position, which can include legacy holdings and other strategies.
+"""
+
+import json
+import os
+import sqlite3
+import stat
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any
+
+_ETF = {"plain", "leveraged"}
+_STOCK = {"short", "signal"}
+_ACTIVE = {"reserved", "bound", "partial", "unknown"}
+_MAX_INT = 2**63 - 1
+
+_SCHEMA = (
+    """CREATE TABLE funding (
+        id INTEGER PRIMARY KEY CHECK (id=1), mode TEXT NOT NULL,
+        scope TEXT NOT NULL, stock_capital INTEGER NOT NULL
+    )""",
+    """CREATE TABLE intents (
+        key TEXT PRIMARY KEY NOT NULL, strategy TEXT NOT NULL, lot INTEGER NOT NULL,
+        symbol TEXT NOT NULL, side TEXT NOT NULL, quantity INTEGER NOT NULL,
+        limit_price INTEGER NOT NULL, fee_buffer INTEGER NOT NULL, metadata TEXT NOT NULL,
+        broker_id TEXT UNIQUE
+    )""",
+    """CREATE TABLE receipts (
+        id INTEGER PRIMARY KEY, key TEXT NOT NULL REFERENCES intents(key),
+        at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        state TEXT NOT NULL, filled_qty INTEGER NOT NULL, filled_value INTEGER NOT NULL,
+        fees INTEGER NOT NULL
+    )""",
+    "CREATE INDEX by_intent ON receipts(key, id)",
+    """CREATE VIEW latest AS
+        SELECT i.*, r.state, r.filled_qty, r.filled_value, r.fees
+        FROM intents i JOIN receipts r ON r.id=(
+            SELECT max(id) FROM receipts WHERE key=i.key
+        )""",
+)
+
+
+def _amount(value: int, minimum: int = 0) -> int:
+    if type(value) is not int or not minimum <= value <= _MAX_INT:
+        raise ValueError("expected integer KRW or whole shares")
+    return value
+
+
+def _identity(value: str) -> str:
+    if not isinstance(value, str) or not value or value.strip() != value or not value.isprintable():
+        raise ValueError("missing or invalid identity")
+    return value
+
+
+def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
+    if _identity(strategy) not in _ETF | _STOCK or _amount(lot) >= (5 if strategy in _ETF else 1):
+        raise ValueError("invalid strategy or lot")
+    stock_capital = db.execute("SELECT stock_capital FROM funding").fetchone()[0]
+    # Each ETF gets five independent 1M lots. An odd stock won remains unallocated.
+    cash = 1_000_000 if strategy in _ETF else stock_capital // 2
+    reserved = 0
+    holdings: dict[str, int] = {}
+    sales: dict[str, int] = {}
+    for order in db.execute("SELECT * FROM latest WHERE strategy=? AND lot=?", (strategy, lot)):
+        symbol = order["symbol"]
+        sign = 1 if order["side"] == "buy" else -1
+        cash -= sign * order["filled_value"] + order["fees"]
+        holdings[symbol] = holdings.get(symbol, 0) + sign * order["filled_qty"]
+        if order["state"] in _ACTIVE:
+            left = order["quantity"] - order["filled_qty"]
+            if sign == 1:
+                reserved += left * order["limit_price"] + max(0, order["fee_buffer"] - order["fees"])
+            else:
+                sales[symbol] = sales.get(symbol, 0) + left
+    if cash < reserved or any(qty < sales.get(symbol, 0) for symbol, qty in holdings.items()):
+        raise ValueError("unreconciled strategy balance")
+    return {
+        "cash": cash, "reserved": reserved, "available": cash - reserved,
+        "holdings": {s: n for s, n in holdings.items() if n}, "reserved_sales": sales,
+    }
+
+
+class FourLedger:
+    def __init__(self, path: Path | str, *, account_scope: str = "offline", mode: str = "mock"):
+        if _identity(mode) not in {"mock", "paper", "live"} or (mode != "mock" and account_scope == "offline"):
+            raise ValueError("explicit account scope required")
+        self._path = Path(path).absolute()
+        self._scope = _identity(account_scope)
+        self._mode = mode
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False, initial: int | None = None) -> Iterator[sqlite3.Connection]:
+        directory = self._path.parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
+            raise ValueError("private ledger directory required")
+        if initial is not None:
+            try:
+                self._path.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+        info = self._path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise ValueError("private regular ledger file required")
+        with closing(sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            if initial is not None and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                for stmt in _SCHEMA:
+                    db.execute(stmt)
+                db.execute("INSERT INTO funding VALUES (1,?,?,?)", (self._mode, self._scope, initial))
+            seed = db.execute("SELECT * FROM funding WHERE id=1").fetchone()
+            if (not seed or seed["mode"] != self._mode or seed["scope"] != self._scope
+                    or (initial is not None and seed["stock_capital"] != initial)):
+                raise ValueError("ledger funding or account mismatch")
+            yield db
+
+    def initialize(self, stock_capital: int) -> None:
+        """Fund once with externally verified disposable stock capital and 10M ETF capital."""
+        with self._transaction(write=True, initial=_amount(stock_capital)):
+            pass
+
+    def snapshot(self, strategy: str, lot: int = 0) -> dict:
+        with self._transaction() as db:
+            return _book(db, strategy, lot)
+
+    @staticmethod
+    def _decode(row: sqlite3.Row) -> dict:
+        return {**row, "metadata": json.loads(row["metadata"])}
+
+    @classmethod
+    def _find(cls, db: sqlite3.Connection, key: str) -> dict | None:
+        row = db.execute("SELECT * FROM latest WHERE key=?", (_identity(key),)).fetchone()
+        return cls._decode(row) if row else None
+
+    def order(self, key: str) -> dict | None:
+        with self._transaction() as db:
+            return self._find(db, key)
+
+    def orders(self) -> list[dict]:
+        with self._transaction() as db:
+            return [self._decode(row) for row in db.execute(
+                "SELECT l.* FROM intents i JOIN latest l USING(key) ORDER BY i.rowid"
+            )]
+
+    def active(self) -> list[dict]:
+        return [row for row in self.orders() if row["state"] in _ACTIVE]
+
+    @staticmethod
+    def _record(db: sqlite3.Connection, row: dict, state: str) -> dict:
+        db.execute(
+            """INSERT INTO receipts (key,state,filled_qty,filled_value,fees)
+               VALUES (:key,:state,:filled_qty,:filled_value,:fees)""",
+            {**row, "state": state},
+        )
+        return {**row, "state": state}
+
+    def reserve(
+        self, key: str, strategy: str, symbol: str, side: str, quantity: int, limit_price: int, *,
+        lot: int = 0, fee_buffer: int = 0, metadata: dict[str, Any] | None = None,
+    ) -> dict:
+        """Only a newly created reservation may trigger a single broker attempt."""
+        if (side not in ("buy", "sell") or len(_identity(symbol)) != 6 or not symbol.isascii()
+                or not symbol.isalnum() or symbol != symbol.upper()):
+            raise ValueError("invalid side or KRX symbol")
+        funds = {"069500", "114260", "122630"}
+        if ((_identity(strategy) in _ETF) != (symbol in funds) or (strategy == "plain" and symbol == "122630")):
+            raise ValueError("wrong strategy instrument")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("expected metadata object")
+        try:
+            payload = json.dumps(metadata or {}, allow_nan=False, sort_keys=True)
+            decoded = json.loads(payload)
+        except (TypeError, RecursionError) as exc:
+            raise ValueError("invalid order metadata") from exc
+        if decoded != (metadata or {}):
+            raise ValueError("metadata cannot round-trip as JSON")
+        total = _amount(_amount(quantity, 1) * _amount(limit_price, 1) + _amount(fee_buffer))
+        intent = {
+            "key": _identity(key), "strategy": strategy, "lot": _amount(lot), "symbol": symbol,
+            "side": side, "quantity": quantity, "limit_price": limit_price, "fee_buffer": fee_buffer,
+        }
+        with self._transaction(write=True) as db:
+            previous = self._find(db, key)
+            if previous:
+                if (any(previous[k] != v for k, v in intent.items())
+                        or json.dumps(previous["metadata"], sort_keys=True) != payload):
+                    raise ValueError("intent key reused with different terms")
+                return {**previous, "created": False}
+            if db.execute("SELECT 1 FROM latest WHERE state='unknown' LIMIT 1").fetchone():
+                raise ValueError("unconfirmed broker order")
+            funds_state = _book(db, strategy, lot)
+            if side == "buy" and total > funds_state["available"]:
+                raise ValueError("insufficient strategy cash")
+            if (side == "sell" and quantity + funds_state["reserved_sales"].get(symbol, 0)
+                    > funds_state["holdings"].get(symbol, 0)):
+                raise ValueError("insufficient strategy holdings")
+            db.execute(
+                """INSERT INTO intents (key,strategy,lot,symbol,side,quantity,limit_price,fee_buffer,metadata)
+                   VALUES (:key,:strategy,:lot,:symbol,:side,:quantity,:limit_price,:fee_buffer,:metadata)""",
+                {**intent, "metadata": payload},
+            )
+            row = {**intent, "metadata": decoded, "broker_id": None,
+                   "filled_qty": 0, "filled_value": 0, "fees": 0}
+            return {**self._record(db, row, "reserved"), "created": True}
+
+    @classmethod
+    def _require(cls, db: sqlite3.Connection, key: str) -> dict:
+        row = cls._find(db, key)
+        if not row:
+            raise ValueError("unknown intent")
+        return row
+
+    def bind(self, key: str, broker_id: str) -> dict:
+        """Attach a confirmed broker identity including trading session and route."""
+        _identity(broker_id)
+        with self._transaction(write=True) as db:
+            row = self._require(db, key)
+            if row["broker_id"] == broker_id:
+                return row
+            if row["broker_id"] is not None or row["state"] not in {"reserved", "unknown"}:
+                raise ValueError("cannot rebind order")
+            try:
+                db.execute("UPDATE intents SET broker_id=? WHERE key=?", (broker_id, key))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("broker identity already bound") from exc
+            return self._record(db, {**row, "broker_id": broker_id}, "bound")
+
+    def mark_unknown(self, key: str) -> dict:
+        """Keep all reservations in place until independent broker evidence arrives."""
+        with self._transaction(write=True) as db:
+            row = self._require(db, key)
+            if row["state"] not in _ACTIVE:
+                raise ValueError("order already final")
+            return row if row["state"] == "unknown" else self._record(db, row, "unknown")
+
+    def reject(self, key: str) -> dict:
+        """Caller verified the order was never sent. A timeout cannot use this path."""
+        with self._transaction(write=True) as db:
+            row = self._require(db, key)
+            if row["state"] == "rejected":
+                return row
+            if row["state"] != "reserved" or row["broker_id"] is not None:
+                raise ValueError("not a pre-send rejection")
+            return self._record(db, row, "rejected")
+
+    def apply(
+        self, key: str, broker_id: str, *, filled_qty: int, filled_value: int,
+        fees: int = 0, cancelled: bool = False,
+    ) -> dict:
+        """Apply cumulative confirmed shares, gross KRW and charges including tax.
+
+        Confirmed cancellation releases just the remaining order. Never call with
+        estimated fees, an inferred cancellation, or an averaged trade price.
+        """
+        _identity(broker_id)
+        _amount(filled_qty)
+        _amount(filled_value)
+        _amount(fees)
+        if type(cancelled) is not bool or fees > filled_value:
+            raise ValueError("invalid broker totals")
+        with self._transaction(write=True) as db:
+            row = self._require(db, key)
+            if row["broker_id"] != broker_id:
+                raise ValueError("unmatched broker identity")
+            delta = filled_qty - row["filled_qty"]
+            gross = filled_value - row["filled_value"]
+            limit = delta * row["limit_price"]
+            if (delta < 0 or filled_qty > row["quantity"] or gross < delta
+                    or (not delta and gross) or fees < row["fees"]
+                    or (row["side"] == "buy" and gross > limit)
+                    or (row["side"] == "sell" and gross < limit)):
+                raise ValueError("inconsistent cumulative evidence")
+            if filled_qty == row["quantity"]:
+                state = "filled"
+            elif cancelled:
+                state = "cancelled"
+            else:
+                state = "partial" if filled_qty else "bound"
+            updated = {**row, "state": state, "filled_qty": filled_qty, "filled_value": filled_value, "fees": fees}
+            if updated == row:
+                return row
+            if row["state"] not in _ACTIVE:
+                raise ValueError("order already final")
+            self._record(db, updated, state)
+            _book(db, row["strategy"], row["lot"])
+            return updated
