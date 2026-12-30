@@ -304,3 +304,43 @@ def test_a_stock_exit_cannot_take_ownership_from_a_different_strategy(context):
         metadata={"session": "2027-01-04", "expires_at": "2027-01-04T10:08:03+09:00", "parent": "other"},
     )
     assert "stock_exit_parent_mismatch" in four_dispatch_blockers(**{**context, "key": "exit"})
+
+
+def test_unavailable_execution_database_is_a_blocker(context, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    _reserve(context)
+
+    def unavailable(*args, **kwargs):
+        raise OperationalError("unavailable", (), None)
+
+    monkeypatch.setattr(context["db"], "get", unavailable)
+    assert "diagnostics_unavailable" in four_dispatch_blockers(**context)
+
+
+@pytest.mark.parametrize("corruption", ["public_file", "bad_json", "non_object"])
+def test_ledger_corruption_cannot_be_treated_as_approval(context, corruption):
+    import sqlite3
+    from contextlib import closing
+
+    _reserve(context)
+    path = context["ledger_path"]
+    if corruption == "public_file":
+        path.chmod(0o644)
+    else:
+        with closing(sqlite3.connect(path)) as con, con:
+            con.execute("UPDATE intents SET metadata = ?", ("[" if corruption == "bad_json" else "[]",))
+    assert four_dispatch_blockers(**context) == ("ledger_unavailable",)
+
+
+def test_fractional_prices_do_not_round_into_matching_terms(context):
+    from decimal import Decimal
+
+    _reserve(context)
+    item = _persist(context)
+    item.limit_price = Decimal("10000.0001")
+    context["db"].commit()
+    assert "plan_terms_mismatch" in four_dispatch_blockers(**context)
+    item.limit_price = Decimal("10000.0000")
+    context["db"].commit()
+    assert "plan_terms_mismatch" not in four_dispatch_blockers(**context)

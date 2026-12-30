@@ -2,14 +2,17 @@
 
 This module never grants authority, mints a plan, or transitions a reservation.
 The final broker boundary must still validate safety, term freshness, and claim
-the intent atomically. Nothing here is a dispatch token.
+the intent atomically against the server clock. The injected time is for
+inspection only. Nothing here is a dispatch token.
 """
 
 import sqlite3
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy import or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import Settings
@@ -95,7 +98,10 @@ def _plan_gaps(item: ExecutionPlanItem, row: dict, settings: Settings, now: date
         or risk.get("exchange") != "KRX"
         or item.side != row["side"]
         or item.symbol != row["symbol"]
-        or item.limit_price != row["limit_price"]
+        or type(row["limit_price"]) is not int
+        or not isinstance(item.limit_price, Decimal)
+        or not item.limit_price.is_finite()
+        or item.limit_price != Decimal(row["limit_price"])
         or policy.get("kind") not in ("fixed_quantity", "shares")
         or type(policy.get("quantity")) is not int
         or policy["quantity"] != row["quantity"]
@@ -182,6 +188,8 @@ def four_dispatch_blockers(
             account_scope=recovery_account_fingerprint(settings),
         )
         orders = ledger.orders()
+        if any(not isinstance(order["metadata"], dict) for order in orders):
+            return ("ledger_unavailable",)
         row = next((order for order in orders if order["key"] == key), None)
         if not row:
             return ("reservation_missing",)
@@ -209,6 +217,21 @@ def four_dispatch_blockers(
         return ("ledger_unavailable",)
     if not _fresh(row, now):
         reasons.append("reservation_expired")
+    try:
+        reasons.extend(_execution_gaps(settings, db, row, plan_item_id, now))
+    except SQLAlchemyError:
+        reasons.append("diagnostics_unavailable")
+    return tuple(reasons)
+
+
+def _execution_gaps(
+    settings: Settings,
+    db: Session,
+    row: dict,
+    plan_item_id: str | None,
+    now: datetime,
+) -> list[str]:
+    reasons: list[str] = []
     item = (
         db.get(
             ExecutionPlanItem,
@@ -223,7 +246,7 @@ def four_dispatch_blockers(
         reasons.append("authorized_plan_missing")
     else:
         reasons.extend(_plan_gaps(item, row, settings, now))
-    prior = BrokerOrder.idempotency_key == key
+    prior = BrokerOrder.idempotency_key == row["key"]
     if item:
         prior = or_(prior, BrokerOrder.execution_plan_item_id == item.id)
     if db.scalar(select(BrokerOrder.id).where(BrokerOrder.mode == settings.runtime_mode, prior).limit(1)):
@@ -232,6 +255,7 @@ def four_dispatch_blockers(
     if not state or state.mode != settings.runtime_mode:
         reasons.append("runtime_control_unavailable")
     else:
+        # Buy-only market holds must not disable protective sales. The kill switch applies to both.
         hold = (
             market_scoped_automated_buy_submission_block_reason(
                 state,
@@ -249,4 +273,4 @@ def four_dispatch_blockers(
         )
         if hold:
             reasons.append(hold)
-    return tuple(reasons)
+    return reasons
