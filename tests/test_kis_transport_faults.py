@@ -111,7 +111,7 @@ def test_http_error_requires_unambiguous_kis_rejection(monkeypatch, status, payl
 
 
 @pytest.mark.parametrize("stage", [
-    "hashkey", "missing_hash", "order", "bad_http", "conflicting_http", "conflicting_ok", "zero_ack",
+    "hashkey", "missing_hash", "empty_ack", "order", "bad_http", "conflicting_http", "conflicting_ok", "zero_ack",
 ])
 def test_sell_failure_is_unsubmitted_only_before_the_order_boundary(tmp_path, monkeypatch, stage):
     from decimal import Decimal
@@ -141,7 +141,7 @@ def test_sell_failure_is_unsubmitted_only_before_the_order_boundary(tmp_path, mo
 
     def send(request, **kwargs):
         calls.append(request.selector)
-        if stage == "missing_hash":
+        if stage in {"missing_hash", "empty_ack"}:
             return Response(b'{}')
         if request.selector == kis.KIS_HASHKEY_PATH and stage != "hashkey":
             return Response(b'{"HASH":"test"}')
@@ -157,7 +157,17 @@ def test_sell_failure_is_unsubmitted_only_before_the_order_boundary(tmp_path, mo
         raise RemoteDisconnected("private")
 
     monkeypatch.setattr(kis, "urlopen", send)
-    monkeypatch.setattr(sender, "place_order", broker.place_order)
+    legacy = stage in {"hashkey", "missing_hash"}
+
+    def place(token, request):
+        # Historical pre-send failures must remain distinguishable during recovery.
+        # New KRX orders take the adapter path directly and never request a hash.
+        if legacy:
+            broker._issue_hashkey(token, {})
+            pytest.fail("the legacy signer was expected to fail")
+        return broker.place_order(token, request)
+
+    monkeypatch.setattr(sender, "place_order", place)
     app, engine = build_test_app(settings=settings, broker_adapter=sender)
     client = TestClient(app)
     try:
@@ -170,7 +180,7 @@ def test_sell_failure_is_unsubmitted_only_before_the_order_boundary(tmp_path, mo
         }
         response = client.post("/orders", json=command)
         assert response.status_code in {502, 503}, response.text
-        unknown = stage not in {"hashkey", "missing_hash"}
+        unknown = not legacy
         if stage == "missing_hash":
             assert response.json()["order"]["status"] == "failed"
         assert response.json()["manual_reconciliation_required"] is unknown
@@ -181,7 +191,7 @@ def test_sell_failure_is_unsubmitted_only_before_the_order_boundary(tmp_path, mo
         assert event["payload"]["broker_call_started"] is unknown
         assert event["payload"]["broker_rejection_acknowledged"] is False
         client.post("/orders", json=command)
-        assert calls.count(kis.KIS_HASHKEY_PATH) == 1
+        assert calls.count(kis.KIS_HASHKEY_PATH) == int(legacy)
         assert calls.count(kis.KIS_ORDER_CASH_PATH) == int(unknown)
     finally:
         engine.dispose()

@@ -1106,8 +1106,8 @@ monitor skips account and liquidity checks for this buy. A strictly newer
 ask above the stop must satisfy the trigger and all other controls. The final
 orderbook check remains in force if the price changes during preparation.
 
-New domestic KIS stock BUY orders go directly to `order-cash` without
-requesting the optional hashkey or sending its header. Sell, cancellation
+New domestic KIS stock BUY and SELL orders go directly to `order-cash` without
+requesting the optional hashkey or sending its header. Cancellation
 and overseas paths retain their existing configuration. After a retryable
 account or liquidity read failure or a stop violation, the field
 `risk_context.watch_buy_trigger_cross.retry_requires_quote_after`

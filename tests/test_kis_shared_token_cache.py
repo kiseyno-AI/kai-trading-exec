@@ -1388,30 +1388,29 @@ def test_authenticated_post_or_hashkey_401_invalidates_without_replay(
         status_code=422,
         response_metadata={"status_code": 401},
     )
-    responses = (
-        (unauthorized,)
-        if reject_at != "order"
-        else (_response({"HASH": "hash-key"}), unauthorized)
-    )
-    client = QueueHttpClient(*responses)
+    client = QueueHttpClient(unauthorized)
     adapter = KisBrokerAdapter(settings=settings, http_client=client)
 
     with pytest.raises(BrokerAdapterError):
-        adapter.place_order(
-            "post-token",
-            BrokerOrderPlacementRequest(
-                idempotency_key="order-once",
-                symbol="005930",
-                side="buy" if reject_at == "buy_order" else "sell",
-                quantity=1,
-                order_type="limit",
-                limit_price=Decimal("71000"),
-                time_in_force="day",
-                exchange="KRX",
-            ),
-        )
+        if reject_at == "hashkey":
+            # Cancellations and overseas orders retain the configured signing path.
+            adapter._issue_hashkey("post-token", {"ORD_QTY": "1"})
+        else:
+            adapter.place_order(
+                "post-token",
+                BrokerOrderPlacementRequest(
+                    idempotency_key="order-once",
+                    symbol="005930",
+                    side="buy" if reject_at == "buy_order" else "sell",
+                    quantity=1,
+                    order_type="limit",
+                    limit_price=Decimal("71000"),
+                    time_in_force="day",
+                    exchange="KRX",
+                ),
+            )
 
-    expected = {"hashkey": ["hashkey"], "order": ["hashkey", "order-cash"], "buy_order": ["order-cash"]}
+    expected = {"hashkey": ["hashkey"], "order": ["order-cash"], "buy_order": ["order-cash"]}
     assert [str(call["url"]).split("/")[-1] for call in client.calls] == expected[reject_at]
     assert isinstance(store.load_cache_state(), CachedKISTokenRevocation)
 
