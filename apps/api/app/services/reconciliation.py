@@ -167,6 +167,17 @@ def reconcile_broker_order(
     actor: str | None = None,
     operator_reason: str | None = None,
 ) -> dict[str, object]:
+    if isinstance(order.request_metadata, dict) and order.request_metadata.get("trusted_order_origin") == "kai-four-model":
+        return {
+            "status_code": 409,
+            "broker_order_id": order.broker_order_id,
+            "status": order.status,
+            "status_before": order.status,
+            "status_changed": False,
+            "fills_added": 0,
+            "filled_delta": 0,
+            "message": "native KRX orders require account-bound four-book reconciliation",
+        }
     order_status_before = order.status
     event_time = _observation_time()
     fills_added = 0
@@ -2629,6 +2640,7 @@ def _load_stale_nonterminal_orders_for_reconciliation(
         BrokerOrder.mode == settings.runtime_mode,
         BrokerOrder.broker_name == broker_name,
         BrokerOrder.status.in_(_reconcilable_order_statuses()),
+        BrokerOrder.request_metadata["trusted_order_origin"].as_string().is_distinct_from("kai-four-model"),
         observed_at < stale_before,
     ]
     if symbols is not None:
@@ -2881,6 +2893,7 @@ def _load_pending_orders_for_reconciliation(
         BrokerOrder.mode == settings.runtime_mode,
         BrokerOrder.broker_name == broker_name,
         BrokerOrder.status.in_(_reconcilable_order_statuses()),
+        BrokerOrder.request_metadata["trusted_order_origin"].as_string().is_distinct_from("kai-four-model"),
         BrokerOrder.broker_order_id.is_not(None),
     ]
     if symbols is not None:
