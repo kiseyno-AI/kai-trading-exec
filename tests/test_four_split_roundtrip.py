@@ -23,12 +23,40 @@ from app.services.position_identity import (
     execution_scope_payload,
 )
 from sqlalchemy.orm import Session
-from test_four_kis_roundtrip import _etfs, _stocks, _tick
+from test_four_kis_roundtrip import _core, _stocks, _tick
 from test_four_routes import account, database, sign
 from test_kis_local_server import TOKEN, _counts
 
 lab = shared_lab.lab
 pytestmark = shared_lab.pytestmark
+
+
+def _etfs(ledger, window):
+    opening = datetime.fromisoformat("2027-01-04T10:00:01+09:00")
+    stamp = opening if window == "open" else datetime.fromisoformat("2027-01-11T15:20:01+09:00")
+    packet = ledger.etf_inventory(first_session=opening.date(), now=stamp)
+    return _core(
+        "ETF",
+        """
+import json, runpy, sys, tempfile
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from app.krx_archive import dual_handoff
+data, window = json.load(sys.stdin)
+with tempfile.TemporaryDirectory() as folder:
+    path = Path(folder).resolve() / "inventory.json"
+    path.touch(mode=0o600)
+    path.write_text(json.dumps(data))
+    with patch.object(dual_handoff, "now", return_value=datetime.fromisoformat(data["as_of"])):
+        checked, _, stamp = dual_handoff._inventory(path)
+exercise = runpy.run_path("tests/four_etf_lab.py")["exercise"]
+batch = exercise(checked["inventory"], window, half=True)
+assert batch["now"] == stamp.isoformat()
+print(json.dumps(batch))
+""",
+        [packet, window],
+    )
 
 
 def test_split_accounts_use_separate_quotes_approvals_and_fills(lab, tmp_path):
