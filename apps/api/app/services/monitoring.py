@@ -3394,6 +3394,11 @@ def _evaluate_monitoring_cycle(
             continue
 
         price = prices.get(item.symbol)
+        if item.side == "sell":
+            from app.services.reviewed_krx_ex_rights import fresh_after_conversion
+
+            if not fresh_after_conversion(item, price.observed_at if price is not None else None):
+                continue
         observed_price = _observed_price_for_item(price=price, item=item)
         retry_persisted_trigger = (
             allow_persisted_triggered_without_price
