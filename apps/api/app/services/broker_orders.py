@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, DecimalException, ROUND_DOWN, ROUND_HALF_UP
 from hashlib import sha256
 from http.client import IncompleteRead
@@ -880,9 +880,14 @@ def _is_trusted_automated_watch_buy(
         and plan_item is not None
         and command.execution_plan_item_id == plan_item.id
         and is_watch_buy_intent(plan_item.intent)
-        and any(
-            request_source.startswith(prefix)
-            for prefix in ACCOUNT_DRAWDOWN_RECOVERY_AUTOMATED_SOURCE_PREFIXES
+        and (
+            request_source.startswith(ACCOUNT_DRAWDOWN_RECOVERY_AUTOMATED_SOURCE_PREFIXES)
+            or (
+                request_source == "kai-four-model"
+                and plan_item.plan is not None
+                and plan_item.plan.source == request_source
+                and "four_origin" in _json_dict(plan_item.risk_context)
+            )
         )
     )
 
@@ -1297,6 +1302,37 @@ def _acquire_cross_process_order_intent_lock(
     )
 
 
+def _place_at_broker(
+    *, adapter: BrokerAdapter, access_token: str, command: PlaceOrderRequest,
+    routed_command: PlaceOrderRequest, route_decision: RouteDecision | None,
+):
+    """Single broker boundary for durable native and legacy submissions."""
+    return adapter.place_order(
+        access_token,
+        BrokerOrderPlacementRequest(
+            idempotency_key=command.idempotency_key,
+            execution_plan_item_id=routed_command.execution_plan_item_id,
+            symbol=routed_command.symbol,
+            side=routed_command.side,
+            quantity=routed_command.quantity,
+            base_quantity=routed_command.base_quantity,
+            quote_notional=routed_command.quote_notional,
+            quantity_precision=routed_command.quantity_precision,
+            price_precision=routed_command.price_precision,
+            provider=routed_command.provider,
+            venue=routed_command.venue,
+            asset_class=routed_command.asset_class,
+            order_type=routed_command.order_type,
+            time_in_force=routed_command.time_in_force,
+            exchange=routed_command.exchange,
+            limit_price=routed_command.limit_price,
+            order_division=route_decision.ord_dvsn if route_decision is not None else None,
+            route_session=route_decision.session if route_decision is not None else None,
+            route_reason=route_decision.reason if route_decision is not None else None,
+        ),
+    )
+
+
 def place_broker_order(
     *,
     settings: Settings,
@@ -1307,6 +1343,7 @@ def place_broker_order(
     before_success_commit: Callable[[], None] | None = None,
     now: datetime | None = None,
     freshness_reference_at: datetime | None = None,
+    _native=None,
 ) -> PlaceBrokerOrderResult:
     with _serialized_order_intent_scope(
         settings=settings,
@@ -1314,6 +1351,14 @@ def place_broker_order(
         adapter=adapter,
         command=command,
     ):
+        if _native is not None:
+            # Only the private worker supplies this capability. No HTTP field selects it.
+            from app.services.four_gateway import NativeDispatch
+
+            if (type(_native) is not NativeDispatch or request_source != "kai-four-model"
+                    or now is not None or freshness_reference_at is not None or before_success_commit is not None):
+                raise ValueError("invalid_native_dispatch")
+            return _native.submit(settings=settings, db=db, adapter=adapter, command=command)
         return _place_broker_order_serialized(
             settings=settings,
             db=db,
@@ -5053,29 +5098,9 @@ def _place_broker_order_serialized(
             LOGGER.warning("Execution quote evidence unavailable (%s)", type(exc).__name__)
             quote_event_fields = {"execution_quote_evidence": None}
         broker_call_started = True
-        placement = adapter.place_order(
-            session_state.access_token or "",
-            BrokerOrderPlacementRequest(
-                idempotency_key=command.idempotency_key,
-                execution_plan_item_id=routed_command.execution_plan_item_id,
-                symbol=routed_command.symbol,
-                side=routed_command.side,
-                quantity=routed_command.quantity,
-                base_quantity=routed_command.base_quantity,
-                quote_notional=routed_command.quote_notional,
-                quantity_precision=routed_command.quantity_precision,
-                price_precision=routed_command.price_precision,
-                provider=routed_command.provider,
-                venue=routed_command.venue,
-                asset_class=routed_command.asset_class,
-                order_type=routed_command.order_type,
-                time_in_force=routed_command.time_in_force,
-                exchange=routed_command.exchange,
-                limit_price=routed_command.limit_price,
-                order_division=route_decision.ord_dvsn if route_decision is not None else None,
-                route_session=route_decision.session if route_decision is not None else None,
-                route_reason=route_decision.reason if route_decision is not None else None,
-            ),
+        placement = _place_at_broker(
+            adapter=adapter, access_token=session_state.access_token or "", command=command,
+            routed_command=routed_command, route_decision=route_decision,
         )
     except BrokerAdapterError as exc:
         observed_at = exc.observed_at or datetime.now(UTC)
@@ -11750,6 +11775,7 @@ def _evaluate_final_market_regime_boundary(
     adapter: BrokerAdapter | None = None,
     request_source: str = "",
     execution_scope: dict[str, object] | None = None,
+    four_sector_date: date | None = None,
 ) -> tuple[str, str, dict[str, object]] | None:
     """Recheck changing breadth/sector authority at the last no-I/O boundary."""
 
@@ -11786,15 +11812,32 @@ def _evaluate_final_market_regime_boundary(
         plan_item.risk_context,
         plan_item.quantity_policy,
     )
-    context = merge_live_market_regime_context(base_context, cached_live)
+    source_date = plan_item.source_market_date
+    native = (
+        four_sector_date is not None and request_source == "kai-four-model" and adapter is not None
+        and _is_trusted_automated_watch_buy(
+            adapter=adapter, command=command, plan_item=plan_item, request_source=request_source,
+        )
+    )
+    if native:
+        source_date = four_sector_date
     sector_cache_diagnostics: dict[str, object] = {}
     cached_sector = load_cached_live_sector_regime_context(
         settings=settings,
         symbol=command.symbol,
-        source_market_date=plan_item.source_market_date,
+        source_market_date=source_date,
         now=evaluated_at,
         diagnostics=sector_cache_diagnostics,
     )
+    # Native orders carry only the KRX venue. Select their breadth using the
+    # same verified Core projection whose symbol and freshness we require below.
+    sector = cached_sector.get("sector_context")
+    if native and isinstance(sector, dict):
+        base_context.setdefault("market", sector.get("market"))
+        if (sector.get("source_market_date") != str(source_date)
+                or market_regime_target_market(base_context) != sector.get("market")):
+            return ("market_regime_final_evidence_unavailable", "native sector identity conflict", {})
+    context = merge_live_market_regime_context(base_context, cached_live)
     context = merge_live_sector_regime_context(context, cached_sector)
     sector_status = str(
         cached_sector.get("sector_context_status") or "unavailable"
@@ -11835,7 +11878,7 @@ def _evaluate_final_market_regime_boundary(
         account_context = enrich_account_context_with_live_sector_identity(
             settings=settings,
             account_context=market_regime_account_context_from_snapshot(snapshot),
-            source_market_date=plan_item.source_market_date,
+            source_market_date=source_date,
             now=evaluated_at,
             cached_only=True,
         )

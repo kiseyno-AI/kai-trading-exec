@@ -1500,8 +1500,8 @@ because the HMAC key is a shared secret.
 
 `SplitAccounts.prepare` only stages a quarantined plan. The one-shot claim
 helper runs exclusively in mock mode. The generic broker and rejected-order
-retry paths must not submit these orders. Native live submission still
-requires a trusted decision issuer and final automated execution checks.
+retry paths must not submit these orders. The private issuer authenticates
+the decision and checks it again immediately before the KIS cash POST.
 Neither the CLI nor staging grants this permission.
 
 Pass a fresh server-side KIS reconciliation result into
@@ -1520,3 +1520,71 @@ when the positive record has not arrived. The verifier logs bounded denial
 codes only. Settlement assumes Exec's committed records are trusted. It
 rechecks account and economic evidence against KIS, without renewing an
 expired approval or authenticating historical database writes from scratch.
+
+
+### Run the four KRX strategies in Exec
+
+The existing FastAPI lifespan starts one local worker per enrolled account
+when automation and live KIS are both enabled. `KAI_EXEC_FOUR_WORKER_ROOT`
+must be the private parent of `KAI_EXEC_FOUR_FUNDING_MANIFEST`. Keep these
+directories owner-only, all files mode 0600, outside all Git worktrees.
+Missing ETF enrollment leaves stock processing available. There is no HTTP
+order or approval endpoint for these models.
+
+* Keep `approval.key` in the root. Pin its SHA-256 in
+  `KAI_EXEC_FOUR_APPROVAL_KEY_SHA256`. Use distinct random 32-byte keys
+  for it, the account identity, stock reviews, and both model signatures.
+* Each of `stock` and `etf` contains `model.key`, `records/`, `inbox/` and
+  `policy.json`. Pin the exact policy bytes with
+  `KAI_EXEC_FOUR_STOCK_ISSUER_SHA256` or `KAI_EXEC_FOUR_ETF_ISSUER_SHA256`.
+  The stock book remains in the root. ETF needs its own verified
+  `etf/funding.json.sqlite`, ETF-only enrollment and `etf/etf.env`.
+* A policy uses `four_issuer.v1`, mode, account_scope, capital_krw, session,
+  strategies, inbox, model_key_sha256, core_revision and core_api_tree.
+  Set `auto_publish` to boolean true for the feed. Recheck policy and
+  reload its pins before each new entry session. Owned stock exits continue
+  under a prior pinned policy. The issuer rechecks the actual Core source.
+* Stock requires stock_root, review_key_sha256 and `stock/review.key`.
+  Configure `KAI_EXEC_FOUR_CORE_READONLY_DATABASE_URL` and
+  `KAI_EXEC_FOUR_DART_API_KEY` in the private service environment.
+  `stock/reviews.json` must contain same-session, non-held approvals
+  authenticated by a separate reviewer. See `tests/test_four_stock_feed.py`
+  for the signed format. The preserved advisory watch alone confers no
+  authority. Check the latest disclosure, approved caps and executable
+  book between opening plus six and fifteen minutes. Stops, targets and
+  expiries belong to the filled parent. No inference of an amendment is
+  allowed from a missing or malformed disclosure.
+* ETF policy adds targets_root, frozen_path, frozen_sha256 and etf_fee_bps.
+  The Core freeze must use the half-cap contract. Leveraged buys also require
+  an independently pinned leverage_digest in `KAI_EXEC_FOUR_LEVERAGE_SHA256`.
+  Use the [KIS ETF price endpoint](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/etfetn/inquire_price/inquire_price.py)
+  to verify each fund's benchmark and tracking against NAV. KOSPI breadth,
+  benchmark overlap and the fresh KRX order book are checked separately.
+  Missing buy evidence does not cancel protection for owned positions.
+
+The worker polls stock triggers every 15 seconds and ETF windows every
+three seconds. Unchanged ETF inventory has a 15-second poll cooldown.
+An authenticated message is claimed once. The broker journal and ledger
+claim precede the broker request. An aborted pre-send gets its own audit
+event. Unknown outcomes stay reserved for reconciliation. Never replay a
+claimed file. KIS daily totals cannot prove final costs. Reserve unverified
+proceeds and verify exact charges before the next ETF freeze.
+
+Run the loopback lab with the ETF price endpoint and synthetic clock.
+Use the environment above and run `pytest tests/test_four_*.py` serially
+with `KIS_LAB_PORT`, `FOUR_STOCK_ROOT`, `FOUR_ETF_ROOT` and
+`FOUR_CORE_PYTHON` set. Injected time and simulated charges are test-only.
+The round trip does not certify live permissions, latency or order fills.
+
+#### Missing broker acknowledgments
+
+Keep a `manual_review_required` order and the associated unknown reservation
+locked. The generic polling and retry workers must ignore it. An operator
+must check the original account's daily KIS order and fill history, open
+orders and holdings against the journal's KRX date, symbol, side, quantity,
+limit, request time and prior fills. Preserve the raw evidence privately.
+A similar trade, an empty response or a timeout is insufficient to assign
+an order number. Require broker-confirmed attribution and a reviewed,
+audited binding before using the native receipt reconciler. If absence of
+transmission cannot be proved, retain the hold and contact the broker.
+Never resubmit the old envelope or edit the ledger directly.

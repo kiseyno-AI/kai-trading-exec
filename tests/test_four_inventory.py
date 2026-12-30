@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from app.services.four_ledger import FourLedger
 from test_four_funding import _live_book, _signed, manifest, settings
+from test_four_origin import OPEN, etf
 
 FIRST = date(2027, 1, 4)
 NOW = datetime(2027, 1, 5, 0, 0, 1, tzinfo=UTC)
@@ -39,6 +40,36 @@ def test_inventory_keeps_prior_fills_and_current_reservations_private_to_each_lo
             "leveraged": [empty] * 4 + [{**empty, "reserved": 40_010, "available": 959_990}],
         },
     }
+
+
+def test_same_session_provisional_shares_can_exit_but_cannot_fund_a_buy_or_new_freeze(book):
+    entry = etf(book, "plain")
+    number = "20270104:KRX:00007"
+    book.bind(entry["key"], number)
+    book.apply(entry["key"], number, filled_qty=2, filled_value=100_000, fees=None)
+    closing = OPEN.replace(hour=15, minute=20)
+    snapshot = book.etf_inventory(now=closing, first_session=FIRST)["inventory"]
+    lot = snapshot["plain"][0]
+    assert lot["holdings"] == {"069500": 2} and lot["quarantined"]
+    assert lot["available"] == lot["cash"] == lot["reserved"] == 0
+    assert book.snapshot("plain")["cash"] == 900_000
+    assert snapshot["plain"][1]["available"] == snapshot["leveraged"][0]["available"] == 1_000_000
+    with pytest.raises(ValueError, match="insufficient strategy cash"):
+        book.reserve("additional", "plain", "114260", "buy", 1, 10_000)
+    for stamp in (OPEN.replace(hour=8), NOW):
+        with pytest.raises(ValueError):
+            book.etf_inventory(now=stamp, first_session=FIRST)
+    sale = etf(book, "plain", side="sell", window="close", now=closing)
+    book.bind(sale["key"], "20270104:KRX:00008")
+    book.apply(sale["key"], "20270104:KRX:00008", filled_qty=2, filled_value=100_000, fees=None)
+    flat = book.etf_inventory(now=closing, first_session=FIRST)["inventory"]["plain"][0]
+    assert not flat["holdings"] and flat["quarantined"]
+    assert flat["cash"] == flat["reserved"] == 1_000_000 and flat["available"] == 0
+    assert book.snapshot("plain")["cash"] == 900_000
+    book.apply(entry["key"], number, filled_qty=2, filled_value=100_000, fees=8)
+    book.apply(sale["key"], "20270104:KRX:00008", filled_qty=2, filled_value=100_000, fees=12)
+    cleared = book.etf_inventory(now=NOW, first_session=FIRST)["inventory"]["plain"][0]
+    assert cleared["available"] == 999_980 and not cleared["quarantined"]
 
 
 @pytest.mark.parametrize("case", ["unknown", "quarantined", "prior_day", "missing_day"])

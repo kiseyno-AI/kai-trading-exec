@@ -92,6 +92,7 @@ def _book(db: sqlite3.Connection, strategy: str, lot: int, *, session: str | Non
         cash = 1_000_000 if settled else 0
     reserved = 0
     provisional = False
+    withheld_sales = 0
     holdings: dict[str, int] = {}
     sales: dict[str, int] = {}
     for order in db.execute("SELECT * FROM latest WHERE strategy=? AND lot=?", (strategy, lot)):
@@ -100,6 +101,18 @@ def _book(db: sqlite3.Connection, strategy: str, lot: int, *, session: str | Non
         pending = dict(order).get("fees_provisional", False)
         if pending:
             provisional = True
+            if session is not None:
+                meta = json.loads(order["metadata"])
+                window = meta.get("window") if isinstance(meta, dict) else None
+                prefix = session.replace("-", "") + ":KRX:"
+                number = (order["broker_id"] or "").removeprefix(prefix)
+                if (window not in ("open", "close") or meta.get("session") != session
+                        or order["key"] != f"{session}:{window}:{strategy}:{lot}:{symbol}:{order['side']}"
+                        or order["broker_id"] != prefix + number or not number.isascii()
+                        or not number.isdigit() or not number.strip("0") or order["filled_qty"] <= 0):
+                    raise ValueError("unverified provisional ETF inventory")
+                if sign < 0:
+                    withheld_sales += order["filled_value"] - order["fees"]
         if not pending or sign == 1:
             cash -= sign * order["filled_value"] + order["fees"]
         holdings[symbol] = holdings.get(symbol, 0) + sign * order["filled_qty"]
@@ -115,6 +128,15 @@ def _book(db: sqlite3.Connection, strategy: str, lot: int, *, session: str | Non
                 sales[symbol] = sales.get(symbol, 0) + left
     if any(holdings.get(s, 0) < sales.get(s, 0) for s in holdings.keys() | sales.keys()):
         raise ValueError("unreconciled strategy balance")
+    if session is not None:
+        if cash < reserved:
+            raise ValueError("quarantined ETF inventory")
+        if provisional:
+            # Core only prices reductions against already frozen targets here.
+            # A flat lot needs a positive funding balance, all of it locked.
+            if not any(holdings.values()):
+                reserved = cash + withheld_sales
+            cash = reserved
     return {
         "cash": cash, "reserved": reserved, "available": 0 if provisional else max(0, cash - reserved),
         "quarantined": provisional or cash < reserved,
@@ -250,6 +272,11 @@ class FourLedger:
         with self._transaction(write=True) as db:
             self._family(db, family, pin=True)
 
+    def effective_session(self, family: str) -> date | None:
+        """Read a verified enrollment date for scheduling. Never grants permission."""
+        with self._transaction() as db:
+            return self._family(db, family)["effective_session"]
+
     def require_family(self, family: str, *, session: date) -> dict:
         """Verify the pinned account's opening allocation for the requested KRX session."""
         with self._transaction() as db:
@@ -293,7 +320,8 @@ class FourLedger:
             inventory = {
                 lane: [_book(db, lane, lot, session=session) for lot in range(_ETF_LOTS)] for lane in _ETF
             }
-            if any(lot["quarantined"] for lots in inventory.values() for lot in lots):
+            # Never freeze new targets using a restricted cash view.
+            if not is_regular(stamp) and any(lot["quarantined"] for lots in inventory.values() for lot in lots):
                 raise ValueError("quarantined ETF inventory")
         if self._mode == "live":
             end = datetime.now(KST)
