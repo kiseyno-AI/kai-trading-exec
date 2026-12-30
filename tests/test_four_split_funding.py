@@ -60,6 +60,41 @@ def test_older_funding_writer_cannot_unlock_pinned_stock_book(settings, manifest
     assert book.require_family("stock", session=CLOCK.date())["capital_krw"] == 3_000_001
 
 
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("family, lane, symbol, rejected", [
+    ("stock", "short", "005930", "plain"),
+    ("etf", "leveraged", "069500", "signal"),
+])
+def test_older_writer_cannot_insert_or_reassign_cross_family_intents(
+    settings, manifest, monkeypatch, live, family, lane, symbol, rejected
+):
+    path = str(manifest) + ".sqlite"
+    if live:
+        book = _live_book(settings, manifest)
+        if family == "stock":
+            _signed(settings, manifest, monkeypatch)
+            book.initialize_live(settings)
+            book.pin_live_family("stock")
+        else:
+            _signed(settings, manifest, monkeypatch, existing_disposable_krw=0, **DEPOSIT)
+            book.initialize_live(settings, family="etf")
+    else:
+        book = FourLedger(path)
+        book.initialize(3_000_001 if family == "stock" else 0, family=family)
+    book.reserve("entry", lane, symbol, "buy", 1, 10_000)
+    # A v1 writer has no knowledge of the family pin and writes intents directly.
+    with closing(sqlite3.connect(path)) as db, db:
+        with pytest.raises(sqlite3.IntegrityError, match="strategy outside ledger family"):
+            db.execute(
+                """INSERT INTO intents (key,strategy,lot,symbol,side,quantity,limit_price,fee_buffer,metadata)
+                   VALUES ('wrong',?,0,?,'buy',1,10000,0,'{}')""",
+                (rejected, "069500" if family == "stock" else "005930"),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="strategy outside ledger family"):
+            db.execute("UPDATE intents SET strategy=? WHERE key='entry'", (rejected,))
+    assert book.bind("entry", "20270104:KRX:1")["strategy"] == lane
+
+
 def test_mixed_legacy_book_cannot_be_reclassified_or_lose_its_reservations(settings, manifest, monkeypatch):
     book = _live_book(settings, manifest)
     _signed(settings, manifest, monkeypatch, **DEPOSIT)
