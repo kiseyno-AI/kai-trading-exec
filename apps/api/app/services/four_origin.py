@@ -3,6 +3,8 @@
 The reader is a trusted server dependency, not a request parameter. Hashes bind its
 decision to one reservation but never grant authority on their own. The future
 bridge must check the native runtime gates and claim under lock before submission.
+The issuer attests current quote and amendment evidence. Only simulations may use
+a simulated clock. Live checks against wall time even when a clock is supplied.
 """
 
 import json
@@ -96,7 +98,35 @@ def four_inventory_digest(row: dict, rows: list[dict]) -> str | None:
                   if r["side"] == "sell" and r["state"] in {"reserved", "partial", "bound", "unknown"})
     _check(shares >= pending >= row["quantity"] if sell else shares > 0 and not pending,
            "insufficient_inventory")
-    return _digest(settled)
+    return _digest([
+        (four_reservation_digest(r), r["broker_id"], r["filled_qty"], r["filled_value"], r["fees"])
+        for r in settled
+    ])
+
+
+def _deadline(value) -> datetime:
+    _check(isinstance(value, str), "missing_approval_expiry")
+    stamp = datetime.fromisoformat(value)
+    _check(stamp.utcoffset() is not None, "missing_expiry_timezone")
+    return stamp.astimezone(KST)
+
+
+def _stock_exit(row: dict, rows: list[dict], approved_at: datetime) -> None:
+    """Match the original reserve_exit priority at the time of authorization."""
+    parent = next((r for r in rows if r["key"] == row["metadata"]["parent"]), None)
+    if not parent or parent["metadata"]["session"] > row["metadata"]["session"]:
+        raise ValueError("invalid_stock_parent")
+    levels, price = parent["metadata"], row["limit_price"]
+    expected: str | None
+    if price <= levels["stop_price"]:
+        expected = "stop"
+    elif price >= levels["target_price"]:
+        expected = "target"
+    elif approved_at >= _deadline(levels.get("close_exit_at")):
+        expected = "expiry"
+    else:
+        expected = "amendment" if row["strategy"] == "signal" else None
+    _check(row["metadata"]["reason"] == expected, "stock_exit_trigger_mismatch")
 
 
 def _check_terms(row: dict, local: datetime) -> None:
@@ -110,7 +140,7 @@ def _check_terms(row: dict, local: datetime) -> None:
         start = opening if window == "open" else local.replace(hour=15, minute=20, second=0, microsecond=0)
         end = start + timedelta(minutes=1 if window == "open" else 10)
         _check(window in ("open", "close") and start <= local < end
-               and datetime.fromisoformat(meta["expires_at"]) <= end
+               and _deadline(meta.get("expires_at")) <= end
                and key == f"{day}:{window}:{lane}:{row['lot']}:{code}:{side}", "invalid_etf_window")
     elif side == "buy":
         _check(set(meta) == {"session", "expires_at", "stop_price", "target_price", "risk_per_share_krw",
@@ -122,9 +152,8 @@ def _check_terms(row: dict, local: datetime) -> None:
         _check(all(type(meta.get(k)) is int and meta[k] > 0
                    for k in ("stop_price", "target_price", "risk_per_share_krw"))
                and meta["stop_price"] < row["limit_price"] < meta["target_price"], "invalid_stock_levels")
-        end = datetime.fromisoformat(meta["close_exit_at"])
-        _check(end.utcoffset() is not None and end.astimezone(KST).date() > day
-               and end.astimezone(KST).time() == time(15, 19), "invalid_stock_expiry")
+        end = _deadline(meta["close_exit_at"])
+        _check(end.date() > day and end.time() == time(15, 19), "invalid_stock_expiry")
     else:
         _check(set(meta) == {"session", "expires_at", "reason", "parent"}, "unexpected_exit_metadata")
         parent = meta.get("parent", "")
@@ -161,9 +190,8 @@ def build_four_origin(
     session = local.date()
     meta = row["metadata"]
     ttl = timedelta(seconds=3 if strategy in _HORIZONS else 5)
-    _check(isinstance(meta.get("expires_at"), str), "missing_approval_expiry")
     _check(
-        meta.get("session") == str(session) and approval.expires_at == datetime.fromisoformat(meta["expires_at"])
+        meta.get("session") == str(session) and approval.expires_at == _deadline(meta.get("expires_at"))
         and regular_open(session) <= approval.approved_at <= now < approval.expires_at <= approval.approved_at + ttl
         and approval.expires_at.astimezone(KST).date() == session,
         "expired_or_invalid_approval",
@@ -173,6 +201,8 @@ def build_four_origin(
         _check(approval.approved_at <= datetime.now(UTC) < approval.expires_at, "stale_live_approval")
     _check_terms(row, local)
     _check(approval.inventory_digest == four_inventory_digest(row, rows), "inventory_binding_mismatch")
+    if side == "sell" and strategy in _HORIZONS:
+        _stock_exit(row, rows, approval.approved_at)
     if side == "buy":
         _check(not ledger.snapshot(strategy, lot)["quarantined"], "book_quarantined")
     if side == "buy" and strategy not in _HORIZONS:

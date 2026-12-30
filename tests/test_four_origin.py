@@ -306,3 +306,39 @@ def test_prior_approval_cannot_survive_a_new_claim_while_reading(account):
 
     with pytest.raises(ValueError, match="reservation_unavailable"):
         build_four_origin(**{**request, "read_approval": read_once})
+
+
+@pytest.mark.parametrize(("reason", "price"), [("stop", 10300), ("target", 9700), ("expiry", 10300)])
+def test_approval_cannot_substitute_stock_exit_trigger(account, reason, price):
+    from app.services.four_origin import four_inventory_digest
+
+    _, ledger, _ = account
+    parent, receipt = fill(ledger)
+    apply_receipt(ledger, parent, receipt, fees=12)
+    row = ledger.reserve(f"{parent}:exit:0", "short", "005930", "sell", 1, price, metadata={
+        "parent": parent, "session": "2027-01-04", "reason": reason,
+        "expires_at": (NOW + timedelta(seconds=3)).isoformat(),
+    })
+    request = approved(account, row, inventory_digest=four_inventory_digest(row, ledger.orders()))
+    with pytest.raises(ValueError, match="exit_trigger"):
+        build_four_origin(**request)
+
+
+def test_naive_reservation_expiry_cannot_match_even_with_a_fresh_approval(account):
+    _, ledger, _ = account
+    row = ledger.reserve("2027-01-04:open:plain:0:069500:buy", "plain", "069500", "buy", 1, 50000, metadata={
+        "session": "2027-01-04", "window": "open", "expires_at": "2027-01-04T10:00:10",
+    })
+    request = approved(account, row, OPEN, expires_at=OPEN + timedelta(seconds=5), capital_digest="a" * 64)
+    with pytest.raises(ValueError, match="expiry"):
+        build_four_origin(**request)
+
+
+def test_concurrent_reads_produce_one_identity_without_claiming_anything(account):
+    from concurrent.futures import ThreadPoolExecutor
+
+    request = approved(account, entry(account[1]))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first, second = workers.map(lambda _: build_four_origin(**request), range(2))
+    assert first.plan.id == second.plan.id and first.command == second.command
+    assert account[1].order(request["key"])["state"] == "reserved"
