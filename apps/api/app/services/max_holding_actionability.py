@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.core.krx_hours import valid_signal_exit
 from app.models.runtime import ExecutionPlan, ExecutionPlanItem, ExecutionPosition
 from app.services.execution_account_route import (
     classify_kis_account_route,
@@ -52,7 +53,7 @@ def signal_close_exit_at(context: dict) -> datetime | None:
     local = stamp.astimezone(ZoneInfo("Asia/Seoul"))
     if (
         local.date().isoformat() != context.get("close_exit_date")
-        or local.weekday() >= 5 or local.time() not in (time(15, 19), time(16, 19))
+        or not valid_signal_exit(local)
     ):
         return None
     return local

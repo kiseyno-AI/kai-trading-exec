@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.core.krx_hours import closed_day, delayed_open, opening_hours
 from app.services.execution_semantics import (
     KRX_EXCHANGES,
     canonical_execution_asset_class,
@@ -762,7 +763,9 @@ class CoreRuleExecutionPlanItemV4(CoreExecutionPlanItemV4):
         if (
             local_close.date() != self.rule_origin.target_trade_date
             or local_exit.date() != local_close.date()
-            or local_exit.time() <= time(9)
+            or closed_day(local_exit.date())
+            or (delayed_open(local_close.date()) and local_close.time() != time(15, 30))
+            or local_exit.time() <= opening_hours(local_exit.date()).regular
             or self.close_exit_at != session.session_close_at - timedelta(seconds=session.close_buffer_seconds)
         ):
             raise ValueError("rule close_exit_at must equal the authoritative session close minus its buffer")

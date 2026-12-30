@@ -26161,12 +26161,16 @@ def test_unrelated_order_does_not_waive_stale_next_open_expiry() -> None:
     engine.dispose()
 
 
-def test_transient_krx_calendar_failure_retries_then_submits_within_grace(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("legacy_schedule", [False, True])
+def test_next_open_retries_calendar_failure_or_outdated_schedule_before_submitting(
+    monkeypatch: pytest.MonkeyPatch, legacy_schedule: bool,
 ) -> None:
     _use_historical_broker_boundary(monkeypatch)
     first_attempt_at = datetime(2026, 9, 10, 0, 0, 1, tzinfo=UTC)
     retry_at = first_attempt_at + timedelta(seconds=15)
+    if legacy_schedule:
+        first_attempt_at = datetime(2027, 1, 4, 0, 0, tzinfo=UTC)
+        retry_at = first_attempt_at + timedelta(hours=1)
     broker_adapter = StubBrokerAdapter(
         config=BrokerConfig(
             provider="kis",
@@ -26209,7 +26213,7 @@ def test_transient_krx_calendar_failure_retries_then_submits_within_grace(
         json={
             "plan_id": "next-open-calendar-transient-recovery",
             "source": "test-fixture",
-            "market_date": "2026-09-10",
+            "market_date": first_attempt_at.date().isoformat(),
             "items": [
                 {
                     "symbol": "005930",
@@ -26226,6 +26230,11 @@ def test_transient_krx_calendar_failure_retries_then_submits_within_grace(
     item_id = created.json()["persisted_execution_item_ids"][0]
 
     with app.state.db_session_factory() as session:
+        if legacy_schedule:
+            job = session.scalar(select(ExecutionJob).where(ExecutionJob.execution_plan_item_id == item_id))
+            assert job.scheduled_for.replace(tzinfo=UTC) == retry_at
+            job.scheduled_for = first_attempt_at
+            session.commit()
         first = dispatch_due_execution_jobs(
             settings=app.state.settings,
             db=session,
@@ -26237,6 +26246,8 @@ def test_transient_krx_calendar_failure_retries_then_submits_within_grace(
     assert retry_at <= scheduled_retry_at < retry_at + timedelta(seconds=1)
     assert broker_adapter.order_calls == []
 
+    if legacy_schedule:
+        assert broker_adapter.authenticate_calls == 0
     broker_adapter.krx_market_open = True
     with app.state.db_session_factory() as session:
         second = dispatch_due_execution_jobs(

@@ -1,5 +1,5 @@
 """Session-local, unfilled KRX pullback watches. Only Exec may bind an exit pair."""
-from datetime import datetime, time
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, object_session
 
 from app.api.schemas.execution import MonitoringPriceRequest
 from app.core.config import Settings
+from app.core.krx_hours import is_regular, valid_signal_exit
 from app.models.runtime import ExecutionPlanItem, ExecutionPlanItemAudit, new_id
 from app.services import core_quantity
 from app.services.execution_semantics import (
@@ -57,10 +58,10 @@ def _advance_signal(item, price, settings, previous, stop, now):
             or close.get("max_holding_trading_sessions") != 5 or close.get("intent") != "max_holding_close_sell"):
         return None
     exit_at = datetime.fromisoformat(close["close_exit_at"])
-    if (exit_at.utcoffset() is None or exit_at <= now or exit_at.weekday() >= 5
+    if (exit_at.utcoffset() is None or exit_at <= now
             or exit_at.utcoffset() != now.astimezone(core_quantity.KST).utcoffset()
             or (exit_at.date() - item.plan.market_date).days < 4
-            or exit_at.time() not in {time(15, 19), time(16, 19)}):
+            or not valid_signal_exit(exit_at)):
         return None
     received = datetime.fromisoformat(book["received_at"])
     if received > now or received < price.observed_at:
@@ -166,7 +167,7 @@ def review_rebound(
     if (
         at is None or at.utcoffset() is None or price.symbol != item.symbol
         or at.astimezone(core_quantity.KST).date() != local.date() or local.date() != item.plan.market_date
-        or not time(9) <= local.time() < time(15, 30)
+        or not is_regular(local) or not is_regular(at.astimezone(core_quantity.KST))
         or not 0 <= (now - at).total_seconds() <= settings.monitoring_max_quote_age_seconds
         or item.plan.status != "accepted" or persisted_core_plan_contract_ack(item.plan) is None
         or (BAND in ctx and entry_band(item) is None)

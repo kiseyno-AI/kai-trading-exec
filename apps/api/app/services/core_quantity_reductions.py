@@ -5,6 +5,7 @@ from datetime import UTC, timedelta
 from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import selectinload
 
+from app.core.krx_hours import is_regular
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionJob, ExecutionPlan, ExecutionPlanItem
 from app.services.broker_order_state import CAPITAL_RESERVING_ORDER_STATUSES
 from app.services.core_quantity import KST, core_quantity_state, utc_now
@@ -117,7 +118,7 @@ def process_core_quantity_reductions(*, settings, db, adapter, now=None, krx_tra
         item = job.plan_item
         local = now.astimezone(KST)
         is_closed_rule = rule_origin_for_plan_item(item) is not None and '_rule_entry_closed' in (item.risk_context or {})
-        in_session = 9 <= local.hour < 16 and not (local.hour == 15 and local.minute >= 30)
+        in_session = is_regular(local)
         if not is_closed_rule:
             if local.date() != item.plan.market_date or not in_session:
                 continue

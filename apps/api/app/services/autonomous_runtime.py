@@ -23,6 +23,7 @@ from app.api.schemas.execution import MonitoringPriceRequest
 from app.broker.base import BrokerAdapter
 from app.broker.kis import KIS_OVERSEAS_QUOTE_EMPTY_CODE
 from app.core.config import Settings
+from app.core.krx_hours import is_regular, opening_hours
 from app.models.runtime import BrokerOrder
 from app.models.runtime import ExecutionPlan, ExecutionPlanItem, ExecutionPosition
 from app.services.broker_auth import ensure_authenticated_broker_session
@@ -107,17 +108,6 @@ KRX_TIMEZONE = ZoneInfo("Asia/Seoul")
 US_EASTERN_TIMEZONE = ZoneInfo("America/New_York")
 US_EQUITY_EXCHANGES = frozenset(
     {"US", "NAS", "NASD", "NASDAQ", "NYS", "NYSE", "AMS", "AMEX"}
-)
-DOMESTIC_SESSION_BOUNDARIES = (
-    time(8, 0),
-    time(8, 30),
-    time(8, 40),
-    time(8, 50),
-    time(9, 0),
-    time(15, 30),
-    time(15, 40),
-    time(16, 0),
-    time(18, 0),
 )
 KRX_CALENDAR_RETRY_INTERVAL = timedelta(seconds=60)
 DISPATCH_IDLE_DB_RESCAN_INTERVAL = timedelta(seconds=60)
@@ -3796,7 +3786,11 @@ def _next_enabled_domestic_session_start(
             or authoritative_trading_days.get(market_date) is False
         ):
             continue
-        for boundary in DOMESTIC_SESSION_BOUNDARIES:
+        hours = opening_hours(market_date)
+        for boundary in (
+            time(8), hours.preopen_close, hours.preopen_end, hours.auction, hours.regular,
+            time(15, 30), time(15, 40), time(16), time(18),
+        ):
             candidate = datetime.combine(
                 market_date,
                 boundary,
@@ -3807,6 +3801,7 @@ def _next_enabled_domestic_session_start(
             if domestic_session_has_enabled_route(
                 settings=settings,
                 session=domestic_market_session(candidate),
+                nxt_pre_available=hours.nxt_pre,
             ):
                 return candidate.astimezone(UTC)
     # The eight-day search always contains a weekday. If an operator marks
@@ -3831,6 +3826,7 @@ def _is_enabled_domestic_session(
     return domestic_session_has_enabled_route(
         settings=settings,
         session=domestic_market_session(local_now),
+        nxt_pre_available=opening_hours(local_now.date()).nxt_pre,
     )
 
 
@@ -3839,9 +3835,7 @@ def _is_regular_market_session(*, now: datetime, market_timezone: str) -> bool:
         local_now = now.astimezone(ZoneInfo(market_timezone))
     except Exception:
         local_now = now.astimezone(ZoneInfo("Asia/Seoul"))
-    if local_now.weekday() >= 5:
-        return False
-    return time(9, 0) <= local_now.time() <= time(15, 30)
+    return is_regular(local_now, include_close=True)
 
 
 def _load_filled_today_symbols(
@@ -4004,10 +3998,7 @@ def _monitoring_market_sessions(
     observed_at = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
     local_now = observed_at.astimezone(KRX_TIMEZONE)
     if settings is None:
-        domestic_active = bool(
-            local_now.weekday() < 5
-            and time(9, 0) <= local_now.time() <= time(15, 30)
-        )
+        domestic_active = is_regular(local_now, include_close=True)
     else:
         domestic_active = _is_enabled_domestic_session(
             settings=settings,

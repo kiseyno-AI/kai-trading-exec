@@ -40,6 +40,7 @@ from app.broker.base import (
     NormalizedBrokerOrderStatus,
 )
 from app.core.config import Settings
+from app.core.krx_hours import is_regular, regular_open
 from app.broker.kis_request_rate_limit import (
     LEDGER_INTERVAL_NS,
     KISRequestRateLimitError,
@@ -3162,9 +3163,8 @@ def _recent_krx_turnover_window(
 ) -> tuple[Decimal | None, int | None, datetime | None, str | None]:
     """Use actual same-response anchors; never impute an opening or future total."""
     local_end = observed_at.astimezone(KIS_TIMEZONE)
-    session_start = local_end.replace(hour=9, minute=0, second=0, microsecond=0)
-    session_end = local_end.replace(hour=15, minute=30, second=0, microsecond=0)
-    if local_end.date() != reference_at.astimezone(KIS_TIMEZONE).date() or not session_start <= local_end <= session_end:
+    session_start = regular_open(local_end.date())
+    if local_end.date() != reference_at.astimezone(KIS_TIMEZONE).date() or not is_regular(local_end, include_close=True):
         return None, None, None, "outside_regular_session"
     if observed_at > reference_at:
         return None, None, None, "future_endpoint"

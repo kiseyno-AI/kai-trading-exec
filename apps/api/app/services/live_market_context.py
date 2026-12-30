@@ -7,7 +7,7 @@ import logging
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from time import monotonic
 from typing import Any
@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from app.broker.base import BrokerAccountSnapshot
 from app.api.schemas.buy_authority import market_breadth_material_fingerprint
 from app.core.config import Settings
+from app.core.krx_hours import is_regular
 from app.services.krx_watch_market_context import KRX_MARKET_INDEX_CODES, validated_krx_intraday_context
 
 LOGGER = logging.getLogger(__name__)
@@ -63,8 +64,6 @@ _MARKET_BREADTH_LIMIT_BUCKET_SEMANTICS = frozenset(
     }
 )
 _KRX_TIMEZONE = ZoneInfo("Asia/Seoul")
-_KRX_REGULAR_SESSION_OPEN = time(9, 0)
-_KRX_REGULAR_SESSION_CLOSE = time(15, 30)
 _OPTIONAL_MARKET_CONTEXT_MISSING_FIELDS = frozenset(
     {
         "markets.investor_flow",
@@ -1625,11 +1624,7 @@ def _market_observation_is_current(
         return False
     observed_local = observed_at.astimezone(_KRX_TIMEZONE)
     checked_local = checked_at.astimezone(_KRX_TIMEZONE)
-    observed_date = observed_local.date()
-    observed_time = observed_local.time().replace(tzinfo=None)
-    if observed_date != checked_local.date() or observed_date.weekday() >= 5:
-        return False
-    if not _KRX_REGULAR_SESSION_OPEN <= observed_time <= _KRX_REGULAR_SESSION_CLOSE:
+    if observed_local.date() != checked_local.date() or not is_regular(observed_local, include_close=True):
         return False
     age_seconds = (checked_at.astimezone(UTC) - observed_at.astimezone(UTC)).total_seconds()
     return (

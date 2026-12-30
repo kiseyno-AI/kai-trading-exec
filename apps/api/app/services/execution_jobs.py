@@ -16,6 +16,7 @@ from app.broker.base import (
     NormalizedBrokerOrderStatus,
 )
 from app.core.config import Settings
+from app.core.krx_hours import closed_day, delayed_open, regular_open
 from app.models.runtime import (
     BrokerOrder,
     BrokerOrderEvent,
@@ -2110,12 +2111,7 @@ def _next_market_open_utc(
             tzinfo=US_EASTERN_TIMEZONE,
         )
         return local_open.astimezone(UTC)
-    local_open = datetime.combine(
-        market_date,
-        time(hour=9, minute=0),
-        tzinfo=KRX_TIMEZONE,
-    )
-    return local_open.astimezone(UTC)
+    return regular_open(market_date).astimezone(UTC)
 
 
 def _plan_item_exchange(plan_item: ExecutionPlanItem) -> str:
@@ -2277,6 +2273,25 @@ def _guard_initial_next_open_submission(
             )
             return "expired" if expired else "state_changed"
         return None
+    # A persisted job can predate the exchange notice. Recheck all normal
+    # session and order guards at the amended open, without contacting KIS early.
+    if (market_date == local_date and delayed_open(local_date)
+            and expected_open is not None and triggered_at < expected_open):
+        if not _lock_initial_next_open_guard_mutation(db=db, job=job):
+            return "state_changed"
+        set_execution_job_status(
+            db=db,
+            job=job,
+            status="retrying",
+            source="execution_job_dispatch",
+            last_error="krx_regular_open_pending",
+            plan_item_status="next_open_buy_retry_pending",
+            reason="Waiting for the announced KRX regular session opening time",
+            occurred_at=triggered_at,
+        )
+        job.scheduled_for = expected_open
+        db.commit()
+        return "deferred"
     if (
         market_date is None
         or expected_open is None
@@ -2291,7 +2306,7 @@ def _guard_initial_next_open_submission(
             reason="KRX next-open plan is not for the current orderable session",
         )
         return "expired" if expired else "state_changed"
-    if market_date.weekday() >= 5:
+    if closed_day(market_date):
         expired = _expire_initial_next_open_job(
             db=db,
             job=job,
