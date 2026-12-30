@@ -252,3 +252,64 @@ def test_unknown_bound_order_requires_new_fill_or_confirmed_cancellation(book, f
     assert book.apply("a", "day:1", **evidence, cancelled=True) == receipt
     with pytest.raises(ValueError):
         book.apply("a", "day:1", **evidence)
+
+
+def test_unknown_charges_preserve_protection_across_restart_but_do_not_release_cash(book, tmp_path):
+    book.reserve("buy", "short", "005930", "buy", 10, 10000)
+    book.bind("buy", "day:2")
+    purchase = book.apply("buy", "day:2", filled_qty=10, filled_value=100000, fees=None)
+    assert purchase["fees_provisional"]
+    again = FourLedger(tmp_path / "books.sqlite")
+    assert again.snapshot("short")["holdings"] == {"005930": 10}
+    assert again.snapshot("short")["available"] == 0
+    with pytest.raises(ValueError, match="insufficient"):
+        again.reserve("extra", "short", "005930", "buy", 1, 10000)
+    assert again.snapshot("signal")["available"] == 3_500_000
+    again.reserve("sell", "short", "005930", "sell", 10, 11000)
+    again.bind("sell", "day:3")
+    again.apply("sell", "day:3", filled_qty=10, filled_value=110000, fees=None)
+    assert not again.snapshot("short")["holdings"]
+    assert again.snapshot("short")["available"] == 0
+    with pytest.raises(ValueError):
+        again.apply("sell", "day:3", filled_qty=10, filled_value=110001, fees=8)
+    again.apply("sell", "day:3", filled_qty=10, filled_value=110000, fees=8)
+    assert not again.snapshot("short")["available"]
+    again.apply("buy", "day:2", filled_qty=10, filled_value=100000, fees=0)
+    assert again.snapshot("short")["available"] == 3_509_992
+    assert not again.order("buy")["fees_provisional"]
+    with pytest.raises(ValueError):
+        again.apply("sell", "day:3", filled_qty=10, filled_value=110000, fees=7)
+
+
+def test_provisional_partial_cancel_never_forgets_an_existing_charge_or_reopens(book):
+    book.reserve("buy", "signal", "005930", "buy", 10, 10000)
+    book.bind("buy", "day:1")
+    book.apply("buy", "day:1", filled_qty=3, filled_value=30000, fees=11)
+    row = book.apply("buy", "day:1", filled_qty=4, filled_value=40000, fees=None, cancelled=True)
+    assert row["fees_provisional"] and row["fees"] == 11
+    with pytest.raises(ValueError):
+        book.apply("buy", "day:1", filled_qty=5, filled_value=50000, fees=16, cancelled=True)
+    with pytest.raises(ValueError):
+        book.apply("buy", "day:1", filled_qty=4, filled_value=40000, fees=10, cancelled=True)
+    assert book.apply("buy", "day:1", filled_qty=4, filled_value=40000, fees=16, cancelled=True)["state"] == "cancelled"
+    assert book.snapshot("signal")["available"] == 3_459_984
+
+
+def test_old_book_preserves_confirmed_fills_when_cost_tracking_is_added(book, tmp_path):
+    import sqlite3
+
+    from app.services.four_ledger import _LATEST_VIEW
+
+    book.reserve("buy", "short", "005930", "buy", 10, 10000)
+    book.bind("buy", "day:1")
+    book.apply("buy", "day:1", filled_qty=4, filled_value=40000, fees=11)
+    with sqlite3.connect(tmp_path / "books.sqlite") as old:
+        old.execute("DROP VIEW latest")
+        old.execute("ALTER TABLE receipts DROP COLUMN fees_provisional")
+        old.execute(_LATEST_VIEW.replace(", r.fees_provisional", ""))
+    assert not book.order("buy")["fees_provisional"]
+    assert book.snapshot("short")["available"] == 3_399_989
+    row = book.apply("buy", "day:1", filled_qty=10, filled_value=100000)
+    assert row["fees_provisional"] and not book.snapshot("short")["available"]
+    book.apply("buy", "day:1", filled_qty=10, filled_value=100000, fees=20)
+    assert book.snapshot("short")["available"] == 3_399_980
