@@ -91,7 +91,7 @@ def test_cumulative_partial_refunds_and_completed_sales_reinvest_net_in_same_lot
     restored = FourLedger(tmp_path / "books.sqlite")
     assert restored.apply(*args, **totals) == partial
     assert restored.snapshot("leveraged", 3) == {
-        "cash": 619_900, "reserved": 600_300, "available": 19_600,
+        "quarantined": False, "cash": 619_900, "reserved": 600_300, "available": 19_600,
         "holdings": {"122630": 4}, "reserved_sales": {},
     }
     cancelled = restored.apply(*args, **totals, cancelled=True)
@@ -195,3 +195,60 @@ def test_cannot_repurpose_an_order_for_a_changed_exit_and_never_resend_after_rej
     repeat = book.reserve(*args, metadata={"stop": 9_200})
     assert not repeat["created"] and repeat["state"] == "rejected"
     assert book.order("missing") is None
+
+
+def test_fee_overrun_keeps_real_fill_and_only_prevents_new_exposure(book, tmp_path):
+    book.reserve("buy", "plain", "069500", "buy", 10, 100_000)
+    book.bind("buy", "day:1")
+    receipt = book.apply("buy", "day:1", filled_qty=10, filled_value=1_000_000, fees=90)
+    restored = FourLedger(tmp_path / "books.sqlite")
+    assert receipt["state"] == "filled"
+    assert restored.order("buy") == receipt
+    assert not restored.active()
+    state = restored.snapshot("plain")
+    assert state["quarantined"] and state["cash"] == -90 and state["available"] == 0
+    assert state["holdings"] == {"069500": 10}
+    with pytest.raises(ValueError):
+        restored.reserve("more", "plain", "069500", "buy", 1, 10)
+    restored.reserve("elsewhere", "plain", "069500", "buy", 1, 10, lot=1)
+    restored.reserve("sell", "plain", "069500", "sell", 10, 100_000)
+    restored.bind("sell", "day:2")
+    restored.apply("sell", "day:2", filled_qty=10, filled_value=1_000_000, fees=90)
+    assert not restored.snapshot("plain")["quarantined"]
+    assert restored.snapshot("plain")["available"] == 999_820
+
+
+def test_only_explicit_unsent_evidence_can_resolve_unbound_unknown(book, tmp_path):
+    book.reserve("a", "signal", "005930", "buy", 1, 100_000)
+    book.mark_unknown("a")
+    for bad in (None, "", "   "):
+        with pytest.raises(ValueError):
+            book.reject("a", unsent_evidence=bad)
+    assert book.snapshot("signal")["reserved"] == 100_000
+    receipt = book.reject("a", unsent_evidence="audit:verified-no-submission:12")
+    restored = FourLedger(tmp_path / "books.sqlite")
+    assert restored.order("a") == receipt
+    assert receipt["state"] == "rejected"
+    assert receipt["unsent_evidence"] == "audit:verified-no-submission:12"
+    assert not restored.active()
+    assert restored.snapshot("signal")["reserved"] == 0
+    assert not restored.reserve("a", "signal", "005930", "buy", 1, 100_000)["created"]
+
+
+@pytest.mark.parametrize("filled", [0, 1])
+def test_unknown_bound_order_requires_new_fill_or_confirmed_cancellation(book, filled):
+    book.reserve("a", "short", "005930", "buy", 2, 100_000)
+    book.bind("a", "day:1")
+    evidence = {"filled_qty": filled, "filled_value": filled * 100_000}
+    book.apply("a", "day:1", **evidence)
+    book.mark_unknown("a")
+    assert book.apply("a", "day:1", **evidence)["state"] == "unknown"
+    with pytest.raises(ValueError):
+        book.reject("a", unsent_evidence="invalid:already-bound")
+    with pytest.raises(ValueError):
+        book.reserve("b", "short", "005930", "buy", 1, 100_000)
+    receipt = book.apply("a", "day:1", **evidence, cancelled=True)
+    assert receipt["state"] == "cancelled"
+    assert book.apply("a", "day:1", **evidence, cancelled=True) == receipt
+    with pytest.raises(ValueError):
+        book.apply("a", "day:1", **evidence)

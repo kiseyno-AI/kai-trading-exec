@@ -14,7 +14,10 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
-_ETF = {"plain", "leveraged"}
+# Both allocations can hold the ordinary index and the bond ETF. Only the
+# conditional allocation may additionally own the 2x fund.
+_ETF = {"plain": {"069500", "114260"}, "leveraged": {"069500", "114260", "122630"}}
+_FUND_SYMBOLS = set().union(*_ETF.values())
 _STOCK = {"short", "signal"}
 _ACTIVE = {"reserved", "bound", "partial", "unknown"}
 _MAX_INT = 2**63 - 1
@@ -34,11 +37,11 @@ _SCHEMA = (
         id INTEGER PRIMARY KEY, key TEXT NOT NULL REFERENCES intents(key),
         at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
         state TEXT NOT NULL, filled_qty INTEGER NOT NULL, filled_value INTEGER NOT NULL,
-        fees INTEGER NOT NULL
+        fees INTEGER NOT NULL, unsent_evidence TEXT
     )""",
     "CREATE INDEX by_intent ON receipts(key, id)",
     """CREATE VIEW latest AS
-        SELECT i.*, r.state, r.filled_qty, r.filled_value, r.fees
+        SELECT i.*, r.state, r.filled_qty, r.filled_value, r.fees, r.unsent_evidence
         FROM intents i JOIN receipts r ON r.id=(
             SELECT max(id) FROM receipts WHERE key=i.key
         )""",
@@ -58,7 +61,7 @@ def _identity(value: str) -> str:
 
 
 def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
-    if _identity(strategy) not in _ETF | _STOCK or _amount(lot) >= (5 if strategy in _ETF else 1):
+    if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (5 if strategy in _ETF else 1):
         raise ValueError("invalid strategy or lot")
     stock_capital = db.execute("SELECT stock_capital FROM funding").fetchone()[0]
     # Each ETF gets five independent 1M lots. An odd stock won remains unallocated.
@@ -77,10 +80,11 @@ def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
                 reserved += left * order["limit_price"] + max(0, order["fee_buffer"] - order["fees"])
             else:
                 sales[symbol] = sales.get(symbol, 0) + left
-    if cash < reserved or any(qty < sales.get(symbol, 0) for symbol, qty in holdings.items()):
+    if any(qty < sales.get(symbol, 0) for symbol, qty in holdings.items()):
         raise ValueError("unreconciled strategy balance")
     return {
-        "cash": cash, "reserved": reserved, "available": cash - reserved,
+        "cash": cash, "reserved": reserved, "available": max(0, cash - reserved),
+        "quarantined": cash < reserved,
         "holdings": {s: n for s, n in holdings.items() if n}, "reserved_sales": sales,
     }
 
@@ -156,8 +160,8 @@ class FourLedger:
     @staticmethod
     def _record(db: sqlite3.Connection, row: dict, state: str) -> dict:
         db.execute(
-            """INSERT INTO receipts (key,state,filled_qty,filled_value,fees)
-               VALUES (:key,:state,:filled_qty,:filled_value,:fees)""",
+            """INSERT INTO receipts (key,state,filled_qty,filled_value,fees,unsent_evidence)
+               VALUES (:key,:state,:filled_qty,:filled_value,:fees,:unsent_evidence)""",
             {**row, "state": state},
         )
         return {**row, "state": state}
@@ -170,8 +174,9 @@ class FourLedger:
         if (side not in ("buy", "sell") or len(_identity(symbol)) != 6 or not symbol.isascii()
                 or not symbol.isalnum() or symbol != symbol.upper()):
             raise ValueError("invalid side or KRX symbol")
-        funds = {"069500", "114260", "122630"}
-        if ((_identity(strategy) in _ETF) != (symbol in funds) or (strategy == "plain" and symbol == "122630")):
+        if (_identity(strategy) in _ETF and symbol not in _ETF[strategy]) or (
+            strategy in _STOCK and symbol in _FUND_SYMBOLS
+        ):
             raise ValueError("wrong strategy instrument")
         if metadata is not None and not isinstance(metadata, dict):
             raise ValueError("expected metadata object")
@@ -207,7 +212,7 @@ class FourLedger:
                    VALUES (:key,:strategy,:lot,:symbol,:side,:quantity,:limit_price,:fee_buffer,:metadata)""",
                 {**intent, "metadata": payload},
             )
-            row = {**intent, "metadata": decoded, "broker_id": None,
+            row = {**intent, "metadata": decoded, "broker_id": None, "unsent_evidence": None,
                    "filled_qty": 0, "filled_value": 0, "fees": 0}
             return {**self._record(db, row, "reserved"), "created": True}
 
@@ -241,15 +246,22 @@ class FourLedger:
                 raise ValueError("order already final")
             return row if row["state"] == "unknown" else self._record(db, row, "unknown")
 
-    def reject(self, key: str) -> dict:
-        """Caller verified the order was never sent. A timeout cannot use this path."""
+    def reject(self, key: str, *, unsent_evidence: str | None = None) -> dict:
+        """Release a proven pre-send failure. A timeout alone is never sufficient.
+
+        To resolve an unbound unknown the caller must independently establish
+        non-submission and supply its durable audit reference here.
+        """
+        if unsent_evidence is not None:
+            _identity(unsent_evidence)
         with self._transaction(write=True) as db:
             row = self._require(db, key)
             if row["state"] == "rejected":
                 return row
-            if row["state"] != "reserved" or row["broker_id"] is not None:
+            can_resolve = row["state"] == "unknown" and unsent_evidence is not None
+            if (row["state"] != "reserved" and not can_resolve) or row["broker_id"] is not None:
                 raise ValueError("not a pre-send rejection")
-            return self._record(db, row, "rejected")
+            return self._record(db, {**row, "unsent_evidence": unsent_evidence}, "rejected")
 
     def apply(
         self, key: str, broker_id: str, *, filled_qty: int, filled_value: int,
@@ -259,6 +271,8 @@ class FourLedger:
 
         Confirmed cancellation releases just the remaining order. Never call with
         estimated fees, an inferred cancellation, or an averaged trade price.
+        Replays must repeat the cancellation flag. An unchanged share count
+        cannot resolve an uncertain order without confirmed cancellation.
         """
         _identity(broker_id)
         _amount(filled_qty)
@@ -282,6 +296,8 @@ class FourLedger:
                 state = "filled"
             elif cancelled:
                 state = "cancelled"
+            elif row["state"] == "unknown" and not delta:
+                state = "unknown"
             else:
                 state = "partial" if filled_qty else "bound"
             updated = {**row, "state": state, "filled_qty": filled_qty, "filled_value": filled_value, "fees": fees}
@@ -289,6 +305,6 @@ class FourLedger:
                 return row
             if row["state"] not in _ACTIVE:
                 raise ValueError("order already final")
-            self._record(db, updated, state)
-            _book(db, row["strategy"], row["lot"])
-            return updated
+            # Confirmed fills are facts even if charges exhausted the buffer.
+            # New purchases see zero available until the shortfall clears.
+            return self._record(db, updated, state)
