@@ -1398,6 +1398,13 @@ entry risk includes the Core cost buffer. Reconcile using cumulative gross
 KRW and evidenced cumulative charges. Never substitute a displayed rounded
 average. An uncertain broker acknowledgement retains the reservation.
 
+For a confirmed fill without exact cumulative charges, pass `fees=None`.
+The book keeps the proven quantity available for protective sales and marks
+the lot's cash unavailable for new buys. Pending sales contribute no reusable
+cash. Other lots keep their own funds. A later receipt may clear the hold only
+with matching order identity, quantities, gross value and terminal state.
+Use an explicit zero only when the broker confirms zero charges.
+
 At the submission boundary a caller must atomically claim a new reservation
 with claim_submission. A non-winning caller never sends. Read order(key) when
 recovering a missing acknowledgement, even if all quotes have since expired.
