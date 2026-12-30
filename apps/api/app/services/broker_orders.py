@@ -11106,7 +11106,7 @@ def _evaluate_final_automated_buy_cash_boundary(
         from app.services.four_funding import legacy_buy_funding_decision
 
         funding_hold = legacy_buy_funding_decision(
-            settings=settings, now=observed_at, key=command.idempotency_key,
+            now=observed_at, key=command.idempotency_key,
             item_id=command.execution_plan_item_id,
         )
         if funding_hold is not None:

@@ -54,7 +54,10 @@ def _reserve(context, lane="signal", symbol="005930"):
         account_scope=recovery_account_fingerprint(settings),
         mode=settings.runtime_mode,
     )
-    ledger.initialize(2_000_000)
+    if settings.runtime_mode == "live":
+        ledger.initialize_live(settings)
+    else:
+        ledger.initialize(2_000_000)
     ledger.reserve(
         context["key"],
         lane,
@@ -273,8 +276,13 @@ def test_unconfigured_scope_and_naive_clock_do_not_create_a_ledger(context):
     assert not context["ledger_path"].exists()
 
 
-def test_explicit_live_mode_needs_its_own_control_and_current_market_evidence(context):
+def test_explicit_live_mode_needs_its_own_control_and_current_market_evidence(context, monkeypatch, tmp_path):
+    from test_four_funding import _signed, _write_policy
+
     context["settings"] = context["settings"].model_copy(update={"runtime_mode": "live"})
+    policy = _write_policy(context["settings"], tmp_path, monkeypatch)
+    _signed(context["settings"], policy)
+    context["ledger_path"] = policy.with_name(policy.name + ".sqlite")
     _reserve(context)
     db = context["db"]
     assert "runtime_control_unavailable" in four_dispatch_blockers(**context)

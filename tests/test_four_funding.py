@@ -26,6 +26,10 @@ def settings():
 
 @pytest.fixture
 def manifest(settings, tmp_path, monkeypatch):
+    return _write_policy(settings, tmp_path, monkeypatch)
+
+
+def _write_policy(settings, tmp_path, monkeypatch):
     path = tmp_path / "allocation.json"
     path.write_text(
         json.dumps(
@@ -128,13 +132,17 @@ def test_configured_unverifiable_policy_only_fences_automatic_entries(settings, 
         manifest.write_text('{"legacy_krw": 42,' + manifest.read_text()[1:])
     else:
         settings = settings.model_copy(update={"account_drawdown_recovery_scope_secret": None})
-    assert boundary(settings).gate_name == "four_funding_policy_unavailable"
+    from app.services.four_funding import read_four_funding
+
+    with pytest.raises(ValueError):
+        read_four_funding(settings, now=CLOCK)
+    assert boundary(settings).gate_name == "legacy_buy_budget_zero"
     assert boundary(settings, side="sell") is None
     assert boundary(settings, source="post:/orders") is None
 
 
 def test_effective_date_is_kst_and_does_not_expire_the_next_day(settings, manifest):
-    assert boundary(settings, now=CLOCK - timedelta(days=1)).gate_name == "four_funding_policy_unavailable"
+    assert boundary(settings, now=CLOCK - timedelta(days=1)).gate_name == "legacy_buy_budget_zero"
     assert boundary(settings, now=CLOCK + timedelta(days=65)).gate_name == "legacy_buy_budget_zero"
 
 
@@ -176,6 +184,7 @@ def test_previous_disposable_balance_and_settled_new_deposit_are_independent(set
         {"account_scope": "1" * 24},
         {"mode": "paper"},
         {"verified_at": CLOCK + timedelta(seconds=1)},
+        {"verified_at": CLOCK - timedelta(minutes=6)},
         {"verified_at": CLOCK - timedelta(days=1)},
         {"effective_session": (CLOCK - timedelta(days=1)).date()},
         {"existing_disposable_krw": True},
@@ -241,10 +250,127 @@ def test_full_paper_submission_stops_before_adapter_when_configured_policy_is_un
             )
             if configured:
                 assert result.status_code == 409, result.payload
-                assert result.payload["block_reason"] == "four_funding_policy_unavailable"
+                assert result.payload["block_reason"] == "legacy_buy_budget_zero"
                 assert not adapter.order_calls
             else:
                 assert result.status_code == 201, result.payload
                 assert len(adapter.order_calls) == 1
     finally:
         engine.dispose()
+
+
+def _signed(settings, manifest, **updates):
+    import hmac
+    from datetime import UTC
+
+    ledger = str(manifest) + ".sqlite"
+    proof = {
+        "mode": "live",
+        "account_scope": recovery_account_fingerprint(settings),
+        "effective_session": "2027-01-04",
+        "verified_at": datetime.now(UTC).isoformat(),
+        "existing_disposable_krw": 3_000_001,
+        "existing_digest": "a" * 64,
+        "additional_deposit_krw": 0,
+        "deposit_digest": None,
+        **updates,
+    }
+    encoded = json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
+    message = b"kai:four-funding:v1\0" + ledger.encode() + b"\0" + encoded
+    proof["signature"] = hmac.digest(
+        settings.account_drawdown_recovery_scope_secret.encode(), message, "sha256"
+    ).hex()
+    path = manifest.with_name(manifest.name + ".evidence.json")
+    path.write_text(json.dumps(proof))
+    path.chmod(0o600)
+    return path
+
+
+def _live_book(settings, manifest):
+    from app.services.four_ledger import FourLedger
+
+    return FourLedger(str(manifest) + ".sqlite", mode="live", account_scope=recovery_account_fingerprint(settings))
+
+
+def test_no_unsigned_initialization_or_book_creation_without_verification(settings, manifest):
+    book = _live_book(settings, manifest)
+    with pytest.raises(ValueError):
+        book.initialize(5_000_000)
+    with pytest.raises(ValueError):
+        book.initialize_live(settings)
+    proof = _signed(settings, manifest)
+    proof.write_text(proof.read_text().replace("3000001", "9000001"))
+    with pytest.raises(ValueError):
+        book.initialize_live(settings)
+    assert not manifest.with_name(manifest.name + ".sqlite").exists()
+
+
+def test_live_stock_first_then_verified_deposit_once_without_top_up(settings, manifest):
+    book = _live_book(settings, manifest)
+    _signed(settings, manifest)
+    book.initialize_live(settings)
+    assert book.snapshot("plain")["cash"] == book.snapshot("leveraged")["cash"] == 0
+    assert book.snapshot("short")["cash"] == book.snapshot("signal")["cash"] == 1_500_000
+    with pytest.raises(ValueError):
+        book.reserve("x", "plain", "069500", "buy", 1, 10000)
+    _signed(settings, manifest, additional_deposit_krw=10_000_000, deposit_digest="b" * 64)
+    book.initialize_live(settings)
+    book.reserve("etf", "plain", "069500", "buy", 2, 10_000)
+    book.bind("etf", "20270104:KRX:1")
+    book.apply("etf", "20270104:KRX:1", filled_qty=2, filled_value=20_000)
+    restarted = _live_book(settings, manifest)
+    restarted.initialize_live(settings)
+    assert restarted.snapshot("plain")["cash"] == 980_000
+    assert sum(restarted.snapshot("leveraged", lot)["cash"] for lot in range(5)) == 5_000_000
+    for changed in (
+        {"existing_disposable_krw": 13_000_001},
+        {"existing_digest": "c" * 64},
+        {"deposit_digest": "d" * 64},
+    ):
+        _signed(settings, manifest, **{"additional_deposit_krw": 10_000_000, "deposit_digest": "b" * 64, **changed})
+        with pytest.raises(ValueError):
+            book.initialize_live(settings)
+    assert book.snapshot("short")["cash"] == 1_500_000
+    assert book.snapshot("plain")["cash"] == 980_000
+
+
+def test_no_io_on_final_cash_path(settings, manifest, monkeypatch):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("no storage access under the account lock")
+
+    monkeypatch.setattr("app.services.four_funding.os.open", unexpected)
+    assert boundary(settings).gate_name == "legacy_buy_budget_zero"
+
+
+def test_bound_evidence_cannot_bootstrap_another_or_missing_ledger(settings, manifest, tmp_path):
+    from shutil import copyfile
+
+    from app.services.four_ledger import FourLedger
+
+    book = _live_book(settings, manifest)
+    _signed(settings, manifest, additional_deposit_krw=10_000_000, deposit_digest="b" * 64)
+    book.initialize_live(settings)
+    path = manifest.with_name(manifest.name + ".sqlite")
+    other = tmp_path / "copied.db"
+    copyfile(path, other)
+    other.chmod(0o600)
+    duplicate = FourLedger(other, mode="live", account_scope=recovery_account_fingerprint(settings))
+    with pytest.raises(ValueError):
+        duplicate.initialize_live(settings)
+    with pytest.raises(ValueError):
+        duplicate.snapshot("plain")
+    path.unlink()
+    with pytest.raises(ValueError):
+        book.initialize_live(settings)
+
+
+def test_private_attestation_must_be_reverified_before_enrollment(settings, manifest):
+    from datetime import UTC
+
+    book = _live_book(settings, manifest)
+    _signed(settings, manifest, verified_at=(datetime.now(UTC) - timedelta(hours=1)).isoformat())
+    with pytest.raises(ValueError):
+        book.initialize_live(settings)
+    _signed(settings, manifest)
+    book.initialize_live(settings)
+    assert book.snapshot("short")["cash"] == 1_500_000

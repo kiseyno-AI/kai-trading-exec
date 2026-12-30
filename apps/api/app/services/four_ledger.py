@@ -12,10 +12,14 @@ import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.core.krx_hours import KST, is_regular
+
+if TYPE_CHECKING:
+    from app.core.config import Settings
 
 # Both allocations can hold the ordinary index and the bond ETF. Only the
 # conditional allocation may additionally own the 2x fund.
@@ -66,9 +70,12 @@ def _identity(value: str) -> str:
 def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
     if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (5 if strategy in _ETF else 1):
         raise ValueError("invalid strategy or lot")
-    stock_capital = db.execute("SELECT stock_capital FROM funding").fetchone()[0]
-    # Each ETF gets five independent 1M lots. An odd stock won remains unallocated.
-    cash = 1_000_000 if strategy in _ETF else stock_capital // 2
+    mode, stock_capital = db.execute("SELECT mode, stock_capital FROM funding").fetchone()
+    # An odd stock won remains unallocated. Only settled ETF funds back the ten lots.
+    cash = stock_capital // 2
+    if strategy in _ETF:
+        settled = mode != "live" or db.execute("SELECT deposit_digest FROM live_funding WHERE id=1").fetchone()[0]
+        cash = 1_000_000 if settled else 0
     reserved = 0
     holdings: dict[str, int] = {}
     sales: dict[str, int] = {}
@@ -101,11 +108,23 @@ class FourLedger:
         self._mode = mode
 
     @contextmanager
-    def _transaction(self, *, write: bool = False, initial: int | None = None) -> Iterator[sqlite3.Connection]:
+    def _transaction(
+        self, *, write: bool = False, initial: int | None = None, live_settings: "Settings | None" = None,
+    ) -> Iterator[sqlite3.Connection]:
+        evidence = None
+        if live_settings is not None:
+            from app.services.four_funding import live_funding_evidence
+
+            evidence = live_funding_evidence(live_settings, self._path)
+            if self._mode != "live" or self._scope != evidence.account_scope:
+                raise ValueError("funding account mismatch")
+            initial = evidence.existing_disposable_krw
         directory = self._path.parent.lstat()
         if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
             raise ValueError("private ledger directory required")
         if initial is not None:
+            if self._mode == "live" and not evidence:
+                raise ValueError("live funding evidence required")
             try:
                 self._path.touch(mode=0o600, exist_ok=False)
             except FileExistsError:
@@ -123,14 +142,53 @@ class FourLedger:
                 for stmt in _SCHEMA:
                     db.execute(stmt)
                 db.execute("INSERT INTO funding VALUES (1,?,?,?)", (self._mode, self._scope, initial))
+                if evidence:
+                    # A missing ledger must not silently bootstrap a second time.
+                    # An interrupted first enrollment needs explicit recovery.
+                    try:
+                        Path(f"{self._path}.enrolled").touch(mode=0o600, exist_ok=False)
+                    except FileExistsError as exc:
+                        raise ValueError("restore the enrolled ledger before proceeding") from exc
+                    db.execute("""CREATE TABLE live_funding (
+                        id INTEGER PRIMARY KEY CHECK (id=1), effective_session TEXT NOT NULL,
+                        existing_digest TEXT NOT NULL, deposit_digest TEXT, verified_at TEXT NOT NULL,
+                        path_digest BLOB NOT NULL
+                    )""")
+                    db.execute(
+                        "INSERT INTO live_funding VALUES (1,?,?,?,?,?)",
+                        (evidence.effective_session.isoformat(), evidence.existing_digest,
+                         evidence.deposit_digest, evidence.verified_at.isoformat(), sha256(os.fsencode(self._path)).digest()),
+                    )
             seed = db.execute("SELECT * FROM funding WHERE id=1").fetchone()
             if (not seed or seed["mode"] != self._mode or seed["scope"] != self._scope
                     or (initial is not None and seed["stock_capital"] != initial)):
                 raise ValueError("ledger funding or account mismatch")
+            if self._mode == "live":
+                try:
+                    enrolled = db.execute("SELECT * FROM live_funding WHERE id=1").fetchone()
+                except sqlite3.OperationalError as exc:
+                    raise ValueError("live funding evidence required") from exc
+                if not enrolled or enrolled["path_digest"] != sha256(os.fsencode(self._path)).digest():
+                    raise ValueError("live funding evidence required")
+                if evidence:
+                    if (enrolled["effective_session"] != evidence.effective_session.isoformat()
+                            or enrolled["existing_digest"] != evidence.existing_digest
+                            or (enrolled["deposit_digest"] and enrolled["deposit_digest"] != evidence.deposit_digest)):
+                        raise ValueError("live funding identity mismatch")
+                    if evidence.deposit_digest and not enrolled["deposit_digest"]:
+                        db.execute(
+                            "UPDATE live_funding SET deposit_digest=?, verified_at=? WHERE id=1 AND deposit_digest IS NULL",
+                            (evidence.deposit_digest, evidence.verified_at.isoformat()),
+                        )
             yield db
 
+    def initialize_live(self, settings: "Settings") -> None:
+        """Enroll verified stock cash once, and optionally unlock a single separately verified deposit."""
+        with self._transaction(write=True, live_settings=settings):
+            pass
+
     def initialize(self, stock_capital: int) -> None:
-        """Fund once with externally verified disposable stock capital and 10M ETF capital."""
+        """Fund a mock or paper book. Live books must use initialize_live."""
         with self._transaction(write=True, initial=_amount(stock_capital)):
             pass
 
