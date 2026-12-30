@@ -261,3 +261,14 @@ def test_mock_book_cannot_skip_backing_and_reducing_2x_needs_no_pair(ledger):
         _paired(ledger, "122630", "buy", 1, other_bid=10005)
     _hold(ledger, "122630", 10)
     assert ledger.reserve("reduce", "leveraged", "122630", "sell", 10, 9000)["created"]
+
+
+def test_pending_cost_from_receipt_still_allows_protection_after_restart(ledger, tmp_path):
+    key, result = fill(ledger)
+    apply_receipt(ledger, key, result, fees=None)
+    restored = FourLedger(tmp_path / "test.db")
+    assert restored.order(key)["fees_provisional"]
+    assert not restored.snapshot("short")["available"]
+    assert reserve_exit(restored, key, book(9700), now=NOW)["quantity"] == 10
+    apply_receipt(restored, key, result, fees=12)
+    assert restored.snapshot("short")["available"] == 899989

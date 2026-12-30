@@ -243,7 +243,7 @@ def reserve_etf(
     )
 
 
-def apply_receipt(ledger: FourLedger, key: str, result: dict, *, fees: int) -> dict:
+def apply_receipt(ledger: FourLedger, key: str, result: dict, *, fees: int | None) -> dict:
     """Use exact KIS cumulative amount. Never estimate from the rounded average."""
     row = ledger.order(key)
     if row is None:

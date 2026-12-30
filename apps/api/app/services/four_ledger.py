@@ -30,6 +30,12 @@ _ACTIVE = {"reserved", "bound", "partial", "unknown"}
 _ETF_LOTS = 5
 _MAX_INT = 2**63 - 1
 
+_LATEST_VIEW = """CREATE VIEW latest AS
+        SELECT i.*, r.state, r.filled_qty, r.filled_value, r.fees, r.unsent_evidence, r.fees_provisional
+        FROM intents i JOIN receipts r ON r.id=(
+            SELECT max(id) FROM receipts WHERE key=i.key
+        )"""
+
 _SCHEMA = (
     """CREATE TABLE funding (
         id INTEGER PRIMARY KEY CHECK (id=1), mode TEXT NOT NULL,
@@ -45,14 +51,11 @@ _SCHEMA = (
         id INTEGER PRIMARY KEY, key TEXT NOT NULL REFERENCES intents(key),
         at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
         state TEXT NOT NULL, filled_qty INTEGER NOT NULL, filled_value INTEGER NOT NULL,
-        fees INTEGER NOT NULL, unsent_evidence TEXT
+        fees INTEGER NOT NULL, unsent_evidence TEXT,
+        fees_provisional INTEGER NOT NULL DEFAULT 0 CHECK(fees_provisional IN (0,1))
     )""",
     "CREATE INDEX by_intent ON receipts(key, id)",
-    """CREATE VIEW latest AS
-        SELECT i.*, r.state, r.filled_qty, r.filled_value, r.fees, r.unsent_evidence
-        FROM intents i JOIN receipts r ON r.id=(
-            SELECT max(id) FROM receipts WHERE key=i.key
-        )""",
+    _LATEST_VIEW,
 )
 
 
@@ -78,12 +81,17 @@ def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
         settled = mode != "live" or db.execute("SELECT deposit_digest FROM live_funding WHERE id=1").fetchone()[0]
         cash = 1_000_000 if settled else 0
     reserved = 0
+    provisional = False
     holdings: dict[str, int] = {}
     sales: dict[str, int] = {}
     for order in db.execute("SELECT * FROM latest WHERE strategy=? AND lot=?", (strategy, lot)):
         symbol = order["symbol"]
         sign = 1 if order["side"] == "buy" else -1
-        cash -= sign * order["filled_value"] + order["fees"]
+        pending = dict(order).get("fees_provisional", False)
+        if pending:
+            provisional = True
+        if not pending or sign == 1:
+            cash -= sign * order["filled_value"] + order["fees"]
         holdings[symbol] = holdings.get(symbol, 0) + sign * order["filled_qty"]
         if order["state"] in _ACTIVE:
             left = order["quantity"] - order["filled_qty"]
@@ -94,8 +102,8 @@ def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
     if any(holdings.get(s, 0) < sales.get(s, 0) for s in holdings.keys() | sales.keys()):
         raise ValueError("unreconciled strategy balance")
     return {
-        "cash": cash, "reserved": reserved, "available": max(0, cash - reserved),
-        "quarantined": cash < reserved,
+        "cash": cash, "reserved": reserved, "available": 0 if provisional else max(0, cash - reserved),
+        "quarantined": provisional or cash < reserved,
         "holdings": {s: n for s, n in holdings.items() if n}, "reserved_sales": sales,
     }
 
@@ -199,7 +207,8 @@ class FourLedger:
 
     @staticmethod
     def _decode(row: sqlite3.Row) -> dict:
-        return {**row, "metadata": json.loads(row["metadata"])}
+        return {**row, "metadata": json.loads(row["metadata"]),
+                "fees_provisional": bool(dict(row).get("fees_provisional", False))}
 
     @classmethod
     def _find(cls, db: sqlite3.Connection, key: str) -> dict | None:
@@ -221,12 +230,19 @@ class FourLedger:
 
     @staticmethod
     def _record(db: sqlite3.Connection, row: dict, state: str) -> dict:
+        # Upgrade existing rehearsal files only inside their first write transaction.
+        if not any(c[1] == "fees_provisional" for c in db.execute("PRAGMA table_info(receipts)")):
+            db.execute("ALTER TABLE receipts ADD COLUMN fees_provisional INTEGER NOT NULL DEFAULT 0 "
+                       "CHECK(fees_provisional IN (0,1))")
+            db.execute("DROP VIEW latest")
+            db.execute(_LATEST_VIEW)
+        saved = {"fees_provisional": False, **row, "state": state}
         db.execute(
-            """INSERT INTO receipts (key,state,filled_qty,filled_value,fees,unsent_evidence)
-               VALUES (:key,:state,:filled_qty,:filled_value,:fees,:unsent_evidence)""",
-            {**row, "state": state},
+            """INSERT INTO receipts (key,state,filled_qty,filled_value,fees,unsent_evidence,fees_provisional)
+               VALUES (:key,:state,:filled_qty,:filled_value,:fees,:unsent_evidence,:fees_provisional)""",
+            saved,
         )
-        return {**row, "state": state}
+        return saved
 
     def reserve(
         self, key: str, strategy: str, symbol: str, side: str, quantity: int, limit_price: int, *,
@@ -394,10 +410,12 @@ class FourLedger:
 
     def apply(
         self, key: str, broker_id: str, *, filled_qty: int, filled_value: int,
-        fees: int = 0, cancelled: bool = False,
+        fees: int | None = None, cancelled: bool = False,
     ) -> dict:
         """Apply cumulative confirmed shares, gross KRW and charges including tax.
 
+        None means confirmed quantity and gross but charges are not yet proven.
+        The shares remain sellable and cash cannot fund a purchase in this lot.
         Confirmed cancellation releases just the remaining order. Never call with
         estimated fees, an inferred cancellation, or an averaged trade price.
         Replays must repeat the cancellation flag. An unchanged share count
@@ -406,14 +424,18 @@ class FourLedger:
         _identity(broker_id)
         _amount(filled_qty)
         _amount(filled_value)
-        _amount(fees)
-        if type(cancelled) is not bool or fees > filled_value:
+        if fees is not None:
+            _amount(fees)
+        if type(cancelled) is not bool or (fees is not None and fees > filled_value):
             raise ValueError("invalid broker totals")
         with self._transaction(write=True) as db:
             row = self._require(db, key)
             if row["broker_id"] != broker_id:
                 raise ValueError("unmatched broker identity")
             delta = filled_qty - row["filled_qty"]
+            provisional = fees is None and (delta > 0 or row["fees_provisional"])
+            if fees is None:
+                fees = row["fees"]
             gross = filled_value - row["filled_value"]
             limit = delta * row["limit_price"]
             if (delta < 0 or filled_qty > row["quantity"] or gross < delta
@@ -429,10 +451,15 @@ class FourLedger:
                 state = "unknown"
             else:
                 state = "partial" if filled_qty else "bound"
-            updated = {**row, "state": state, "filled_qty": filled_qty, "filled_value": filled_value, "fees": fees}
+            updated = {**row, "state": state, "filled_qty": filled_qty, "filled_value": filled_value,
+                       "fees": fees, "fees_provisional": provisional}
             if updated == row:
                 return row
-            if row["state"] not in _ACTIVE:
+            settlement_only = (
+                row["fees_provisional"] and not provisional and not delta and not gross
+                and state == row["state"] and state in {"filled", "cancelled"}
+            )
+            if row["state"] not in _ACTIVE and not settlement_only:
                 raise ValueError("order already final")
             # Confirmed fills are facts even if charges exhausted the buffer.
             # New purchases see zero available until the shortfall clears.
