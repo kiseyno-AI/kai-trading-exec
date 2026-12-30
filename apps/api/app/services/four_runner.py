@@ -151,7 +151,8 @@ class FourRunner:
                 break
             # KIS daily totals cannot establish exact charges. Revisit terminal
             # records for delayed settlement, without starving actual open orders.
-            if (row["state"] not in {"bound", "partial"} and row["key"] in self._polled
+            if (row["state"] in {"filled", "cancelled", "rejected"} and row["fees_provisional"]
+                    and row["key"] in self._polled
                     and self._polled[row["key"]] > time.monotonic() - 1800):
                 continue
             room -= 1

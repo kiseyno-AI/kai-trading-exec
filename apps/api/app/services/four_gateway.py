@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -18,7 +19,7 @@ from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionPlanItem
 from app.services import broker_orders
 from app.services.execution_account_route import configured_kis_account_reference
 from app.services.four_account import four_account_scope
-from app.services.four_final_checks import check_final_risk
+from app.services.four_final_checks import NativeAccountLoss, check_final_risk
 from app.services.four_issuer import FourIssuer, check_stock_review
 from app.services.four_origin import (
     build_four_origin,
@@ -198,6 +199,19 @@ class FourGateway:
         return reconcile_submission(db=db, settings=settings, ledger_path=route.path, key=key, result=receipt)
 
 
+@contextmanager
+def _submission_transaction(db: Session):
+    # The shared loss writer commits its rejection and then reloads it. An
+    # enclosing Session.begin() context would forbid that follow-up read.
+    db.begin()
+    try:
+        yield
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
 @dataclass(frozen=True, repr=False)
 class NativeDispatch:
     gateway: FourGateway
@@ -237,23 +251,42 @@ class NativeDispatch:
                 settings=settings, db=db, adapter=adapter, command=command, execution_scope=scope,
             )
 
-        with db.begin():
+        def final_check(item, pending=None):
+            try:
+                check_final_risk(
+                    settings=settings, adapter=adapter, command=command, row=row, item=item,
+                    db=db, snapshot=snapshot, quote=quote, ledger=ledger, now=now(),
+                )
+            except NativeAccountLoss as loss:
+                # Keep the account lock through the durable latch and reuse this
+                # claim's pending journal if we have reached the second check.
+                result = broker_orders._persist_account_gate_block(
+                    settings=settings, db=db, adapter=adapter, command=command, original_command=command,
+                    request_source="kai-four-model", plan_item=item, route_decision=None,
+                    decision=loss.decision, existing_order=pending, observed_at=loss.observed_at,
+                    final_boundary_recheck=pending is not None,
+                )
+                if result.status_code == 409 and result.payload.get("duplicate") is False:
+                    ledger.reject(
+                        self.key, unsent_evidence=f"submission_blocked:{pending.id}" if pending is not None else None,
+                    )
+                raise
+
+        with _submission_transaction(db):
             lock_intent()
             item = db.get(ExecutionPlanItem, command.execution_plan_item_id, with_for_update=True, populate_existing=True)
             expected = verify_four_origin(settings=settings, ledger_path=self.route.path, key=self.key,
                                           item=item, now=now(), read_approval=authority.read_approval)
             if command != expected:
                 raise ValueError("order_command_mismatch")
-            evidence = dict(settings=settings, adapter=adapter, command=command, row=row,
-                            db=db, snapshot=snapshot, quote=quote, ledger=ledger)
-            check_final_risk(**evidence, item=item, now=now())
+            final_check(item)
             order_id = record_submission(db=db, settings=settings, command=command, now=now())
             if not ledger.claim_submission(self.key, now=now()):
                 raise ValueError("claim_already_taken")
         # The journal and single-use claim must survive a crash before any transport I/O.
         transport_started = False
         try:
-            with db.begin():
+            with _submission_transaction(db):
                 lock_intent()
                 db.expire_all()
                 order = db.get(BrokerOrder, order_id, with_for_update=True)
@@ -262,7 +295,7 @@ class NativeDispatch:
                 check_submitted_four_origin(settings=settings, row=row, order=order)
 
                 # Keep SQL and account checks outside the broker's short send lease.
-                check_final_risk(**evidence, item=order.plan_item, now=now())
+                final_check(order.plan_item, order)
 
                 def guard(admission):
                     nonlocal transport_started

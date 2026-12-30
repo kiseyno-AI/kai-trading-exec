@@ -14,7 +14,11 @@ from app.core.config import Settings
 from app.core.krx_hours import KST, closed_day, is_regular
 from app.models.runtime import ExecutionPlanItem, RuntimeControlState
 from app.services import broker_orders
-from app.services.account_drawdown_recovery import account_snapshot_freshness_failure
+from app.services.account_drawdown_gate import AccountDrawdownDecision
+from app.services.account_drawdown_recovery import (
+    RECOVERABLE_LOSS_GATE_NAMES,
+    account_snapshot_freshness_failure,
+)
 from app.services.execution_account_route import (
     configured_kis_account_reference,
     validate_kis_account_route,
@@ -182,6 +186,15 @@ def _check_account(settings, adapter, item, command, row, snapshot, now):
     return execution_scope_payload(identity=identity, venue="KRX", asset_class="stock")
 
 
+class NativeAccountLoss(ValueError):
+    """A verified loss requires durable account recovery before the transaction ends."""
+
+    def __init__(self, decision: AccountDrawdownDecision, observed_at: datetime):
+        super().__init__(decision.gate_name)
+        self.decision = decision
+        self.observed_at = observed_at
+
+
 def _check_buy(db, settings, adapter, item, row, command, now, snapshot, scope, exclude, quote=None, ledger=None):
     for metric in (snapshot.available_cash, snapshot.buying_power, snapshot.total_asset_value,
                    snapshot.previous_total_asset_value, snapshot.unrealized_pnl, snapshot.asset_change_amount):
@@ -197,6 +210,8 @@ def _check_buy(db, settings, adapter, item, row, command, now, snapshot, scope, 
     evidence = dict(**route, settings=settings, snapshot=snapshot, snapshot_error=None, observed_at=now)
     loss = broker_orders._evaluate_final_account_drawdown_boundary(**evidence)
     if loss and not loss.allowed:
+        if loss.gate_name in RECOVERABLE_LOSS_GATE_NAMES:
+            raise NativeAccountLoss(loss, now)
         raise ValueError(loss.gate_name or "account_drawdown")
     checks = dict(**evidence, db=db, execution_scope=scope, exclude_order_id=exclude, operation_reference_at=now)
     opposite = broker_orders._automated_kis_opposite_order_boundary_failure(**checks, retry_lineage_proof=None)

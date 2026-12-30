@@ -300,3 +300,18 @@ def test_terminal_provisional_costs_do_not_poll_for_missing_fees_every_tick(runn
     monkeypatch.setattr("time.monotonic", lambda: 120.0)
     assert runner.tick()["reconciled"] == 0
     assert ledger.order("terminal")["fees_provisional"]
+
+
+def test_unknown_submission_stays_on_active_cadence_after_transient_broker_failure(runner, monkeypatch):
+    ledger = runner.gateway.routes.stock.ledger
+    ledger.reserve("ack", "short", "005930", "buy", 1, 10_000)
+    ledger.mark_unknown("ack")
+    runner.gateway.reconcile.side_effect = [TimeoutError(), {"state": "bound"}]
+    monkeypatch.setattr("time.monotonic", lambda: 100.0)
+    assert runner.tick()["failed"] == 1
+    monkeypatch.setattr("time.monotonic", lambda: 114.9)
+    assert runner.tick()["reconciled"] == 0
+    monkeypatch.setattr("time.monotonic", lambda: 115.0)
+    assert runner.tick()["reconciled"] == 1
+    assert runner.gateway.reconcile.call_count == 2
+    runner.gateway.execute.assert_not_called()
