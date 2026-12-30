@@ -347,3 +347,18 @@ For these new positions Core supplies a five-session deadline, including
 entry day, 11 minutes before the scheduled KRX close. The time exit coexists
 with the protective siblings. A live order still requires valid market and
 account evidence. Retain this exit-aware runtime while positions remain open.
+
+### Preserving existing account identity for the four books
+
+A live KIS installation using an existing position alias can opt into
+`KAI_EXEC_FOUR_ACCOUNT_KEY_PATH` for the four books only. Use an absolute path
+to a private regular file containing 32 random bytes, with owner-only permissions
+on the file and parent directory. Provision it once outside the repository.
+The binding covers the account, product, original alias scope and runtime mode.
+Store the resulting opaque binding in the manifest and the verified funding
+facts. Keep the deployment pin independent of the attestation.
+
+Do not rotate the recovery secret or change position identity to enroll a book.
+A site already using a stable recovery key must keep the existing binding and
+omit the separate file setting. A missing, ambiguous or changed key cannot
+approve the prior book. Preserve the original file securely for recovery.

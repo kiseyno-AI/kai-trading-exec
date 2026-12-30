@@ -51,6 +51,7 @@ def submitted(db, simulation, side="buy"):
         row = reserve_exit(ledger, key, book(9700), now=NOW)
     else:
         row = entry(ledger)
+    assert row is not None
     approval = test_four_origin.approved(simulation, row, inventory_digest=four_inventory_digest(row, ledger.orders()))
     origin = build_four_origin(**approval)
     command = origin.command
@@ -81,9 +82,7 @@ def submitted(db, simulation, side="buy"):
         clock.now.return_value = NOW.astimezone(UTC)
         config.return_value.api_base_url = "https://offline.invalid"
         result = adapter.reconcile_order("offline", "00007", expected_symbol=row["symbol"], submitted_at=NOW)
-    # Older rehearsal fixtures predate the per-receipt flag introduced by #392.
-    bound = {"fees_provisional": False, **ledger.order(row["key"])}
-    return {"db": db, "settings": settings, "row": bound, "result": result}
+    return {"db": db, "settings": settings, "row": ledger.order(row["key"]), "result": result}
 
 
 def import_costs(args, parts=(("1", "0"), ("2", "5"))):
@@ -107,7 +106,8 @@ def import_costs(args, parts=(("1", "0"), ("2", "5"))):
         db=db, runtime_mode=order.mode, actor="test", reason="offline settlement fixture",
         document={"schema_version": EXECUTION_FILL_ECONOMICS_IMPORT_VERSION, "records": records},
     )
-    assert outcome["summary"]["applied_record_count"] == len(parts)
+    summary = outcome["summary"]
+    assert isinstance(summary, dict) and summary["applied_record_count"] == len(parts)
     db.commit()
 
 
@@ -119,8 +119,33 @@ def test_authoritative_shares_survive_missing_charges_but_no_sale_cash_is_releas
     assert proof.shares_delta == (10 if side == "buy" else -10)
     assert proof.cash_provisional and proof.fees is None
     assert proof.reusable_proceeds_krw == 0
-    assert {"fees_provisional": False, **account[1].order(args["row"]["key"])} == args["row"]
+    assert account[1].order(args["row"]["key"]) == args["row"]
     assert not db.new and not db.dirty
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_delayed_charges_apply_once_to_the_persisted_book(db, account, side):
+    args = submitted(db, account, side)
+    ledger = account[1]
+    key = args["row"]["key"]
+
+    def settle():
+        args["row"] = ledger.order(key)
+        proof = verified_four_settlement(**args)
+        return ledger.apply(key, proof.broker_id, filled_qty=proof.filled_qty,
+                            filled_value=proof.filled_value, fees=proof.fees, cancelled=proof.cancelled)
+
+    assert settle()["fees_provisional"]
+    assert ledger.snapshot("short")["available"] == 0
+    if side == "buy":
+        sale = reserve_exit(ledger, key, book(9700), now=NOW)
+        assert sale is not None and sale["quantity"] == 10
+    import_costs(args)
+    row = settle()
+    available = ledger.snapshot("short")["available"]
+    assert not row["fees_provisional"] and row["fees"] == 8 and available > 0
+    assert settle() == row
+    assert ledger.snapshot("short")["available"] == available
 
 
 @pytest.mark.parametrize("parts,expected", [

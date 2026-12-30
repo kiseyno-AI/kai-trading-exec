@@ -17,7 +17,6 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import Settings
 from app.models.runtime import BrokerOrder, ExecutionPlanItem, RuntimeControlState
-from app.services.account_drawdown_recovery import recovery_account_fingerprint
 from app.services.domestic_order_router import KST, domestic_market_session
 from app.services.execution_account_route import (
     configured_kis_account_reference,
@@ -27,8 +26,8 @@ from app.services.execution_semantics import (
     CANONICAL_INTRADAY_WATCH_BUY_INTENT,
     is_watch_buy_intent,
 )
+from app.services.four_account import four_account_scope, four_key
 from app.services.four_ledger import FourLedger
-from app.services.position_identity import stable_account_scope_hmac_key
 from app.services.runtime_controls import (
     RUNTIME_CONTROL_ID,
     automated_order_submission_block_reason,
@@ -125,7 +124,7 @@ def _plan_gaps(item: ExecutionPlanItem, row: dict, settings: Settings, now: date
             or type(origin.get("lot")) is not int
             or origin["lot"] != row["lot"]
             or origin.get("parent") != row["metadata"].get("parent")
-            or origin.get("account_scope") != recovery_account_fingerprint(settings)
+            or origin.get("account_scope") != four_account_scope(settings)
             or item.decision_agent_name
             or "rule_origin" in risk
         ):
@@ -174,7 +173,7 @@ def four_dispatch_blockers(
 ) -> tuple[str, ...]:
     """Read by identity only. Never take an order or approval proof from the caller."""
     if settings.runtime_broker_provider != "kis" or not (
-        stable_account_scope_hmac_key(settings) and configured_kis_account_reference(settings)
+        four_key(settings) and configured_kis_account_reference(settings)
     ):
         return ("account_scope_unavailable",)
     if now.utcoffset() is None:
@@ -185,7 +184,7 @@ def four_dispatch_blockers(
         ledger = FourLedger(
             ledger_path,
             mode=settings.runtime_mode,
-            account_scope=recovery_account_fingerprint(settings),
+            account_scope=four_account_scope(settings),
         )
         orders = ledger.orders()
         if any(not isinstance(order["metadata"], dict) for order in orders):

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.models.runtime import ExecutionPlanItem
-from app.services.account_drawdown_recovery import recovery_account_fingerprint
+from app.services.four_account import four_account_scope
 from app.services.four_dispatch import four_execution_gaps
 from app.services.four_ledger import FourLedger
 from app.services.four_origin import FourApproval, build_four_origin, verify_four_origin
@@ -24,7 +24,7 @@ def stage_four_origin(
     proposal = build_four_origin(settings=settings, ledger_path=ledger_path, key=key,
                                  now=now, read_approval=read_approval)
     item_id = proposal.plan.items[0].id
-    ledger = FourLedger(ledger_path, account_scope=recovery_account_fingerprint(settings),
+    ledger = FourLedger(ledger_path, account_scope=four_account_scope(settings),
                         mode=settings.runtime_mode)
     # sqlite3 legacy transaction mode does not issue BEGIN on the first SAVEPOINT.
     connection = db.connection()

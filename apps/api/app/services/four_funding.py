@@ -29,9 +29,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.core.config import Settings
 from app.services.account_drawdown_gate import AccountDrawdownDecision
-from app.services.account_drawdown_recovery import recovery_account_fingerprint
 from app.services.execution_account_route import configured_kis_account_reference
-from app.services.position_identity import stable_account_scope_hmac_key
+from app.services.four_account import four_account_scope, four_key
 
 _MANIFEST = "KAI_EXEC_FOUR_FUNDING_MANIFEST"
 
@@ -78,7 +77,7 @@ def _policy(settings: Settings, now: datetime) -> tuple[Path, date] | None:
         or settings.runtime_mode != "live"
         or settings.runtime_broker_provider != "kis"
         or not configured_kis_account_reference(settings)
-        or not stable_account_scope_hmac_key(settings)
+        or not four_key(settings)
     ):
         raise ValueError("unverified funding route")
     policy = _private_json(path)
@@ -88,7 +87,7 @@ def _policy(settings: Settings, now: datetime) -> tuple[Path, date] | None:
     expected = {
         "schema_version": "four_funding.v1",
         "mode": "live",
-        "account_scope": recovery_account_fingerprint(settings),
+        "account_scope": four_account_scope(settings),
         "effective_session": start.isoformat(),
         "legacy_krw": 0,
     }
@@ -133,7 +132,7 @@ def _private_evidence(path: Path, settings: Settings) -> FundingEvidence | None:
     except FileNotFoundError:
         return None
     signature = payload.pop("signature", None)
-    secret = stable_account_scope_hmac_key(settings)
+    secret = four_key(settings)
     if not secret or not isinstance(signature, str):
         raise ValueError("missing funding attestation")
     body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -159,7 +158,7 @@ def _proof(
     start: date,
     read_evidence: Callable[..., FundingEvidence | None] | None = None,
 ) -> FundingEvidence | None:
-    scope = recovery_account_fingerprint(settings)
+    scope = four_account_scope(settings)
     evidence = (
         _private_evidence(path, settings)
         if read_evidence is None

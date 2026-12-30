@@ -24,7 +24,6 @@ from app.api.schemas.execution import PlaceOrderRequest
 from app.core.config import Settings
 from app.core.krx_hours import KST, is_regular, regular_open
 from app.models.runtime import ExecutionPlan, ExecutionPlanItem
-from app.services.account_drawdown_recovery import recovery_account_fingerprint
 from app.services.execution_account_route import (
     bind_kis_account_route,
     configured_kis_account_reference,
@@ -33,8 +32,8 @@ from app.services.execution_semantics import (
     CANONICAL_INTRADAY_WATCH_BUY_INTENT,
     is_canonical_krx_short_code,
 )
+from app.services.four_account import four_account_scope, four_key
 from app.services.four_ledger import FourLedger
-from app.services.position_identity import stable_account_scope_hmac_key
 
 _HORIZONS = {"short": 3, "signal": 20}
 _Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -168,12 +167,12 @@ def build_four_origin(
     read_approval: Callable[..., FourApproval | None] | None = None,
 ) -> FourOrigin:
     """Build only from the account's own persisted reservation and separately retrieved approval."""
-    _check(settings.runtime_broker_provider == "kis" and stable_account_scope_hmac_key(settings)
+    _check(settings.runtime_broker_provider == "kis" and four_key(settings)
            and configured_kis_account_reference(settings), "account_scope_unavailable")
     _check(now.utcoffset() is not None and is_regular(now.astimezone(KST)), "outside_krx_session")
     if read_approval is None:
         raise ValueError("four_model_approval_missing")
-    scope, mode = recovery_account_fingerprint(settings), settings.runtime_mode
+    scope, mode = four_account_scope(settings), settings.runtime_mode
     approval = read_approval(account_scope=scope, mode=mode, key=key)
     if type(approval) is not FourApproval:
         raise ValueError("four_model_approval_missing")
