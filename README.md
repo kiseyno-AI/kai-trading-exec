@@ -78,6 +78,38 @@ curl http://server:8010/runtime/status \
   -H 'Authorization: Bearer replace-with-a-long-random-secret'
 ```
 
+### Expired protective stop evidence
+
+If a live KIS KRX stock balance expires between the scheduled reconciliation and
+a stop check, a verified family exit stays in `stop_sell_monitoring`. Its stale
+authorization is deferred. The normal coordinator refreshes the balance at the
+next due cycle. A new quote, position, family, and order checks are required
+before dispatch. Missing or future-dated evidence still requires review.
+Every crossed stop waiting on that balance immediately reports degraded
+actionability and coverage. Repeated evaluations of the same snapshot preserve
+the original waiting event. A failed scheduled reconciliation reports a worker
+error. Investigate the refresh failure without disabling the monitor.
+
+One historical replacement can be reviewed offline if its predecessor has a
+proven, retired pre-broker hashkey failure. Use the production Exec environment
+and exact internal identifiers. Preview is a serializable read-only transaction.
+
+```bash
+python scripts/retire_unsent_protective_stop.py --symbol "$SYMBOL" \
+  --order-id "$RETIRED_ORDER_PK" --restore-item-id "$STOP_ITEM_ID" \
+  --authorization-id "$STALE_AUTHORIZATION_ID"
+```
+
+After operator review, stop dispatch and all writers before repeating the
+same command with `--apply --dispatch-stopped`. Both restoration IDs are
+required together. Omitting both selects the separate unsent-order retirement
+operation. Restoration requires fresh reconciled holdings, full sellable
+quantity, an empty broker open-order snapshot, and a provable preserved exit.
+The command audits the transition to monitoring only. It never replays a
+trigger, calls the broker, changes a buy authorization, or creates a job.
+If the balance expires again before evaluation, dispatch waits for another
+fresh reconciliation and quote, even after successful operator restoration.
+
 ## Runtime matrix
 
 | Runtime | Launcher | Default port | Database | Forced isolation |

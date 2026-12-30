@@ -1,9 +1,10 @@
 """Offline, single-order correction. The caller owns the transaction and its rollback."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.broker.kis import KIS_HASHKEY_PATH
 from app.core.config import Settings
@@ -15,6 +16,7 @@ from app.models.runtime import (
     ExecutionJob,
     ExecutionPlan,
     ExecutionPlanItem,
+    ExecutionPlanItemAudit,
     ExecutionPosition,
 )
 from app.services import broker_orders as b
@@ -34,12 +36,16 @@ def _require(condition: object, reason: str) -> None:
         raise StopEvidenceError(reason)
 
 
-def _verify_hashkey_failure(order: BrokerOrder, events: list[BrokerOrderEvent]) -> None:
+def _verify_hashkey_failure(
+    order: BrokerOrder, events: list[BrokerOrderEvent], *, retired: bool = False,
+) -> None:
     metadata = order.request_metadata or {}
     response = order.response_metadata or {}
     body = order.raw_broker_payload
+    expected_retryable = not retired
     _require(
-        order.status == "retry_pending" and order.last_error_retryable is True
+        order.status == ("failed" if retired else "retry_pending")
+        and order.last_error_retryable is expected_retryable
         and order.broker_order_id is None and order.submitted_at is None
         and isinstance(metadata, dict) and metadata.get("source") == b.AUTOMATED_MONITORING_SOURCE
         and metadata.get("endpoint") == KIS_HASHKEY_PATH and metadata.get("method") == "POST"
@@ -69,7 +75,7 @@ def _verify_hashkey_failure(order: BrokerOrder, events: list[BrokerOrderEvent]) 
     failure = events[-1]
     flags = failure.payload
     _require(
-        isinstance(body, dict) and failure.normalized_status == order.status and failure.retryable is True
+        isinstance(body, dict) and failure.normalized_status == "retry_pending" and failure.retryable is True
         and order.last_error_classification == failure.error_classification == "transient"
         and order.last_error_code == failure.broker_status == body["msg_cd"]
         and order.last_broker_sync_at == failure.observed_at and failure.response_payload == body
@@ -84,6 +90,27 @@ def retire_unsent_protective_stop(
     *, settings: Settings, db: Session, order_id: str, symbol: str, apply: bool = False,
 ) -> dict[str, object]:
     """Preview by default. Use a clean, dedicated session with dispatch stopped for apply."""
+    return _review_stop(
+        settings=settings, db=db, order_id=order_id, symbol=symbol, apply=apply, restore=None,
+    )
+
+
+def restore_stale_protective_stop(
+    *, settings: Settings, db: Session, order_id: str, symbol: str,
+    item_id: str, authorization_id: str, apply: bool = False,
+) -> dict[str, object]:
+    """Restore monitoring only for a previously retired, proven-unsent replacement."""
+    _require(settings.runtime_mode == "live" and item_id and authorization_id, "explicit_live_stop_required")
+    return _review_stop(
+        settings=settings, db=db, order_id=order_id, symbol=symbol, apply=apply,
+        restore=(item_id, authorization_id),
+    )
+
+
+def _review_stop(
+    *, settings: Settings, db: Session, order_id: str, symbol: str,
+    apply: bool, restore: tuple[str, str] | None,
+) -> dict[str, object]:
     _require(type(apply) is bool and order_id and symbol, "explicit_order_and_symbol_required")
     _require(not (db.new or db.dirty or db.deleted), "clean_session_required")
     db.expire_all()
@@ -123,7 +150,12 @@ def retire_unsent_protective_stop(
     events = rows(select(BrokerOrderEvent).where(
         BrokerOrderEvent.broker_order_pk == order_id,
     ).order_by(BrokerOrderEvent.observed_at))
-    _verify_hashkey_failure(order, events)
+    if restore:
+        # The original three submission events plus exactly one retirement.
+        _require(len(events) == 4, "expected_three_submission_events_and_one_retirement")
+        _verify_hashkey_failure(order, events[:3], retired=True)
+    else:
+        _verify_hashkey_failure(order, events)
     fills = rows(select(ExecutionFill).where(ExecutionFill.broker_order_pk.in_([o.id for o in orders])))
     _require(len(fills) == 1 and fills[0].side == "buy" and fills[0].broker_order_pk != order.id,
              "unexpected_fills")
@@ -131,7 +163,8 @@ def retire_unsent_protective_stop(
     old, entry = order.plan_item, buy.plan_item
     _require(
         old in items and entry in items and buy.side == "buy" and buy.status == "filled"
-        and old.status == "broker_order_retry_pending" and old.side == "sell" and old.intent == "stop_sell"
+        and old.status == ("superseded" if restore else "broker_order_retry_pending")
+        and old.side == "sell" and old.intent == "stop_sell"
         and order.idempotency_key == f"monitoring:stop_sell:{old.id}"
         and order.quantity == fills[0].quantity == position.quantity
         and m._active_kis_order_exchange(settings=settings, order=order) == "KRX"
@@ -160,7 +193,8 @@ def retire_unsent_protective_stop(
     )
     replacements = [
         item for item in items if item.side == "sell" and item.intent == "stop_sell"
-        and item.status in m.ACTIVE_SELL_MONITORING_STATUSES
+        and (item.status not in {"revoked", "superseded"} if restore
+             else item.status in m.ACTIVE_SELL_MONITORING_STATUSES)
     ]
     _require(len(replacements) == 1, "replacement_ambiguous")
     replacement = replacements[0]
@@ -175,6 +209,34 @@ def retire_unsent_protective_stop(
         and all(b._preserved_krx_price_exit(entry, item, fills[0]) for item in (old, replacement)),
         "replacement_not_proven",
     )
+    evidence = {"order_id": order.id, "old_item_id": old.id, "replacement_item_id": replacement.id}
+    candidate = replacement
+    if restore:
+        for prior in orders:
+            if prior not in (buy, order):
+                history = rows(select(BrokerOrderEvent).where(
+                    BrokerOrderEvent.broker_order_pk == prior.id,
+                ).order_by(BrokerOrderEvent.observed_at))
+                _verify_local_pre_fill_block(prior, history, buy)
+        item_id, authorization_id = restore
+        _require(
+            replacement.id == item_id and replacement.status == "manual_review_required"
+            and not rows(select(ExecutionPlanItemAudit.id).where(
+                ExecutionPlanItemAudit.execution_plan_item_id == replacement.id,
+            )), "unrelated_or_reviewed_stop",
+        )
+        _verify_snapshot_review(
+            settings=settings, position=position, stop=replacement, events=events,
+            evidence=evidence, authorization_id=authorization_id, now=now,
+        )
+        # Check the proposed state through the normal family ledger. A transient
+        # copy keeps preview read-only, even if validation raises.
+        candidate = ExecutionPlanItem(**{
+            column.key: getattr(replacement, column.key)
+            for column in ExecutionPlanItem.__table__.columns
+        })
+        set_committed_value(candidate, "plan", replacement.plan)
+        candidate.status = "stop_sell_monitoring"
     remaining = {symbol: position.quantity}
     m._reserve_existing_exit_orders(
         settings=settings, db=db, positions_by_symbol={symbol: position},
@@ -182,14 +244,30 @@ def retire_unsent_protective_stop(
     )
     families, _ = m._remaining_quantities_by_entry_family(
         settings=settings, db=db, positions_by_symbol={symbol: position},
-        rearmed_plan_item_ids={old.id}, through=now, protective_exit=replacement,
+        rearmed_plan_item_ids={old.id}, through=now, protective_exit=candidate,
     )
     quantity = m._sell_remaining_quantity(
         item=replacement, remaining_quantities_by_symbol=remaining, remaining_quantities_by_family=families,
     )
     _require(m._resolve_sell_quantity(item=replacement, remaining_quantity=quantity) == order.quantity,
              "replacement_quantity_unproven")
-    evidence = {"order_id": order.id, "old_item_id": old.id, "replacement_item_id": replacement.id}
+    if restore:
+        _require(candidate not in db and not (db.new or db.dirty or db.deleted), "preview_mutated_session")
+        if apply:
+            restored_at = datetime.now(UTC)
+            _require_fresh_position(settings, position, restored_at)
+            set_plan_item_status(
+                db=db, plan_item=replacement, status="stop_sell_monitoring", source="operator",
+                reason="protective_stop_fresh_reconciliation", occurred_at=restored_at,
+                payload={**evidence, "authorization_id": restore[1], "position_id": position.id,
+                         "reconciled_at": position.last_reconciled_at.isoformat()},
+            )
+            m._record_monitoring_event(item=replacement, event={
+                "event": "protective_stop_monitoring_restored", "authorization_id": restore[1],
+                "recorded_at": restored_at.isoformat(), "fresh_trigger_required": True,
+            })
+            db.flush()
+        return {"eligible": True, "applied": apply}
     if apply:
         apply_broker_order_status(order=order, status="failed")
         order.last_error_retryable = False
@@ -205,3 +283,107 @@ def retire_unsent_protective_stop(
         ))
         db.flush()
     return {"eligible": True, "applied": apply, **evidence}
+
+
+def _verify_local_pre_fill_block(
+    prior: BrokerOrder, history: list[BrokerOrderEvent], buy: BrokerOrder,
+) -> None:
+    # Only local vetoes of the same fenced BUY from before its actual fill
+    # can coexist with the single unsent protective order.
+    _require(
+        prior.side == "buy" and prior.status == "rejected"
+        and prior.execution_plan_item_id == buy.execution_plan_item_id
+        and prior.broker_order_id is None and prior.submitted_at is None
+        and buy.submitted_at and prior.created_at < buy.submitted_at
+        and history and history[0].event_type == "submit_requested"
+        and history[-1].event_type == "submission_blocked"
+        and history[-1].observed_at < buy.submitted_at
+        and all((event.event_type, event.event_source, event.normalized_status) in {
+            ("submit_requested", "submission", "submission_pending"),
+            ("submission_price_cap_bound", "submission", "submission_pending"),
+            ("submission_blocked", "system", "rejected"),
+        } for event in history),
+        "unexpected_buy_history",
+    )
+
+
+def _require_fresh_position(settings: Settings, position: ExecutionPosition, now: datetime) -> None:
+    _require(
+        position.last_reconciled_at is not None
+        and timedelta(0) <= now - m._normalize_utc(position.last_reconciled_at)
+        <= timedelta(seconds=settings.exec_agent_max_account_snapshot_age_seconds),
+        "fresh_reconciliation_required",
+    )
+
+
+def _verify_snapshot_review(
+    *, settings: Settings, position: ExecutionPosition, stop: ExecutionPlanItem,
+    events: list[BrokerOrderEvent], evidence: dict[str, str], authorization_id: str, now: datetime,
+) -> None:
+    retired = events[-1]
+    _require(
+        events[-2].observed_at < retired.observed_at
+        and retired.event_type == "unsent_protective_stop_retired" and retired.event_source == "operator"
+        and retired.normalized_status == "failed" and retired.retryable is False
+        and retired.payload == {
+            **evidence, "prior_status": "retry_pending", "failure_event_id": events[-2].id,
+            "broker_call_started": False, "prior_retryable": True,
+        },
+        "retired_stop_not_proven",
+    )
+    _require_fresh_position(settings, position, now)
+    raw = position.raw_payload
+    _require(
+        isinstance(raw, dict) and raw.get("exchange") == "KRX"
+        and m.position_identity_from_payload(raw) == m.position_identity_from_columns(position)
+        and m._position_for_monitoring_item(
+            settings=settings, item=stop, positions_by_symbol={position.symbol: position},
+        ) is position
+        and raw.get("holdings_coverage") == raw.get("open_orders_coverage") == "complete"
+        and raw.get("open_orders_error") is None
+        and isinstance(raw.get("open_orders"), dict) and raw["open_orders"].get("rt_cd") == "0"
+        and raw["open_orders"].get("output1") == []
+        and isinstance(raw.get("balance"), dict) and raw["balance"].get("rt_cd") == "0"
+        and isinstance(raw["balance"].get("output1"), list)
+        and all(isinstance(row, dict) for row in raw["balance"]["output1"]),
+        "incomplete_account_snapshot",
+    )
+    holdings = [row for row in raw["balance"]["output1"] if row.get("pdno") == position.symbol]
+    _require(
+        len(holdings) == 1 and holdings[0].get("hldg_qty") == holdings[0].get("ord_psbl_qty")
+        == str(position.quantity), "holding_reserved_or_changed",
+    )
+    auth = stop.risk_context.get("protective_stop_reauthorization")
+    reason = "protective_stop_position_observation_stale"
+    _require(
+        isinstance(auth, dict) and auth.get("schema_version") == "protective_stop_reauthorization_v1"
+        and auth.get("authorization_kind") == "deterministic_emergency_stop"
+        and auth.get("status") == "manual_review_required" and auth.get("reason") == reason
+        and auth.get("authorization_id") == authorization_id and auth.get("execution_plan_item_id") == stop.id
+        and auth.get("strategy_decision_lineage_status") == "complete"
+        and auth.get("decision_snapshot_id") == stop.decision_snapshot_id
+        and auth.get("decision_run_id") == stop.decision_run_id
+        and auth.get("execution_scope") == {
+            "provider": "kis", "venue": "kis", "exchange": "KRX", "account_scope": position.account_scope,
+        }
+        and isinstance(auth.get("position"), dict) and auth["position"].get("position_id") == position.id
+        and auth["position"].get("updated_from") == "reconciliation"
+        and type(auth["position"].get("quantity")) is int and auth["position"]["quantity"] == position.quantity
+        and isinstance(auth.get("request"), dict) and type(auth["request"].get("quantity")) is int
+        and auth["request"]["quantity"] == position.quantity
+        and auth["request"].get("fresh_broker_quote_revalidation_required") is True
+        and stop.risk_context.get("last_monitoring_event") == {
+            "event": "protective_stop_reauthorization_manual_review", "reason": reason,
+            "authorization_id": authorization_id, "recorded_at": auth.get("evaluated_at"),
+            "strategy_decision_lineage_status": "complete",
+            "requested_quantity": position.quantity, "position_quantity": position.quantity,
+        }, "stale_authorization_not_proven",
+    )
+    evaluated = m._parse_event_datetime(auth.get("evaluated_at"))
+    observed = m._parse_event_datetime(auth["position"].get("last_reconciled_at"))
+    _require(
+        evaluated and observed and m._normalize_utc(retired.observed_at) < evaluated
+        < m._normalize_utc(position.last_reconciled_at)
+        and evaluated - observed > timedelta(seconds=settings.exec_agent_max_account_snapshot_age_seconds),
+        "stale_observation_not_replaced",
+    )
