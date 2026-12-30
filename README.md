@@ -1483,6 +1483,13 @@ trading or confirm the source of the deposit.
 session. A missing ETF route never redirects to stock. Only the ETF path
 depends on both sets of credentials. Reopen the same books after a restart.
 
+Use `FourLedger.etf_inventory()` on the resolved ETF book to prepare Core's
+private inventory input. It reads all ten lots in one transaction using the
+enrolled start date and the KST clock. Re-read after reconciliation. Never
+relabel an old snapshot. Unknown submissions, prior-session reservations,
+unresolved costs and reads longer than five seconds prevent a fresh handoff.
+This local ledger read does not prove current KIS holdings or order capacity.
+
 The offline `FourAuthority` publisher is restricted to rehearsal. The reader
 checks a separate private 32-byte issuer key, identity, signature, expiry
 and permanent revocation on every read. Live readers additionally require

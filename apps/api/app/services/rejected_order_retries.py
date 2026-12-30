@@ -853,8 +853,14 @@ def _plan_item_allows_retry(
     # A new model decision needs a fresh book, reservation and approval.
     if isinstance(plan_item.risk_context, dict) and "four_origin" in plan_item.risk_context:
         return False
+    if getattr(plan_item.plan, "source", None) == "kai-four-model":
+        return False
     saved = order.request_metadata
     if isinstance(saved, dict):
+        for field in ("source", "trusted_order_origin"):
+            source = saved.get(field)
+            if isinstance(source, str) and source.partition(":")[0] == "kai-four-model":
+                return False
         for payload in (saved, saved.get("original_command"), saved.get("final_broker_command")):
             metadata = payload.get("metadata") if isinstance(payload, dict) else None
             if isinstance(metadata, dict) and "four_origin" in metadata:

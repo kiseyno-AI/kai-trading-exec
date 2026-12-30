@@ -181,3 +181,26 @@ def test_missing_etf_file_is_local_to_etf(tmp_path):
     with pytest.raises(ValueError, match="ledger_unavailable"):
         routes.resolve("plain", now=NOW)
     assert routes.resolve("short", now=NOW) == stock
+
+
+@pytest.mark.parametrize("marker", ["plan", "source", "trusted_order_origin", "other"])
+def test_surviving_source_still_blocks_legacy_routes_after_nested_tags_are_lost(marker):
+    from app.api.schemas.execution import PlaceOrderRequest
+    from app.models.runtime import BrokerOrder, ExecutionPlan, ExecutionPlanItem
+    from app.services.broker_orders import _plan_item_state_error
+    from app.services.rejected_order_retries import _plan_item_allows_retry
+
+    item = ExecutionPlanItem(
+        status="broker_order_rejected", side="sell", risk_context={},
+        plan=ExecutionPlan(source="kai-four-model" if marker == "plan" else "kai-trading-core"),
+    )
+    saved = {marker: "kai-four-model:stock" if marker == "source" else "kai-four-model"}
+    order = BrokerOrder(side="sell", request_metadata=saved)
+    assert _plan_item_allows_retry(plan_item=item, order=order, at=NOW) is (marker == "other")
+    item.status = "stop_sell_triggered_pending_dispatch"
+    command = PlaceOrderRequest(
+        symbol="005930", side="sell", quantity=1, order_type="limit", limit_price=10000,
+        idempotency_key="test-fallback-source-kis-four-order", exchange="KRX",
+    )
+    blocked = _plan_item_state_error(plan_item=item, command=command)
+    assert (blocked is not None) is (marker == "plan")

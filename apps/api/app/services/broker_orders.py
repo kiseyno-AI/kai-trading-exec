@@ -7342,6 +7342,7 @@ def _load_plan_item(
     return db.scalar(
         select(ExecutionPlanItem)
         .join(ExecutionPlanItem.plan)
+        .options(contains_eager(ExecutionPlanItem.plan))
         .where(
             ExecutionPlanItem.id == command.execution_plan_item_id,
             ExecutionPlan.mode == settings.runtime_mode,
@@ -7818,7 +7819,10 @@ def _plan_item_state_error(
 ) -> PlaceBrokerOrderResult | None:
     # A changed legacy status or a replayed payload cannot grant model authority.
     if "four_origin" in _json_dict(command.metadata) or (
-        plan_item is not None and "four_origin" in _json_dict(plan_item.risk_context)
+        plan_item is not None and (
+            "four_origin" in _json_dict(plan_item.risk_context)
+            or getattr(plan_item.plan, "source", None) == "kai-four-model"
+        )
     ):
         return _plan_item_state_changed_result(side=command.side)
     if (

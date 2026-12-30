@@ -11,7 +11,7 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -79,7 +79,7 @@ def _family_capital(family: str, stock: int, deposited: bool) -> int:
     raise ValueError("opening capital does not match ledger family")
 
 
-def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
+def _book(db: sqlite3.Connection, strategy: str, lot: int, *, session: str | None = None) -> dict:
     if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (_ETF_LOTS if strategy in _ETF else 1):
         raise ValueError("invalid strategy or lot")
     funding = dict(db.execute("SELECT * FROM funding WHERE id=1").fetchone())
@@ -104,6 +104,10 @@ def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
             cash -= sign * order["filled_value"] + order["fees"]
         holdings[symbol] = holdings.get(symbol, 0) + sign * order["filled_qty"]
         if order["state"] in _ACTIVE:
+            if session is not None:
+                meta = json.loads(order["metadata"])
+                if order["state"] == "unknown" or not isinstance(meta, dict) or meta.get("session") != session:
+                    raise ValueError("unreconciled ETF order")
             left = order["quantity"] - order["filled_qty"]
             if sign == 1:
                 reserved += left * order["limit_price"] + max(0, order["fee_buffer"] - order["fees"])
@@ -268,6 +272,37 @@ class FourLedger:
     def snapshot(self, strategy: str, lot: int = 0) -> dict:
         with self._transaction() as db:
             return _book(db, strategy, lot)
+
+    def etf_inventory(self, *, first_session: date | None = None, now: datetime | None = None) -> dict:
+        """Read ten ETF lots from one SQLite snapshot without exposing account or order identities."""
+        if self._mode == "live":
+            if now is not None or first_session is not None:
+                raise ValueError("live ETF inventory requires the enrolled date and system clock")
+            stamp = datetime.now(KST)
+        elif self._mode == "mock" and isinstance(now, datetime) and now.utcoffset() is not None:
+            stamp = now.astimezone(KST)
+        else:
+            raise ValueError("invalid ETF inventory clock")
+        session = stamp.date().isoformat()
+        with self._transaction() as db:
+            funding = self._family(db, "etf")
+            if self._mode == "live":
+                first_session = funding["effective_session"]
+            if type(first_session) is not date or first_session > stamp.date():
+                raise ValueError("ETF funding not effective")
+            inventory = {
+                lane: [_book(db, lane, lot, session=session) for lot in range(_ETF_LOTS)] for lane in _ETF
+            }
+            if any(lot["quarantined"] for lots in inventory.values() for lot in lots):
+                raise ValueError("quarantined ETF inventory")
+        if self._mode == "live":
+            end = datetime.now(KST)
+            if end.date() != stamp.date() or not timedelta(0) <= end - stamp <= timedelta(seconds=5):
+                raise ValueError("stale ETF inventory")
+        return {
+            "session": session, "first_session": first_session.isoformat(),
+            "as_of": stamp.isoformat(), "inventory": inventory,
+        }
 
     @staticmethod
     def _decode(row: sqlite3.Row) -> dict:
