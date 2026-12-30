@@ -7,6 +7,7 @@ not a broker instruction. Operate on one strategy-owned lot at a time.
 import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from typing import Protocol
 
 from app.core.krx_hours import KST, is_regular, regular_open
 from app.services.four_ledger import FourLedger
@@ -122,8 +123,17 @@ def reserve_entry(
     )
 
 
+class _ExitLedger(Protocol):
+    """A preview and a committed reservation must use the same exit calculation."""
+
+    def order(self, key: str) -> dict | None: ...
+    def orders(self) -> list[dict]: ...
+    def reserve(self, key: str, strategy: str, symbol: str, side: str, quantity: int, limit_price: int,
+                *, metadata: dict) -> dict: ...
+
+
 def reserve_exit(
-    ledger: FourLedger, parent: str, book: dict, *, now: datetime, amended=False
+    ledger: _ExitLedger, parent: str, book: dict, *, now: datetime, amended=False
 ) -> dict | None:
     local = _local(now)
     entry = ledger.order(parent)

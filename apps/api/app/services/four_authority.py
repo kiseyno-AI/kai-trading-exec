@@ -43,12 +43,31 @@ def _read(directory: int, name: str, limit: int) -> bytes:
     return data
 
 
-def _revoked(directory: int, name: str) -> bool:
+def _exists(directory: int, name: str) -> bool:
     try:
-        os.stat(name + ".revoked", dir_fd=directory, follow_symlinks=False)
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         return False
     return True
+
+
+def _write_once(directory: int, name: str, data: bytes) -> None:
+    if _exists(directory, name + ".revoked"):
+        raise ValueError("approval_already_decided")
+    # Only link fully synced evidence. Never replace an earlier decision.
+    temporary = "." + token_hex(16)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(fd)
+        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+    except FileExistsError:
+        raise ValueError("approval_already_decided") from None
+    finally:
+        os.unlink(temporary, dir_fd=directory)
+    os.fsync(directory)
 
 
 @dataclass(frozen=True, repr=False)
@@ -97,29 +116,14 @@ class FourAuthority:
             self._check(approval, approval.key)
             body = approval.model_dump_json().encode()
             data = self._signature(name, body) + b"\n" + body
-            if _revoked(directory, name):
-                raise ValueError("approval_already_decided")
-            # Only link fully synced evidence. Never replace an earlier decision.
-            temporary = "." + token_hex(16)
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(fd)
-                os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-            except FileExistsError:
-                raise ValueError("approval_already_decided") from None
-            finally:
-                os.unlink(temporary, dir_fd=directory)
-            os.fsync(directory)
+            _write_once(directory, name, data)
 
     def revoke(self, key: str) -> None:
         """Permanent deny marker, even if the positive record has yet to arrive."""
         name = self._name(key)
         with _directory(self.directory) as directory:
             fcntl.flock(directory, fcntl.LOCK_EX)
-            if not _revoked(directory, name):
+            if not _exists(directory, name + ".revoked"):
                 os.close(os.open(name + ".revoked", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory))
             os.fsync(directory)
 
@@ -131,7 +135,7 @@ class FourAuthority:
             name = self._name(key)
             with _directory(self.directory) as directory:
                 fcntl.flock(directory, fcntl.LOCK_SH)
-                if _revoked(directory, name):
+                if _exists(directory, name + ".revoked"):
                     raise ValueError("revoked")
                 signature, _, body = _read(directory, name, 4096).partition(b"\n")
                 if not hmac.compare_digest(signature, self._signature(name, body)):
