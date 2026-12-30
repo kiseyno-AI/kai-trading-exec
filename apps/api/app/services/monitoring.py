@@ -1872,7 +1872,8 @@ def _authorize_protective_stop_submission(
     # dispatch. Only a routed, family-sized KRX exit can wait for the next
     # normal reconciliation. Drop the cross so no stale trigger is replayed.
     defer = (
-        expired_snapshot and position is not None
+        failure_reason == "protective_stop_position_observation_stale"
+        and expired_snapshot and position is not None
         and position.updated_from == "reconciliation" and position.exchange == "KRX"
         and position.provider == item.provider == "kis" and item.asset_class == "stock"
         and item.status in {
@@ -1919,6 +1920,20 @@ def _authorize_protective_stop_submission(
         "evaluated_at": normalized_evaluated_at.isoformat(),
     }
     risk_context = dict(_loaded_risk_context(item, allow_file_backed_load=True))
+    prior = risk_context.get("protective_stop_reauthorization")
+    event = risk_context.get("last_monitoring_event")
+    if (
+        defer and item.status == "stop_sell_monitoring"
+        and isinstance(prior, dict) and prior.get("status") == "deferred"
+        and prior.get("reason") == failure_reason and prior.get("position") == authorization["position"]
+        and prior.get("execution_scope") == authorization["execution_scope"]
+        and isinstance(event, dict) and event.get("event") == "protective_stop_waiting_for_reconciliation"
+        and event.get("authorization_id") == prior.get("authorization_id")
+        and event.get("requested_quantity") == requested_quantity
+    ):
+        # A repeated cross still emits a degraded checkpoint, without
+        # rewriting the item or evicting the original waiting event.
+        return False, failure_reason
     risk_context["protective_stop_reauthorization"] = authorization
     item.risk_context = risk_context
     if failure_reason is not None:

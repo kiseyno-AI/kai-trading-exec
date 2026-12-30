@@ -151,7 +151,8 @@ def _review_stop(
         BrokerOrderEvent.broker_order_pk == order_id,
     ).order_by(BrokerOrderEvent.observed_at))
     if restore:
-        _require(len(events) == 4, "unexpected_history_after_retirement")
+        # The original three submission events plus exactly one retirement.
+        _require(len(events) == 4, "expected_three_submission_events_and_one_retirement")
         _verify_hashkey_failure(order, events[:3], retired=True)
     else:
         _verify_hashkey_failure(order, events)
@@ -251,6 +252,7 @@ def _review_stop(
     _require(m._resolve_sell_quantity(item=replacement, remaining_quantity=quantity) == order.quantity,
              "replacement_quantity_unproven")
     if restore:
+        _require(candidate not in db and not (db.new or db.dirty or db.deleted), "preview_mutated_session")
         if apply:
             restored_at = datetime.now(UTC)
             _require_fresh_position(settings, position, restored_at)

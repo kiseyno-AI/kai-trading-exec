@@ -85,6 +85,10 @@ a stop check, a verified family exit stays in `stop_sell_monitoring`. Its stale
 authorization is deferred. The normal coordinator refreshes the balance at the
 next due cycle. A new quote, position, family, and order checks are required
 before dispatch. Missing or future-dated evidence still requires review.
+Every crossed stop waiting on that balance immediately reports degraded
+actionability and coverage. Repeated evaluations of the same snapshot preserve
+the original waiting event. A failed scheduled reconciliation reports a worker
+error. Investigate the refresh failure without disabling the monitor.
 
 One historical replacement can be reviewed offline if its predecessor has a
 proven, retired pre-broker hashkey failure. Use the production Exec environment
@@ -103,6 +107,8 @@ operation. Restoration requires fresh reconciled holdings, full sellable
 quantity, an empty broker open-order snapshot, and a provable preserved exit.
 The command audits the transition to monitoring only. It never replays a
 trigger, calls the broker, changes a buy authorization, or creates a job.
+If the balance expires again before evaluation, dispatch waits for another
+fresh reconciliation and quote, even after successful operator restoration.
 
 ## Runtime matrix
 
