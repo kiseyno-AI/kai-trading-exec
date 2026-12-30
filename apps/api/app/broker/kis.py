@@ -44,6 +44,7 @@ from app.core.config import Settings
 from app.core.krx_hours import is_regular, regular_open
 from app.broker.kis_request_rate_limit import (
     LEDGER_INTERVAL_NS,
+    KISRequestAdmission,
     KISRequestRateLimitError,
     KISRequestRateLimiter,
 )
@@ -71,7 +72,7 @@ KIS_TOKEN_PATH = "/oauth2/tokenP"
 KIS_REVOKE_PATH = "/oauth2/revokeP"
 KIS_HASHKEY_PATH = "/uapi/hashkey"
 # Set only for the duration of a single authenticated domestic order dispatch.
-_before_cash_send: ContextVar[Callable[[], None] | None] = ContextVar("before_cash_send", default=None)
+_before_cash_send: ContextVar[Callable[[KISRequestAdmission | None], None] | None] = ContextVar("before_cash_send", default=None)
 KIS_ORDER_CASH_PATH = "/uapi/domestic-stock/v1/trading/order-cash"
 KIS_CANCELABLE_ORDERS_PATH = "/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl"
 KIS_ORDER_CANCEL_PATH = "/uapi/domestic-stock/v1/trading/order-rvsecncl"
@@ -334,6 +335,7 @@ class UrllibJsonHttpClient:
         retry_deadline_ns: int | None = None,
     ) -> JsonHttpResponse:
         self._wait_for_request_slot()
+        admission = None
         shared_wait_ms = None
         if self._shared_rate_limiter is not None:
             ledger_read = (
@@ -347,7 +349,7 @@ class UrllibJsonHttpClient:
                 if retry_deadline_ns is not None:
                     admission_timeout = self._shared_rate_limiter.remaining_seconds(retry_deadline_ns)
                 wait_started_ns = time.monotonic_ns()
-                self._shared_rate_limiter.wait(
+                admission = self._shared_rate_limiter.wait(
                     timeout_seconds=admission_timeout,
                     ledger_read=ledger_read,
                 )
@@ -367,7 +369,7 @@ class UrllibJsonHttpClient:
         if guard is not None and request.get_method() == "POST":
             if request.selector != KIS_ORDER_CASH_PATH:
                 raise ValueError("unexpected_native_post")
-            guard()
+            guard(admission)
         sent_ns = time.monotonic_ns()
         try:
             with urlopen(

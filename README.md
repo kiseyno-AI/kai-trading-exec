@@ -1575,3 +1575,16 @@ Use the environment above and run `pytest tests/test_four_*.py` serially
 with `KIS_LAB_PORT`, `FOUR_STOCK_ROOT`, `FOUR_ETF_ROOT` and
 `FOUR_CORE_PYTHON` set. Injected time and simulated charges are test-only.
 The round trip does not certify live permissions, latency or order fills.
+
+#### Missing broker acknowledgments
+
+Keep a `manual_review_required` order and the associated unknown reservation
+locked. The generic polling and retry workers must ignore it. An operator
+must check the original account's daily KIS order and fill history, open
+orders and holdings against the journal's KRX date, symbol, side, quantity,
+limit, request time and prior fills. Preserve the raw evidence privately.
+A similar trade, an empty response or a timeout is insufficient to assign
+an order number. Require broker-confirmed attribution and a reviewed,
+audited binding before using the native receipt reconciler. If absence of
+transmission cannot be proved, retain the hold and contact the broker.
+Never resubmit the old envelope or edit the ledger directly.

@@ -140,7 +140,7 @@ class KISRequestRateLimiter:
             raise KISRequestAdmissionTimeout('Shared KIS REST admission timed out')
         return remaining
 
-    def wait(self, *, timeout_seconds: float = 10.0, ledger_read: bool = False) -> None:
+    def wait(self, *, timeout_seconds: float = 10.0, ledger_read: bool = False) -> KISRequestAdmission:
         deadline = self.deadline_after(timeout_seconds)
         retried_expired_window = False
         while True:
@@ -156,7 +156,7 @@ class KISRequestRateLimiter:
             remaining = self.remaining_seconds(deadline)
             if admission.delay_seconds == 0 and admission.is_current():
                 self.remaining_seconds(deadline)
-                return
+                return admission
             if admission.delay_seconds > 0:
                 time.sleep(min(remaining, admission.delay_seconds))
 

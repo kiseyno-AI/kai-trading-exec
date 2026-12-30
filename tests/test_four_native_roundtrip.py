@@ -205,6 +205,8 @@ def test_native_core_to_kis_roundtrip(lab, tmp_path, monkeypatch):
     with Session(engine) as db:
         orders = list(db.scalars(select(BrokerOrder)))
         calls = _counts(control)
+        assert routes.stock.settings.kis_use_hashkey and routes.etf.settings.kis_use_hashkey
+        assert calls.get(kis.KIS_HASHKEY_PATH, 0) == 0
         assert len(orders) == len(rows) == calls[kis.KIS_ORDER_CASH_PATH] == 12
         assert calls[kis.KIS_BALANCE_PATH] == calls[kis.KIS_ASKING_PRICE_PATH] == 12
         assert calls[kis.KIS_DOMESTIC_CASH_CAPACITY_PATH] == 7

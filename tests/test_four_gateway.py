@@ -27,7 +27,7 @@ def test_bad_transport_never_spends_a_claim(tmp_path: Path, monkeypatch, url):
 
 
 @pytest.mark.skipif(not os.getenv("KIS_LAB_PORT"), reason="needs local KIS lab")
-@pytest.mark.parametrize("fault", ["revoked", "revoked_during_admission", "revoked_policy", "disconnect", "stale_book"])
+@pytest.mark.parametrize("fault", ["revoked", "revoked_during_admission", "revoked_policy", "revoked_review", "revoked_lease", "disconnect", "stale_book"])
 def test_last_check_rejects_revocation_and_never_resends_an_uncertain_order(
     tmp_path, monkeypatch, fault, lab,
 ):
@@ -43,10 +43,23 @@ def test_last_check_rejects_revocation_and_never_resends_an_uncertain_order(
 
     template, control = lab
     route = account(tmp_path, "stock")
-    issuer = issuer_for(tmp_path, monkeypatch, route, NOW, ["short"])
+    from hashlib import sha256
+
+    from test_four_stock_feed import approve
+    review = tmp_path / "review.key"
+    review.write_bytes(b"r" * 32)
+    review.chmod(0o600)
+    issuer = issuer_for(tmp_path, monkeypatch, route, NOW, ["short"],
+                        model_key_sha256=sha256(b"m" * 32).hexdigest(),
+                        review_key_sha256=sha256(review.read_bytes()).hexdigest())
+    (tmp_path / "model.key").write_bytes(b"m" * 32)
+    (tmp_path / "model.key").chmod(0o600)
     args = stock_case(route)
     gateway = FourGateway(routes=SplitAccounts(route), issuer=issuer, lab_url=template.settings.kis_base_url,
                           lab_token=TOKEN, clock=lambda: NOW)
+    approve(gateway)
+    proof, policy, *_ = issuer._prepare(args["key"], args["packet"], args["inputs"], None, 0)
+    args["signature"] = issuer._model_signature(policy, proof.evidence_digest)
     _tick(control, NOW)
     rules = [{"path": kis.KIS_ASKING_PRICE_PATH, "delay_ms": 1, "payload": {"rt_cd": "0", "output1": {
         "stck_shrn_iscd": "005930", "askp1": "10000", "bidp1": "9990", "askp_rsqn1": "100",
@@ -63,12 +76,20 @@ def test_last_check_rejects_revocation_and_never_resends_an_uncertain_order(
             return pk
 
         monkeypatch.setattr(four_gateway, "record_submission", revoke_after_journal)
-    if fault in {"revoked_during_admission", "revoked_policy"}:
+    if fault in {"revoked_during_admission", "revoked_policy", "revoked_review", "revoked_lease"}:
         original_request = kis.UrllibJsonHttpClient._request_json
 
         def revoke_in_transport(self, **kwargs):
             if kwargs["request"].selector == kis.KIS_ORDER_CASH_PATH:
-                if fault == "revoked_policy":
+                if fault == "revoked_review":
+                    approve(gateway, hold=True)
+                elif fault == "revoked_lease":
+                    from unittest.mock import Mock
+
+                    from app.broker.kis_request_rate_limit import KISRequestAdmission
+                    self._shared_rate_limiter = Mock()
+                    self._shared_rate_limiter.wait.return_value = KISRequestAdmission(0, 0)
+                elif fault == "revoked_policy":
                     issuer.policy_path.write_bytes(b"{}")
                 else:
                     issuer.authority.revoke(args["key"])

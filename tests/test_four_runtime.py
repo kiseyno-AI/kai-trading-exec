@@ -92,3 +92,18 @@ def test_failed_feed_does_not_stop_reconciliation(monkeypatch):
     runner.tick.return_value = {"reconciled": 1}
     monkeypatch.setattr(four_runtime, "_publish", Mock(side_effect=TimeoutError))
     assert four_runtime._cycle("etf", runner, True) == {"reconciled": 1}
+
+
+def test_unexpected_etf_configuration_fault_does_not_stop_stock_runtime(tmp_path, monkeypatch):
+    from app.services import four_runtime
+
+    def factory(root, family, stock, session_factory):
+        if family == "etf":
+            raise KeyError("bad enrollment")
+        return "stock-worker"
+
+    monkeypatch.setattr(four_runtime, "_runner", factory)
+    monkeypatch.setenv("KAI_EXEC_FOUR_WORKER_ROOT", str(tmp_path))
+    monkeypatch.setenv("KAI_EXEC_FOUR_FUNDING_MANIFEST", str(tmp_path / "funding.json"))
+    settings = Settings(runtime_mode="live", runtime_broker_provider="kis", automation_enabled=True)
+    assert configured_runners(settings, None) == {"stock": "stock-worker"}

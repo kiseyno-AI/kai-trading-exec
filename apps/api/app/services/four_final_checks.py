@@ -182,7 +182,7 @@ def _check_account(settings, adapter, item, command, row, snapshot, now):
     return execution_scope_payload(identity=identity, venue="KRX", asset_class="stock")
 
 
-def _check_buy(db, settings, adapter, item, row, command, now, snapshot, scope, exclude, quote=None):
+def _check_buy(db, settings, adapter, item, row, command, now, snapshot, scope, exclude, quote=None, ledger=None):
     for metric in (snapshot.available_cash, snapshot.buying_power, snapshot.total_asset_value,
                    snapshot.previous_total_asset_value, snapshot.unrealized_pnl, snapshot.asset_change_amount):
         if metric is not None and (not isinstance(metric, Decimal) or not metric.is_finite()):
@@ -214,7 +214,7 @@ def _check_buy(db, settings, adapter, item, row, command, now, snapshot, scope, 
     if volatility:
         raise ValueError(volatility.block_reason)
     if settings.runtime_mode == "live" and row["strategy"] in ("plain", "leveraged"):
-        from app.services.four_etf_risk import check_etf_risk
+        from app.services.four_etf_risk import check_etf_backing, check_etf_risk
 
         origin = item.risk_context["four_origin"]
         if (origin.get("strategy") != row["strategy"] or item.symbol != command.symbol
@@ -227,6 +227,21 @@ def _check_buy(db, settings, adapter, item, row, command, now, snapshot, scope, 
         )
         if local.indeterminate_order is not None:
             raise ValueError("reservation_scope_indeterminate")
+        if command.symbol == "122630":
+            sales = broker_orders._local_capital_reserving_orders(
+                settings=settings, db=db, adapter=adapter, execution_scope=scope, symbol="069500",
+                side="sell", exclude_order_id=exclude, fifo_inventory_scope=True,
+            )
+            if sales.indeterminate_order is not None:
+                raise ValueError("reservation_scope_indeterminate")
+            ordinary = next((h for h in snapshot.holdings if h.symbol == "069500"), None)
+            if not ordinary or ordinary.sellable_quantity is None:
+                raise ValueError("etf_backing_unavailable")
+            free = _available_shares(ordinary, snapshot.open_orders, sales.matching_orders)
+            check_etf_backing(
+                ledger=ledger, snapshot=snapshot, origin=origin, command=command, quote=quote, now=now,
+                free=free, local_buys=local.matching_orders,
+            )
         check_etf_risk(
             settings=settings, snapshot=snapshot, origin=origin,
             command=command, quote=quote, now=now, local_buys=local.matching_orders,
@@ -277,27 +292,31 @@ def _check_sell(db, settings, adapter, command, snapshot, scope, exclude):
                 or not 0 < buy.limit_price < command.limit_price):
             raise ValueError("opposite_order_conflict")
 
+    if _available_shares(holding, orders, local["sell"]) < command.quantity:
+        raise ValueError("insufficient_unreserved_position")
+
+
+def _available_shares(holding, orders, local_sales):
     # KIS sellable quantity is net of broker reservations. Only subtract
     # unacknowledged local sales again, including those routed via NXT/SOR.
-    sales = [o for o in orders if o.side == "sell"]
+    sales = [o for o in orders if o.symbol == holding.symbol and o.side == "sell"]
     broker_free = holding.quantity - sum(o.remaining_quantity for o in sales)
     if holding.sellable_quantity is not None:
         if type(holding.sellable_quantity) is not int or not 0 <= holding.sellable_quantity <= holding.quantity:
             raise ValueError("invalid_sellable_position")
         broker_free = min(broker_free, holding.sellable_quantity)
-    for order in local["sell"]:
+    for order in local_sales:
         if any(broker_orders._same_order_identity(local=order, snapshot=sale) for sale in sales):
             continue
         if not _positive(order.quantity):
             raise ValueError("sell_reservation_unknown")
         broker_free -= order.quantity
-    if broker_free < command.quantity:
-        raise ValueError("insufficient_unreserved_position")
+    return broker_free
 
 
 def check_final_risk(
     *, db: Session, settings: Settings, adapter: BrokerAdapter, item: ExecutionPlanItem,
-    row: dict, command: PlaceOrderRequest, now: datetime, snapshot: BrokerAccountSnapshot, quote: dict,
+    row: dict, command: PlaceOrderRequest, now: datetime, snapshot: BrokerAccountSnapshot, quote: dict, ledger=None,
 ) -> None:
     """Run in the account transaction immediately before the order handoff."""
     state = db.get(RuntimeControlState, RUNTIME_CONTROL_ID, populate_existing=True)
@@ -325,7 +344,7 @@ def check_final_risk(
         exclude = next((o.id for o in item.broker_orders if o.idempotency_key == command.idempotency_key
                         and o.status == "submission_pending" and not o.broker_order_id), None)
         if command.side == "buy":
-            _check_buy(db, settings, adapter, item, row, command, now, snapshot, scope, exclude, quote)
+            _check_buy(db, settings, adapter, item, row, command, now, snapshot, scope, exclude, quote, ledger)
         else:
             _check_sell(db, settings, adapter, command, snapshot, scope, exclude)
     except (KeyError, TypeError, AttributeError, ArithmeticError):

@@ -14,12 +14,30 @@ from pathlib import Path
 from app.core.krx_hours import KST
 from app.services.execution_semantics import is_canonical_krx_short_code
 from app.services.four_account import four_account_scope, four_key
-from app.services.four_authority import FourAuthority, _directory, _exists, _read, _write_once
-from app.services.four_execution import _positive, reserve_entry, reserve_etf, reserve_exit
+from app.services.four_authority import (
+    FourAuthority,
+    _directory,
+    _exists,
+    _read,
+    _write_once,
+)
+from app.services.four_execution import (
+    _positive,
+    reserve_entry,
+    reserve_etf,
+    reserve_exit,
+)
 from app.services.four_funding import _unique
 from app.services.four_ledger import FourLedger
 from app.services.four_origin import (
-    FourApproval, _check, _check_terms, _deadline, _digest, build_four_origin, four_inventory_digest, four_reservation_digest,
+    FourApproval,
+    _check,
+    _check_terms,
+    _deadline,
+    _digest,
+    build_four_origin,
+    four_inventory_digest,
+    four_reservation_digest,
 )
 
 
@@ -130,6 +148,50 @@ def _etf(ledger, draft, leg, packet, inputs, policy, now, existing):
     return row, None
 
 
+def _reviews(issuer, policy, now):
+    if "review_key_sha256" not in policy:
+        return []
+    with _directory(issuer.policy_path.parent) as directory:
+        if not _exists(directory, "reviews.json"):
+            return []
+        secret = _read(directory, "review.key", 32)
+        raw = _read(directory, "reviews.json", 65536)
+    with _directory(issuer.authority.key_path.parent) as directory:
+        approval_key = _read(directory, issuer.authority.key_path.name, 32)
+    _check(len(secret) == 32 and secret not in (four_key(issuer.authority.settings), approval_key)
+           and sha256(secret).hexdigest() != policy["model_key_sha256"]
+           and hmac.compare_digest(policy["review_key_sha256"], sha256(secret).hexdigest()), "invalid_review_key")
+    record = json.loads(raw, object_pairs_hook=_unique)
+    signature = record.pop("signature", "")
+    data = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    expected = hmac.digest(secret, b"kai:four-stock-reviews:v1\0" + data, "sha256").hex()
+    expires = _deadline(record["expires_at"])
+    _check(hmac.compare_digest(expected, signature)
+           and record["schema_version"] == "four_stock_reviews.v1"
+           and all(record[k] == policy[k] for k in ("mode", "account_scope", "session"))
+           and now < expires and expires.date() == now.date(),
+           "invalid_stock_review")
+    items = record["items"]
+    _check(isinstance(items, list) and len({(r["strategy"], r["symbol"]) for r in items}) == len(items),
+           "ambiguous_stock_review")
+    return [r for r in items if r["strategy"] in policy["strategies"] and r["review_status"] == "approved"
+            and r["hold"] is False and is_canonical_krx_short_code(r["symbol"])
+            and all(re.fullmatch("[a-f0-9]{64}", r[k]) for k in ("watch_digest", "review_digest"))
+            and _positive(r["risk_left_krw"], r["symbol_room_krw"])]
+
+
+def check_stock_review(issuer, policy, request, now):
+    if issuer.authority.settings.runtime_mode == "mock" and "review_key_sha256" not in policy:
+        return
+    limits = request["limits"]
+    matches = [
+        item for item in _reviews(issuer, policy, now)
+        if all(item[k] == request[k] for k in ("strategy", "symbol", "watch_digest", "review_digest"))
+    ]
+    _check(len(matches) == 1 and limits["risk_left_krw"] <= matches[0]["risk_left_krw"]
+           and limits["symbol_room_krw"] <= matches[0]["symbol_room_krw"], "unconfirmed_stock_review")
+
+
 @dataclass(frozen=True, repr=False)
 class FourIssuer:
     authority: FourAuthority
@@ -217,6 +279,7 @@ class FourIssuer:
             policy, pin = self._policy("stock", funding, row["strategy"], now, protective_exit=parent is not None)
             if parent is None:
                 _entry(packet, inputs, policy, now)
+                check_stock_review(self, policy, inputs, now)
         else:
             fields = ("strategy", "lot", "symbol", "quantity", "limit_price", "side")
             leg = {k: saved[k] for k in fields} if saved else packet["orders"][leg_index]

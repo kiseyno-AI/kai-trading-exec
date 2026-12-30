@@ -56,8 +56,8 @@ def configured_runners(settings, session_factory) -> dict[str, FourRunner]:
     for family in ("stock", "etf"):
         try:
             runners[family] = _runner(root, family, stock, session_factory)
-        except (OSError, ValueError, TypeError, RuntimeError):
-            _LOG.warning("four_worker_not_enrolled family=%s", family)
+        except Exception as exc:  # noqa: BLE001 - enrollment is optional and isolated by account
+            _LOG.warning("four_worker_not_enrolled family=%s category=%s", family, type(exc).__name__)
     return runners
 
 

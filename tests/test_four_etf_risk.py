@@ -240,3 +240,106 @@ def test_current_observation_cannot_authorize_a_prior_clock_after_rollback(admis
     admission["quote"]["observed_at"] = admission["now"].isoformat()
     with pytest.raises(ValueError, match="etf_risk_evidence_unavailable"):
         _guard(admission)
+
+
+@pytest.fixture
+def leverage(admission, tmp_path, monkeypatch):
+    from app.services.four_ledger import FourLedger
+    from app.services.four_origin import four_reservation_digest
+
+    book = FourLedger(tmp_path / "leverage", account_scope="test-account")
+    book.initialize(0, family="etf")
+    for i, (lane, lot, symbol, units) in enumerate([
+        ("plain", 4, "069500", 5), ("plain", 3, "114260", 1), ("leveraged", 2, "069500", 1),
+    ]):
+        key, fill = f"seed-{i}", f"20270104:KRX:{i + 1}"
+        book.reserve(key, lane, symbol, "buy", units, 50000, lot=lot)
+        book.bind(key, fill)
+        book.apply(key, fill, filled_qty=units, filled_value=units * 50000, fees=1)
+    row = etf(book, "leveraged", symbol="122630", lot=2)
+    admission["row"] = row
+    admission["command"] = admission["command"].model_copy(update={
+        "symbol": "122630", "limit_price": Decimal(20000), "idempotency_key": row["key"],
+    })
+    admission["item"].symbol = "122630"
+    admission["item"].risk_context["four_origin"].update(
+        strategy="leveraged", lot=2, key=row["key"], reservation_digest=four_reservation_digest(row),
+    )
+    admission["quote"].update(symbol="122630", bid=19995, ask=20000,
+                              backing_bid=50000, backing_observed_at=OPEN.isoformat())
+    admission["settings"] = admission["settings"].model_copy(update={"market_regime_sector_weak_multiplier": Decimal(1)})
+    holdings = [
+        BrokerAccountHolding(symbol, quantity, average_price=Decimal(50000), sellable_quantity=quantity,
+                             unrealized_pnl=Decimal(0), unrealized_pnl_pct=Decimal(0))
+        for symbol, quantity in (("069500", 6), ("114260", 1))
+    ]
+    admission["snapshot"] = replace(admission["snapshot"], holdings=holdings)
+    funding = book.require_family
+    monkeypatch.setattr(book, "require_family", lambda family, session: {
+        **funding(family, session=session), "effective_session": session,
+    })
+    admission["ledger"] = book
+    return admission
+
+
+def test_122630_needs_enrolled_backing_on_both_sides_of_claim(leverage):
+    assert _prepare(leverage)
+    without_ledger = {k: v for k, v in leverage.items() if k != "ledger"}
+    with pytest.raises(ValueError, match="etf_backing"):
+        _check_buy(**without_ledger)
+    assert _check_buy(**leverage) is None
+    assert leverage["ledger"].claim_submission(leverage["row"]["key"], now=OPEN)["state"] == "unknown"
+    assert _check_buy(**leverage) is None
+
+
+@pytest.mark.parametrize("problem", [
+    "missing", "short", "extra", "missing_bond", "missing_sellable", "not_sellable", "open_sale",
+    "no_bid", "stale_bid", "price_drift", "unexpected_2x", "wrong_scope",
+])
+def test_122630_rejects_unverified_backing_and_cannot_borrow_plain_lot_shares(leverage, problem):
+    snapshot = leverage["snapshot"]
+    ordinary, bond = snapshot.holdings
+    holdings, orders = [ordinary, bond], []
+    if problem == "missing":
+        holdings = [bond]
+    elif problem == "missing_bond":
+        holdings = [ordinary]
+    elif problem in ("short", "extra"):
+        qty = 5 if problem == "short" else 7
+        holdings[0] = replace(ordinary, quantity=qty, sellable_quantity=qty)
+    elif problem in ("missing_sellable", "not_sellable"):
+        holdings[0] = replace(ordinary, sellable_quantity=None if problem == "missing_sellable" else 5)
+    elif problem == "open_sale":
+        orders = [BrokerAccountOpenOrder("069500", "sell", 2, 1, limit_price=Decimal(50000))]
+    elif problem == "no_bid":
+        leverage["quote"].pop("backing_bid")
+    elif problem == "stale_bid":
+        leverage["quote"]["backing_observed_at"] = (OPEN - timedelta(seconds=5)).isoformat()
+    elif problem == "price_drift":
+        leverage["quote"]["backing_bid"] = 39995
+    elif problem == "unexpected_2x":
+        holdings.append(replace(ordinary, symbol="122630", quantity=1, sellable_quantity=1, payload={"prpr": "20000"}))
+    elif problem == "wrong_scope":
+        leverage["item"].risk_context["four_origin"]["account_scope"] = "other"
+    leverage["snapshot"] = replace(snapshot, holdings=holdings, positions=[], open_orders=orders)
+    assert _prepare(leverage)
+    with pytest.raises(ValueError, match="etf_backing"):
+        _check_buy(**leverage)
+
+
+def test_122630_reprices_another_leveraged_lot_even_when_own_lot_is_covered(leverage):
+    ledger = leverage["ledger"]
+    for symbol, qty, px in (("069500", 1, 70000), ("122630", 3, 20000)):
+        key = "other-" + symbol
+        ledger.reserve(key, "leveraged", symbol, "buy", qty, px, lot=4, etf_pair=(70000, 20000))
+        ledger.bind(key, key)
+        ledger.apply(key, key, filled_qty=qty, filled_value=px * qty, fees=1)
+    ordinary, bond = leverage["snapshot"].holdings
+    holdings = [replace(ordinary, quantity=7, sellable_quantity=7), bond,
+                replace(ordinary, symbol="122630", quantity=3, sellable_quantity=3, payload={"prpr": "20000"})]
+    leverage["snapshot"] = replace(leverage["snapshot"], holdings=holdings, positions=[])
+    assert _prepare(leverage)
+    assert _check_buy(**leverage) is None
+    leverage["quote"]["backing_bid"] = 49995
+    with pytest.raises(ValueError, match="etf_backing_insufficient"):
+        _check_buy(**leverage)

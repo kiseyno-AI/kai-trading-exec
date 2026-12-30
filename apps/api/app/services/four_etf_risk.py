@@ -1,6 +1,7 @@
 """Current KIS ETF tracking and benchmark exposure for the native ETF account only."""
 
 import re
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -12,7 +13,8 @@ from app.core.krx_hours import KST, is_regular
 from app.services.four_account import four_account_scope
 from app.services.four_etf_quote import BENCHMARKS, validate_etf_identity
 from app.services.four_execution import _positive, _stamp
-from app.services.four_ledger import _ETF
+from app.services.four_ledger import _ACTIVE, _ETF, _ETF_LOTS
+from app.services.four_origin import four_reservation_digest
 from app.services.live_market_context import (
     live_market_breadth_is_current,
     load_cached_live_market_regime_context,
@@ -152,3 +154,54 @@ def check_etf_risk(*, settings, snapshot, origin, command, quote, now, local_buy
             or set(result.audit["warnings"]) - {"same_sector_exposure_present"}
             or type(adjusted) is not int or adjusted < command.quantity):
         raise ValueError("market_regime_final_boundary_changed")
+
+
+def check_etf_backing(*, ledger, snapshot, origin, command, quote, now, free, local_buys) -> None:
+    """Reconcile all ten lots, then reprice settled backing at both live locks."""
+    day = now.astimezone(KST).date()
+    if ledger is None or not quote or not _positive(quote.get("backing_bid")) or not quote.get("backing_observed_at"):
+        raise ValueError("etf_backing_unavailable")
+    stamp = _stamp(quote["backing_observed_at"])
+    funding = ledger.require_family("etf", session=day)
+    if (stamp.date() != day or not timedelta(0) <= now - stamp < timedelta(seconds=5)
+            or funding["account_scope"] != origin["account_scope"] or not funding["effective_session"]):
+        raise ValueError("etf_backing_unverified")
+    # The second lock must accept this exact claim in the unknown state.
+    # etf_inventory() intentionally rejects any unknown order during planning.
+    rows = ledger.orders()
+    current = next((r for r in rows if r["key"] == command.idempotency_key), None)
+    if (not current or current["state"] not in {"reserved", "unknown"} or current["broker_id"]
+            or current["filled_qty"] or current["strategy"] != "leveraged" or current["symbol"] != "122630"
+            or current["side"] != "buy" or current["quantity"] != command.quantity
+            or current["limit_price"] != command.limit_price or current["lot"] != origin["lot"]
+            or four_reservation_digest(current) != origin["reservation_digest"]):
+        raise ValueError("etf_backing_claim_mismatch")
+    settled: Counter[str] = Counter()
+    ordinary: Counter[int] = Counter()
+    leveraged: Counter[int] = Counter()
+    reserved_sales = 0
+    for order in rows:
+        symbol, lot, lane = order["symbol"], order["lot"], order["strategy"]
+        filled = order["filled_qty"]
+        if ((order["state"] == "unknown" and order is not current) or (filled and not order["broker_id"])
+                or symbol not in _ETF.get(lane, ()) or lot not in range(_ETF_LOTS)):
+            raise ValueError("etf_backing_unverified")
+        buy = order["side"] == "buy"
+        settled[symbol] += filled if buy else -filled
+        pending = order["quantity"] - filled if order["state"] in _ACTIVE else 0
+        if symbol == "069500":
+            if not buy:
+                reserved_sales += pending
+            if lane == "leveraged":
+                ordinary[lot] += filled if buy else -(filled + pending)
+        if symbol == "122630":
+            leveraged[lot] += filled + pending if buy else -filled
+    held = {h.symbol: h.quantity for h in snapshot.holdings if h.quantity > 0}
+    if (any(held.get(code, 0) != settled[code] for code in BENCHMARKS)
+            or free < settled["069500"] - reserved_sales
+            or any(o.symbol == "122630" and o.side == "buy" for o in (*snapshot.open_orders, *local_buys))):
+        raise ValueError("etf_backing_account_mismatch")
+    bid, ask, lot = quote["backing_bid"], command.limit_price, current["lot"]
+    if (leveraged[lot] * ask > ordinary[lot] * bid
+            or sum(leveraged.values()) * ask > sum(ordinary.values()) * bid):
+        raise ValueError("etf_backing_insufficient")

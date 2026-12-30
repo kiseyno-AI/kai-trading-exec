@@ -198,3 +198,18 @@ def test_missing_quote_for_one_parent_does_not_block_another_exit(environment, m
     monkeypatch.setattr(feed, "read_four_book", quote)
     name = feed.tick(gateway, inbox=inbox)
     assert json.loads((inbox / name).read_bytes())["parent"] == "2027-01-04:short:000660:entry"
+
+
+@pytest.mark.parametrize("restriction", [
+    {"hold": True}, {"risk_left_krw": 1}, {"symbol_room_krw": 1},
+    {"watch_digest": "c" * 64}, {"review_digest": "d" * 64},
+])
+def test_signed_limits_must_still_cover_the_decision_at_consumption(environment, restriction):
+    from test_four_issuer import stock_case
+
+    gateway, _, _ = environment
+    decision = stock_case(gateway.routes.stock)
+    approve(gateway, **restriction)
+    with pytest.raises(ValueError, match="unconfirmed_stock_review"):
+        gateway.issuer.issue(**decision)
+    assert not list(gateway.issuer.authority.directory.iterdir())

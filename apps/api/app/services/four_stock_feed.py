@@ -1,6 +1,5 @@
 """One signed stock proposal per tick. No submissions, account mutations or blanket review."""
 
-import hmac
 import json
 import logging
 import os
@@ -8,7 +7,6 @@ import re
 import subprocess
 from datetime import timedelta
 from decimal import Decimal
-from hashlib import sha256
 from pathlib import Path
 
 from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError
@@ -16,16 +14,13 @@ from app.broker.kis import _mask_account
 from app.core.krx_hours import is_regular, regular_open
 from app.services.account_drawdown_recovery import account_snapshot_freshness_failure
 from app.services.execution_account_route import configured_kis_account_reference
-from app.services.execution_semantics import is_canonical_krx_short_code
-from app.services.four_account import four_key
-from app.services.four_authority import _directory, _exists, _read, _write_once
+from app.services.four_authority import _directory, _exists, _write_once
 from app.services.four_execution import _positive, reserve_exit
 from app.services.four_funding import _unique
 from app.services.four_gateway import FourGateway, prepare_four_snapshot, read_four_book
-from app.services.four_issuer import _Draft
-from app.services.four_origin import _check, _deadline, _digest
-from app.services.four_publisher import FourPublisher, _ENV, _python, _release
-
+from app.services.four_issuer import _Draft, _reviews
+from app.services.four_origin import _check, _digest
+from app.services.four_publisher import _ENV, FourPublisher, _python, _release
 
 _LOG = logging.getLogger(__name__)
 
@@ -63,38 +58,6 @@ def _held(rows, lanes):
         if (all(r["state"] in ("filled", "cancelled", "rejected") for r in sales)
                 and parent["filled_qty"] > sum(r["filled_qty"] for r in sales)):
             yield parent
-
-
-def _reviews(issuer, policy, now):
-    if "review_key_sha256" not in policy:
-        return []
-    with _directory(issuer.policy_path.parent) as directory:
-        if not _exists(directory, "reviews.json"):
-            return []
-        secret = _read(directory, "review.key", 32)
-        raw = _read(directory, "reviews.json", 65536)
-    with _directory(issuer.authority.key_path.parent) as directory:
-        approval_key = _read(directory, issuer.authority.key_path.name, 32)
-    _check(len(secret) == 32 and secret not in (four_key(issuer.authority.settings), approval_key)
-           and sha256(secret).hexdigest() != policy["model_key_sha256"]
-           and hmac.compare_digest(policy["review_key_sha256"], sha256(secret).hexdigest()), "invalid_review_key")
-    record = json.loads(raw, object_pairs_hook=_unique)
-    signature = record.pop("signature", "")
-    data = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    expected = hmac.digest(secret, b"kai:four-stock-reviews:v1\0" + data, "sha256").hex()
-    expires = _deadline(record["expires_at"])
-    _check(hmac.compare_digest(expected, signature)
-           and record["schema_version"] == "four_stock_reviews.v1"
-           and all(record[k] == policy[k] for k in ("mode", "account_scope", "session"))
-           and now < expires and expires.date() == now.date(),
-           "invalid_stock_review")
-    items = record["items"]
-    _check(isinstance(items, list) and len({(r["strategy"], r["symbol"]) for r in items}) == len(items),
-           "ambiguous_stock_review")
-    return [r for r in items if r["strategy"] in policy["strategies"] and r["review_status"] == "approved"
-            and r["hold"] is False and is_canonical_krx_short_code(r["symbol"])
-            and all(re.fullmatch("[a-f0-9]{64}", r[k]) for k in ("watch_digest", "review_digest"))
-            and _positive(r["risk_left_krw"], r["symbol_room_krw"])]
 
 
 # The trusted Core provider owns URL selection, response bounds and credentials.

@@ -19,7 +19,7 @@ from app.services import broker_orders
 from app.services.execution_account_route import configured_kis_account_reference
 from app.services.four_account import four_account_scope
 from app.services.four_final_checks import check_final_risk
-from app.services.four_issuer import FourIssuer
+from app.services.four_issuer import FourIssuer, check_stock_review
 from app.services.four_origin import (
     build_four_origin,
     check_submitted_four_origin,
@@ -163,7 +163,7 @@ class FourGateway:
         command = build_four_origin(settings=settings, ledger_path=route.path, key=key, now=self._now(),
                                     read_approval=authority.read_approval).command
         adapter, token = mock or self._transport(route)
-        dispatch = NativeDispatch(self, route, adapter, token, strategy, key)
+        dispatch = NativeDispatch(self, route, adapter, token, strategy, key, inputs)
         result = broker_orders.place_broker_order(
             settings=settings, db=db, adapter=adapter, command=command,
             request_source="kai-four-model", _native=dispatch,
@@ -206,6 +206,7 @@ class NativeDispatch:
     token: str = field(repr=False)
     strategy: str
     key: str
+    inputs: dict = field(repr=False)
 
     def submit(self, *, settings, db, adapter, command: PlaceOrderRequest):
         if (adapter is not self.broker or self.gateway._route(self.strategy) != self.route
@@ -221,6 +222,11 @@ class NativeDispatch:
         snapshot = _submission_snapshot(self.gateway, adapter, self.token)
         capacity_stamp = _capacity(adapter, self.token, command)
         quote = _quote(adapter, self.token, command, now().date())
+        if settings.runtime_mode == "live" and command.symbol == "122630" and command.side == "buy":
+            backing = read_four_book(adapter, self.token, "069500")
+            if not 0 < backing["bid"] <= backing["ask"] or backing["bid_size"] <= 0:
+                raise ValueError("invalid_ordinary_backing")
+            quote.update(backing_bid=backing["bid"], backing_observed_at=backing["observed_at"])
         scope = execution_scope_payload(
             identity=build_position_identity(settings=settings, provider="kis", exchange="KRX"),
             venue="KRX", asset_class="stock",
@@ -239,7 +245,7 @@ class NativeDispatch:
             if command != expected:
                 raise ValueError("order_command_mismatch")
             evidence = dict(settings=settings, adapter=adapter, command=command, row=row,
-                            db=db, snapshot=snapshot, quote=quote)
+                            db=db, snapshot=snapshot, quote=quote, ledger=ledger)
             check_final_risk(**evidence, item=item, now=now())
             order_id = record_submission(db=db, settings=settings, command=command, now=now())
             if not ledger.claim_submission(self.key, now=now()):
@@ -255,13 +261,17 @@ class NativeDispatch:
                     raise ValueError("submission_not_pending")
                 check_submitted_four_origin(settings=settings, row=row, order=order)
 
-                def guard():
+                # Keep SQL and account checks outside the broker's short send lease.
+                check_final_risk(**evidence, item=order.plan_item, now=now())
+
+                def guard(admission):
                     nonlocal transport_started
                     if transport_started:
                         raise ValueError("duplicate_native_post")
                     family = "stock" if self.strategy in {"short", "signal"} else "etf"
-                    self.gateway.issuer._read_policy(family)
-                    check_final_risk(**evidence, item=order.plan_item, now=now())
+                    policy, _ = self.gateway.issuer._read_policy(family)
+                    if family == "stock" and command.side == "buy":
+                        check_stock_review(self.gateway.issuer, policy, self.inputs, now())
                     current = ledger.order(self.key)
                     approval = authority.read_approval(
                         account_scope=four_account_scope(settings), mode=settings.runtime_mode, key=self.key,
@@ -274,6 +284,9 @@ class NativeDispatch:
                             or not now() < approval.expires_at
                             or capacity_stamp and not timedelta(0) <= now() - capacity_stamp < timedelta(seconds=3)):
                         raise ValueError("final_approval_invalid")
+                    if (settings.runtime_mode == "live" or admission is not None) and (
+                            admission is None or not admission.is_current()):
+                        raise ValueError("expired_kis_admission")
                     transport_started = True
 
                 marker = _before_cash_send.set(guard)
