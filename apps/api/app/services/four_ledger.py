@@ -27,6 +27,7 @@ _ETF = {"plain": {"069500", "114260"}, "leveraged": {"069500", "114260", "122630
 _FUND_SYMBOLS = set().union(*_ETF.values())
 _STOCK = {"short", "signal"}
 _ACTIVE = {"reserved", "bound", "partial", "unknown"}
+_ETF_LOTS = 5
 _MAX_INT = 2**63 - 1
 
 _SCHEMA = (
@@ -68,7 +69,7 @@ def _identity(value: str) -> str:
 
 
 def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
-    if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (5 if strategy in _ETF else 1):
+    if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (_ETF_LOTS if strategy in _ETF else 1):
         raise ValueError("invalid strategy or lot")
     mode, stock_capital = db.execute("SELECT mode, stock_capital FROM funding").fetchone()
     # An odd stock won remains unallocated. Only settled ETF funds back the ten lots.
@@ -230,6 +231,7 @@ class FourLedger:
     def reserve(
         self, key: str, strategy: str, symbol: str, side: str, quantity: int, limit_price: int, *,
         lot: int = 0, fee_buffer: int = 0, metadata: dict[str, Any] | None = None, exclusive_entry: bool = False,
+        etf_pair: tuple[int, int] | None = None,
     ) -> dict:
         """Only a newly created reservation may trigger a single broker attempt."""
         if (side not in ("buy", "sell") or len(_identity(symbol)) != 6 or not symbol.isascii()
@@ -263,6 +265,37 @@ class FourLedger:
             if db.execute("SELECT 1 FROM latest WHERE state='unknown' LIMIT 1").fetchone():
                 raise ValueError("unconfirmed broker order")
             funds_state = _book(db, strategy, lot)
+            if strategy == "leveraged" and (symbol, side) in (("122630", "buy"), ("069500", "sell")):
+                # Lock ownership and both pending legs in the reservation transaction.
+                # Pending 2x sales cannot fund an ordinary reduction before settlement.
+                if etf_pair is None:
+                    raise ValueError("backing quotes required")
+                bid, ask = (_amount(n, 1) for n in etf_pair)
+                units = funds_state["holdings"]
+                ordinary = units.get("069500", 0) - funds_state["reserved_sales"].get("069500", 0)
+                leveraged = units.get("122630", 0)
+                if side == "buy":
+                    leveraged += quantity
+                else:
+                    ordinary -= quantity
+                if limit_price != (ask if side == "buy" else bid):
+                    raise ValueError("ETF limit differs from executable quote")
+                if funds_state["reserved"] or leveraged * ask > ordinary * bid:
+                    raise ValueError("leverage requires settled backing")
+                # Price drift in another lot must count against the portfolio cap.
+                # Charge pending 2x buys in full. Give no credit for pending sales.
+                for slot in range(_ETF_LOTS):
+                    if slot != lot:
+                        other = _book(db, strategy, slot)
+                        ordinary += other["holdings"].get("069500", 0) - other["reserved_sales"].get("069500", 0)
+                        leveraged += other["holdings"].get("122630", 0)
+                leveraged += db.execute(
+                    "SELECT COALESCE(SUM(quantity - filled_qty), 0) FROM latest "
+                    "WHERE strategy='leveraged' AND symbol='122630' AND side='buy' "
+                    "AND state IN ('reserved','bound','partial','unknown')"
+                ).fetchone()[0]
+                if leveraged * ask > ordinary * bid:
+                    raise ValueError("insufficient combined backing")
             if exclusive_entry and (
                 strategy not in _STOCK or side != "buy" or funds_state["holdings"].get(symbol)
                 or db.execute(

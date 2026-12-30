@@ -58,6 +58,10 @@ def _reserve(context, lane="signal", symbol="005930"):
         ledger.initialize_live(settings)
     else:
         ledger.initialize(2_000_000)
+    if symbol == "122630":
+        ledger.reserve("support", lane, "069500", "buy", 2, 10000)
+        ledger.bind("support", "20270104:KRX:101")
+        ledger.apply("support", "20270104:KRX:101", filled_qty=2, filled_value=20000, fees=0)
     ledger.reserve(
         context["key"],
         lane,
@@ -65,6 +69,7 @@ def _reserve(context, lane="signal", symbol="005930"):
         "buy",
         2,
         10_000,
+        etf_pair=(10000, 10000) if symbol == "122630" else None,
         metadata={
             "session": NOW.date().isoformat(),
             "expires_at": (NOW + timedelta(seconds=3)).isoformat(),

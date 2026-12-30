@@ -67,7 +67,7 @@ def _etfs(ledger, stage):
         """
 import sys,json,runpy
 exercise=runpy.run_path('tests/four_etf_lab.py')['exercise']
-print(json.dumps(exercise(*json.load(sys.stdin))))
+print(json.dumps(exercise(*json.load(sys.stdin), half=True)))
 """,
         [funds, stage],
     )
@@ -153,7 +153,7 @@ def test_same_symbol_four_strategy_round_trip_and_restart(lab, tmp_path):
     ledger.initialize(4_000_000)
     _etf_window(lab, ledger, "open")
     assert ledger.snapshot("plain")["holdings"] == {"069500": 99}
-    assert ledger.snapshot("leveraged")["holdings"] == {"069500": 25, "122630": 65}
+    assert ledger.snapshot("leveraged")["holdings"] == {"069500": 50, "122630": 43}
     entries = _stocks()
     for candidate, book in entries:
         now = datetime.fromisoformat(book["observed_at"])
@@ -164,8 +164,8 @@ def test_same_symbol_four_strategy_round_trip_and_restart(lab, tmp_path):
     snapshot = broker.get_account_snapshot(TOKEN)
     assert {h.symbol: h.quantity for h in snapshot.holdings} == {
         "005930": 200,
-        "069500": 124,
-        "122630": 65,
+        "069500": 149,
+        "122630": 43,
     }
     for i, (candidate, book) in enumerate(entries):
         lane = candidate["strategy"]

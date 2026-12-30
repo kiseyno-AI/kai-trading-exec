@@ -83,7 +83,7 @@ def test_lost_receipt_blocks_new_reservations_until_reconciled(book, tmp_path):
 
 def test_cumulative_partial_refunds_and_completed_sales_reinvest_net_in_same_lot(book, tmp_path):
     args = ("a", "2027-01-04/1")
-    book.reserve("a", "leveraged", "122630", "buy", 10, 99_900, lot=3, fee_buffer=1_000)
+    book.reserve("a", "leveraged", "114260", "buy", 10, 99_900, lot=3, fee_buffer=1_000)
     book.bind(*args)
     totals = {"filled_qty": 4, "filled_value": 380_000, "fees": 100}
     partial = book.apply(*args, **totals)
@@ -92,18 +92,18 @@ def test_cumulative_partial_refunds_and_completed_sales_reinvest_net_in_same_lot
     assert restored.apply(*args, **totals) == partial
     assert restored.snapshot("leveraged", 3) == {
         "quarantined": False, "cash": 619_900, "reserved": 600_300, "available": 19_600,
-        "holdings": {"122630": 4}, "reserved_sales": {},
+        "holdings": {"114260": 4}, "reserved_sales": {},
     }
     cancelled = restored.apply(*args, **totals, cancelled=True)
     assert cancelled["state"] == "cancelled"
     assert restored.apply(*args, **totals, cancelled=True) == cancelled
     assert restored.snapshot("leveraged", 3)["available"] == 619_900
-    restored.reserve("sale", "leveraged", "122630", "sell", 4, 110_000, lot=3)
+    restored.reserve("sale", "leveraged", "114260", "sell", 4, 110_000, lot=3)
     restored.bind("sale", "2027-01-05/1")
     with pytest.raises(ValueError):
-        restored.reserve("other", "leveraged", "122630", "sell", 1, 110_000, lot=3)
+        restored.reserve("other", "leveraged", "114260", "sell", 1, 110_000, lot=3)
     restored.apply("sale", "2027-01-05/1", filled_qty=1, filled_value=110_000, fees=30)
-    assert restored.snapshot("leveraged", 3)["reserved_sales"] == {"122630": 3}
+    assert restored.snapshot("leveraged", 3)["reserved_sales"] == {"114260": 3}
     closed = restored.apply("sale", "2027-01-05/1", filled_qty=4, filled_value=450_000, fees=200)
     assert closed["state"] == "filled"
     assert restored.snapshot("leveraged", 3)["available"] == 1_069_700
