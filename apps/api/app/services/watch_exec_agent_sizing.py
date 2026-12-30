@@ -22,6 +22,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from app.broker.base import BrokerAccountSnapshot, BrokerAdapter, BrokerAdapterError
 from app.core.config import Settings
+from app.core.krx_hours import closed_day
 from app.db.sqlite_diagnostics import sqlite_write_lock
 from app.models.runtime import (
     BrokerOrder,
@@ -899,8 +900,8 @@ def _next_open_window_missed(
         # KRX next-open authority remains usable throughout its target trading
         # date.  Late pipeline/handoff completion must reach the current quote,
         # calendar and broker safety boundaries instead of being destroyed at
-        # the 09:00 sizing boundary.  It expires only after the target date.
-        if plan.market_date.weekday() >= 5:
+        # the opening sizing boundary.  It expires only after the target date.
+        if closed_day(plan.market_date):
             return True
         timezone = ZoneInfo(
             settings.market_timezone if settings is not None else "Asia/Seoul"

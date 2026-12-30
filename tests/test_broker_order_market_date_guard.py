@@ -92,3 +92,20 @@ def test_weekend_guard_does_not_block_non_domestic_assets() -> None:
         )
         is None
     )
+
+
+def test_announced_krx_closures_and_delayed_open_also_gate_unrouted_live_orders() -> None:
+    def block(stamp: datetime, exchange: str = "KRX"):
+        return _domestic_equity_market_date_block(
+            settings=Settings(runtime_mode="live", domestic_order_session_routing_enabled=False),
+            adapter=_adapter("kis"),
+            command=_command(exchange=exchange),
+            now=stamp,
+        )
+
+    for stamp in (datetime(2026, 12, 31, 2, tzinfo=UTC), datetime(2027, 1, 1, 2, tzinfo=UTC)):
+        assert block(stamp)["reason"] == "domestic_equity_market_closed_holiday"
+    assert block(datetime(2027, 1, 4, 0, 59, tzinfo=UTC))["reason"] == "domestic_equity_delayed_open"
+    assert block(datetime(2027, 1, 4, 1, tzinfo=UTC)) is None
+    assert block(datetime(2027, 1, 4, 1, tzinfo=UTC), "NXT")["reason"] == "domestic_equity_delayed_open"
+    assert block(datetime(2027, 1, 4, 1, 0, 30, tzinfo=UTC), "NXT") is None

@@ -9,6 +9,7 @@ import re
 from threading import Lock
 from zoneinfo import ZoneInfo
 
+from app.core.krx_hours import closed_day, delayed_open, opening_hours
 
 _SEOUL = ZoneInfo('Asia/Seoul')
 _SOURCES = ('kis_exchange_orderbook_midpoint', 'kis_exchange_trade_price')
@@ -29,7 +30,7 @@ def _key(symbol: object, market_date: object) -> tuple[str, str] | None:
     try:
         day = market_date.isoformat() if type(market_date) is date else str(market_date)
         parsed = date.fromisoformat(day)
-        return (day, symbol) if parsed.isoformat() == day and parsed.weekday() < 5 else None
+        return (day, symbol) if parsed.isoformat() == day and not closed_day(parsed) else None
     except (TypeError, ValueError):
         return None
 
@@ -52,12 +53,17 @@ class StockObservationCache:
             price = Decimal(str(midpoint))
         except (InvalidOperation, ValueError):
             return
-        if (key is None or at is None or received is None or source not in _SOURCES
+        if key is None or at is None or received is None:
+            return
+        local = at.astimezone(_SEOUL)
+        # Other sessions can carry Core-certified extended hours.
+        latest = time(15, 30) if delayed_open(local.date()) else time(16, 30)
+        if (source not in _SOURCES
             or not price.is_finite() or price <= 0
             or not 0 <= (received - at).total_seconds() <= 60
-            or at.astimezone(_SEOUL).date().isoformat() != key[0]
+            or local.date().isoformat() != key[0]
             or received.astimezone(_SEOUL).date().isoformat() != key[0]
-            or not time(9) <= at.astimezone(_SEOUL).time().replace(tzinfo=None) <= time(16, 30)):
+            or not opening_hours(local.date()).regular <= local.time() <= latest):
             return
         with self._lock:
             samples = self._samples.get(key, [])

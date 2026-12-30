@@ -8,6 +8,8 @@ import json
 import re
 from zoneinfo import ZoneInfo
 
+from app.core.krx_hours import closed_day, delayed_open, opening_hours
+
 
 _SEOUL = ZoneInfo('Asia/Seoul')
 _ONE = Decimal(1)
@@ -62,7 +64,9 @@ def validated_krx_session_bounds(
     if opens is None or closes is None:
         return None
     opens, closes = opens.astimezone(_SEOUL), closes.astimezone(_SEOUL)
-    if (session_date.weekday() >= 5 or opens.date() != session_date or closes.date() != session_date
+    if delayed_open(session_date) and (opens.time(), closes.time()) != (opening_hours(session_date).regular, time(15, 30)):
+        return None
+    if (closed_day(session_date) or opens.date() != session_date or closes.date() != session_date
         or (opens.time(), closes.time()) not in (
             (time(9), time(15, 30)), (time(10), time(15, 30)), (time(10), time(16, 30)),
         )):
@@ -95,7 +99,7 @@ def _historical_series(
     )
     capture, source_close = _at(packet.get('collected_at')), _at(packet.get('source_session_close_at'))
     if (bounds is None or capture is None or source_close is None
-        or source_close.astimezone(_SEOUL).date() != source_date or source_date.weekday() >= 5
+        or source_close.astimezone(_SEOUL).date() != source_date or closed_day(source_date)
         or source_close.astimezone(_SEOUL).time() not in (time(15, 30), time(16, 30))
         or not source_close <= capture < bounds[0]):
         return None
@@ -106,7 +110,7 @@ def _historical_series(
     if any(not isinstance(values, list) or len(values) != 21 for values in (dates, stock, index)):
         return None
     parsed_dates = [_date(value) for value in dates]
-    if (any(value is None or value.weekday() >= 5 for value in parsed_dates)
+    if (any(value is None or closed_day(value) for value in parsed_dates)
         or any(a >= b for a, b in zip(parsed_dates, parsed_dates[1:]))
         or parsed_dates[-1] != source_date
         or any(value != parsed.isoformat() for value, parsed in zip(dates, parsed_dates))):
@@ -261,7 +265,7 @@ def _evaluate(
                or _at(field_sources[side].get('observed_at')) != quote_at for side in ('bid', 'ask'))
         or not 0 <= (evaluated_at - quote_at).total_seconds() <= 60
         or quote_at.astimezone(_SEOUL).date() != evaluated_at.astimezone(_SEOUL).date()
-        or quote_at.astimezone(_SEOUL).weekday() >= 5
+        or closed_day(quote_at.astimezone(_SEOUL).date())
         or bid is None or ask is None or not 0 < bid <= ask):
         return _unavailable('untrusted_stock_quote')
     session_date = quote_at.astimezone(_SEOUL).date()

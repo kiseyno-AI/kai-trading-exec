@@ -918,6 +918,8 @@ export KAI_EXEC_ALLOW_AFTER_HOURS_SELL_ORDERS=true
 
 The `16:00-18:00` KST single-price session can route through KRX. The `18:00-20:00` session uses NXT for eligible symbols. Eligibility resolves from explicit order/plan metadata, then `KAI_EXEC_NXT_ELIGIBLE_SYMBOLS`, then the cached official NXT trading-target list. Automated NXT/SOR new buys remain fail closed because the current KIS evidence adapter cannot prove a same-venue executable ask; direct operator routing and protective sells retain the configured behavior. Restart Exec and verify `/runtime/status` after changing routing settings.
 
+The [KRX year-end notice](https://kind.krx.co.kr/external/2026/12/17/000119/20261216003059/99303.htm) closes December 31, 2026 and January 1, 2027. On January 4 in Seoul the pre-open close-price window runs 09:30–09:40, the existing final-ten-minute auction policy runs 09:50–10:00, and the regular market runs 10:00–15:30. [NXT skips its pre-market and starts at 10:00:30](https://www.yna.co.kr/view/AKR20261217068000008). Existing route opt-ins still apply. Jobs saved against an earlier opening wait until 10:00 and repeat the usual broker calendar and order checks. No holding deadline, closing auction, or US trading hours move with the later open.
+
 ### Trade feedback and weekly review
 
 The autonomous watch-sizing worker now refreshes a missing, corrupt, wrong-version, wrong-mode, or stale feedback artifact before requesting agent sizing. Artifact replacement is atomic, so readers either see the prior complete report or the new complete report. A generation failure stops that sizing cycle instead of silently treating broken feedback as current.

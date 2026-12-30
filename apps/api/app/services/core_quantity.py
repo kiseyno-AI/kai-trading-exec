@@ -9,6 +9,7 @@ from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, object_session, selectinload
 
+from app.core.krx_hours import delayed_open, is_regular, regular_open
 from app.api.schemas.execution import CoreSizedQuantityPolicy, CoreQuantityRevisionRequest, PlaceOrderRequest
 from app.models.runtime import BrokerOrder, ExecutionPlan, ExecutionPlanItem, ExecutionPlanItemAudit, ExecutionJob, new_id
 from app.services.broker_order_state import CAPITAL_RESERVING_ORDER_STATUSES
@@ -654,7 +655,7 @@ def executable_core_quantity_state(
     if not policy.calculated_at <= now < policy.valid_until:
         return None
     local = now.astimezone(KST)
-    if local.date() != item.plan.market_date or not time(9) <= local.time() < time(15, 30):
+    if local.date() != item.plan.market_date or not is_regular(local):
         return None
     state = core_quantity_state(db=db, item=item, exclude_order_id=exclude_order_id)
     return None if state['submission_uncertain'] else state
@@ -668,10 +669,14 @@ def executable_core_quantity(*, db: Session, item: ExecutionPlanItem, now: datet
 def core_quantity_wait_until(*, db: Session, item: ExecutionPlanItem, now: datetime | None = None) -> datetime | None:
     now = now or utc_now()
     policy = _quantity_policy(item.quantity_policy)
-    if now < policy.calculated_at < policy.valid_until:
+    ready_at = policy.calculated_at
+    market_date = item.plan.market_date
+    if delayed_open(market_date):
+        ready_at = max(ready_at, regular_open(market_date).astimezone(UTC))
+    if now < ready_at < policy.valid_until:
         state = core_quantity_state(db=db, item=item)
         if state['remaining_quantity'] and not state['submission_uncertain']:
-            return policy.calculated_at
+            return ready_at
     return None
 
 

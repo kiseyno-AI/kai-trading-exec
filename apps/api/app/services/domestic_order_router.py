@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, time
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from app.core.config import Settings
+from app.core.krx_hours import closed_day, next_regular_open, opening_hours
 from app.services.nxt_eligibility import is_nxt_eligible_symbol
 
 KST = ZoneInfo("Asia/Seoul")
@@ -38,6 +39,7 @@ def resolve_domestic_order_route(
     local_now = _localize(now)
     metadata = metadata or {}
     session = domestic_market_session(local_now)
+    hours = opening_hours(local_now.date())
     route_preference = settings.nxt_order_route_preference.strip().lower()
     protective = purpose in {"protective_stop", "stop_sell"}
 
@@ -49,7 +51,8 @@ def resolve_domestic_order_route(
         return is_nxt_eligible_symbol(settings=settings, symbol=symbol)
 
     if session == "krx_regular":
-        if settings.allow_nxt_main_orders and _prefer_nxt(route_preference) and nxt_eligible():
+        if (local_now.time() >= hours.nxt_main and settings.allow_nxt_main_orders
+                and _prefer_nxt(route_preference) and nxt_eligible()):
             return _submit(
                 local_now=local_now,
                 exchange="NXT" if route_preference == "nxt" else "SOR",
@@ -62,7 +65,7 @@ def resolve_domestic_order_route(
             )
         return _submit(
             local_now=local_now,
-            exchange="KRX" if requested_exchange != "SOR" else "SOR",
+            exchange="SOR" if requested_exchange == "SOR" and local_now.time() >= hours.nxt_main else "KRX",
             session="krx_regular",
             order_type=desired_order_type,
             limit_price=limit_price,
@@ -103,7 +106,7 @@ def resolve_domestic_order_route(
         )
 
     if session == "krx_preopen_close":
-        if settings.allow_nxt_pre_orders and _prefer_nxt(route_preference) and nxt_eligible():
+        if hours.nxt_pre and settings.allow_nxt_pre_orders and _prefer_nxt(route_preference) and nxt_eligible():
             return _submit(
                 local_now=local_now,
                 exchange="NXT",
@@ -201,16 +204,18 @@ def resolve_domestic_order_route(
 
 
 def domestic_market_session(now: datetime) -> str:
-    local_time = _localize(now).timetz().replace(tzinfo=None)
-    if time(8, 0) <= local_time < time(8, 30):
-        return "nxt_pre"
-    if time(8, 30) <= local_time < time(8, 40):
+    local = _localize(now)
+    if closed_day(local.date()):
+        return "closed"
+    local_time = local.time()
+    hours = opening_hours(local.date())
+    if hours.preopen_close <= local_time < hours.preopen_end:
         return "krx_preopen_close"
-    if time(8, 40) <= local_time < time(8, 50):
+    if hours.nxt_pre and time(8) <= local_time < hours.auction:
         return "nxt_pre"
-    if time(8, 50) <= local_time < time(9, 0):
+    if hours.auction <= local_time < hours.regular:
         return "krx_opening_call_auction"
-    if time(9, 0) <= local_time < time(15, 30):
+    if hours.regular <= local_time < time(15, 30):
         return "krx_regular"
     if time(15, 30) <= local_time < time(15, 40):
         return "nxt_after_acceptance"
@@ -235,7 +240,9 @@ def nxt_catalogue_sync_enabled(settings: Settings) -> bool:
     )
 
 
-def domestic_session_has_enabled_route(*, settings: Settings, session: str) -> bool:
+def domestic_session_has_enabled_route(
+    *, settings: Settings, session: str, nxt_pre_available: bool = True,
+) -> bool:
     """Return whether any configured domestic route can act in ``session``.
 
     This is intentionally conservative and symbol-agnostic. The order router
@@ -254,7 +261,7 @@ def domestic_session_has_enabled_route(*, settings: Settings, session: str) -> b
         return bool(
             settings.allow_krx_pre_open_offhours_orders
             or (
-                settings.allow_nxt_pre_orders
+                nxt_pre_available and settings.allow_nxt_pre_orders
                 and _prefer_nxt(settings.nxt_order_route_preference.strip().lower())
             )
         )
@@ -318,7 +325,7 @@ def _defer_or_block(
     protective: bool,
     reason: str,
 ) -> RouteDecision:
-    next_retry_at = _next_regular_session(local_now).astimezone(UTC)
+    next_retry_at = next_regular_open(local_now).astimezone(UTC)
     return RouteDecision(
         action="defer" if protective or side == "sell" else "block",
         exchange="KRX",
@@ -343,13 +350,6 @@ def _localize(now: datetime) -> datetime:
     if now.tzinfo is None:
         return now.replace(tzinfo=KST)
     return now.astimezone(KST)
-
-
-def _next_regular_session(local_now: datetime) -> datetime:
-    candidate = local_now.replace(hour=9, minute=0, second=0, microsecond=0)
-    if local_now.time() >= time(9, 0):
-        candidate += timedelta(days=1)
-    return candidate
 
 
 def _prefer_nxt(route_preference: str) -> bool:

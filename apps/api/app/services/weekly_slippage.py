@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload, undefer
 
 from app.broker.kis import kis_domestic_average_fill_price
+from app.core.krx_hours import closed_day, is_regular, opening_hours, regular_open
 from app.models.runtime import BrokerOrder, BrokerOrderEvent, ExecutionFill
 from app.services.artifact_integrity import attach_artifact_integrity
 from app.services.execution_liquidity import POLICY_VERSION, RECENT_WINDOW_SECONDS
@@ -85,7 +86,7 @@ def _broker_time(row: dict[str, Any]) -> datetime | None:
 
 def _regular(stamp: datetime) -> bool:
     # Exclude the closing auction even when the route tag still says krx_regular.
-    return stamp.weekday() < 5 and time(9) <= stamp.time() < time(15, 20)
+    return is_regular(stamp) and stamp.time() < time(15, 20)
 
 
 def _measure(
@@ -174,9 +175,9 @@ def _turnover_band(order: BrokerOrder, book: dict[str, Any]) -> str:
         or not recent or not cumulative or recent > cumulative
         or not start or not end or not evaluated or not submitted
         or not start < end <= evaluated <= submitted or start.date() != submitted.date()
-        or start.time() < time(9) or type(seconds) is not int or type(max_age) is not int
+        or not is_regular(start) or type(seconds) is not int or type(max_age) is not int
         or not 60 <= seconds <= RECENT_WINDOW_SECONDS or (end - start).total_seconds() != seconds
-        or (seconds != RECENT_WINDOW_SECONDS and start.time() != time(9))
+        or (seconds != RECENT_WINDOW_SECONDS and start != regular_open(start.date()))
         or not 0 <= (submitted - end).total_seconds() <= max_age <= 180
     ):
         return "unknown"
@@ -185,13 +186,14 @@ def _turnover_band(order: BrokerOrder, book: dict[str, Any]) -> str:
 
 
 def _bands(stamp: datetime, order: BrokerOrder, book: dict[str, Any]) -> dict[str, str]:
-    if time(8, 30) <= stamp.time() < time(9) and stamp.weekday() < 5:
+    hours = opening_hours(stamp.date())
+    if hours.preopen_close <= stamp.time() < hours.regular and not closed_day(stamp.date()):
         period = "opening_auction"
-    elif time(15, 20) <= stamp.time() < time(15, 30) and stamp.weekday() < 5:
+    elif time(15, 20) <= stamp.time() < time(15, 30) and not closed_day(stamp.date()):
         period = "closing_auction"
     elif not _regular(stamp):
         period = "outside_regular"
-    elif stamp.time() < time(9, 30):
+    elif stamp < regular_open(stamp.date()) + timedelta(minutes=30):
         period = "first_30min"
     elif stamp.time() >= time(14, 50):
         period = "last_30min"
