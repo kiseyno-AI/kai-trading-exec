@@ -189,3 +189,75 @@ def test_later_special_session_deadline_does_not_disable_exits(ledger):
     now = NOW + timedelta(days=2)
     order = reserve_exit(ledger, row["key"], book(10000, now), now=now)
     assert order["metadata"]["reason"] == "expiry"
+
+
+def _paired(ledger, symbol, side, quantity, *, age=0, other_bid=10000):
+    from app.services.four_execution import reserve_etf
+
+    now = NOW.replace(minute=0, second=10)
+    quotes = {s: {"bid": other_bid if s != symbol else 10000, "ask": 10000,
+                  "as_of": (now - timedelta(seconds=age if s != symbol else 0)).isoformat()}
+              for s in ("069500", "122630")}
+    return reserve_etf(
+        ledger, {"strategy": "leveraged", "lot": 0, "side": side, "symbol": symbol,
+                 "limit_price": 10000, "quantity": quantity},
+        session=str(now.date()), window="open", now=now, quotes=quotes, fee_buffer=0,
+    )
+
+
+def _hold(ledger, symbol, quantity):
+    key = "seed-" + symbol
+    ledger.reserve(key, "leveraged", symbol, "buy", quantity, 10000, etf_pair=(10000, 10000))
+    ledger.bind(key, key)
+    ledger.apply(key, key, filled_qty=quantity, filled_value=quantity * 10000, fees=0)
+
+
+def test_leverage_cannot_exceed_settled_ordinary_value_or_outlive_backing_quote(ledger):
+    _hold(ledger, "069500", 25)
+    with pytest.raises(ValueError, match="backing"):
+        _paired(ledger, "122630", "buy", 26)
+    row = _paired(ledger, "122630", "buy", 25, age=4)
+    assert datetime.fromisoformat(row["metadata"]["expires_at"]) == NOW.replace(minute=0, second=11)
+    with pytest.raises(ValueError, match="backing"):
+        _paired(ledger, "069500", "sell", 1)
+
+
+def test_pending_leverage_sale_does_not_release_ordinary_backing(ledger):
+    _hold(ledger, "069500", 25)
+    _hold(ledger, "122630", 24)
+    _paired(ledger, "122630", "sell", 24)
+    with pytest.raises(ValueError, match="backing"):
+        _paired(ledger, "069500", "sell", 2)
+    with pytest.raises(ValueError, match="backing"):
+        _paired(ledger, "069500", "sell", 1, age=5)
+    assert _paired(ledger, "069500", "sell", 1)["created"]
+
+
+def test_backing_is_checked_under_the_ledger_lock_even_without_planner(ledger):
+    _hold(ledger, "069500", 25)
+    with pytest.raises(ValueError, match="backing"):
+        ledger.reserve("oversized", "leveraged", "122630", "buy", 26, 10000, etf_pair=(10000, 10000))
+    assert len(ledger.orders()) == 1
+
+
+def test_price_drift_in_another_lot_cannot_create_a_combined_breach(ledger):
+    for symbol, qty in (("069500", 20), ("122630", 21)):
+        ledger.reserve(symbol, "leveraged", symbol, "buy", qty, 10000, lot=2, etf_pair=(10500, 10000))
+        ledger.bind(symbol, symbol)
+        ledger.apply(symbol, symbol, filled_qty=qty, filled_value=qty * 10000, fees=0)
+    _hold(ledger, "069500", 25)
+    with pytest.raises(ValueError, match="backing"):
+        _paired(ledger, "122630", "buy", 25)
+    assert _paired(ledger, "122630", "buy", 24)["created"]
+
+
+def test_mock_book_cannot_skip_backing_and_reducing_2x_needs_no_pair(ledger):
+    _hold(ledger, "069500", 10)
+    with pytest.raises(ValueError, match="backing"):
+        ledger.reserve("skip", "leveraged", "122630", "buy", 1, 10000)
+    with pytest.raises(ValueError, match="backing"):
+        _paired(ledger, "122630", "buy", 1, age=5)
+    with pytest.raises(ValueError, match="backing"):
+        _paired(ledger, "122630", "buy", 1, other_bid=10005)
+    _hold(ledger, "122630", 10)
+    assert ledger.reserve("reduce", "leveraged", "122630", "sell", 10, 9000)["created"]
