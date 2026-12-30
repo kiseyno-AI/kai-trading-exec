@@ -1,4 +1,4 @@
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -25,6 +25,13 @@ from test_broker_auth import RecordingHttpClient
 from test_four_execution import NOW, book, entry, fill
 
 account = test_four_origin.account
+
+
+@pytest.fixture(autouse=True)
+def settlement_clock():
+    with patch("app.services.four_settlement.datetime", wraps=datetime) as clock:
+        clock.now.return_value = NOW.astimezone(UTC)
+        yield clock
 
 
 @pytest.fixture
@@ -74,7 +81,9 @@ def submitted(db, simulation, side="buy"):
         clock.now.return_value = NOW.astimezone(UTC)
         config.return_value.api_base_url = "https://offline.invalid"
         result = adapter.reconcile_order("offline", "00007", expected_symbol=row["symbol"], submitted_at=NOW)
-    return {"db": db, "settings": settings, "row": ledger.order(row["key"]), "result": result}
+    # Older rehearsal fixtures predate the per-receipt flag introduced by #392.
+    bound = {"fees_provisional": False, **ledger.order(row["key"])}
+    return {"db": db, "settings": settings, "row": bound, "result": result}
 
 
 def import_costs(args, parts=(("1", "0"), ("2", "5"))):
@@ -110,7 +119,7 @@ def test_authoritative_shares_survive_missing_charges_but_no_sale_cash_is_releas
     assert proof.shares_delta == (10 if side == "buy" else -10)
     assert proof.cash_provisional and proof.fees is None
     assert proof.reusable_proceeds_krw == 0
-    assert account[1].order(args["row"]["key"]) == args["row"]
+    assert {"fees_provisional": False, **account[1].order(args["row"]["key"])} == args["row"]
     assert not db.new and not db.dirty
 
 
@@ -195,7 +204,8 @@ def test_partial_settlement_replay_cannot_release_proceeds_twice(db, account):
     result["payload"]["order"].update(tot_ccld_qty="5", rmn_qty="5", tot_ccld_amt="49995", avg_prvs="9999")
     proof = verified_four_settlement(**args)
     assert proof.shares_delta == -5 and proof.reusable_proceeds_krw == 49994
-    args["row"] = apply_receipt(account[1], proof.key, result, fees=proof.fees)
+    updated = apply_receipt(account[1], proof.key, result, fees=proof.fees)
+    args["row"] = {"fees_provisional": False, **updated}
     replay = verified_four_settlement(**args)
     assert replay.shares_delta == replay.reusable_proceeds_krw == 0
 
@@ -238,3 +248,42 @@ def test_partial_cancel_retains_confirmed_shares_without_clearing_charges(db, ac
     raw.update(tot_ccld_qty="5", tot_ccld_amt="49995", avg_prvs="9999", cncl_yn="Y", cnc_cfrm_qty="5")
     proof = verified_four_settlement(**args)
     assert proof.cancelled and proof.shares_delta == 5 and proof.fees is None
+
+
+@pytest.mark.parametrize("age", [-1, 31])
+def test_replay_cannot_clear_a_hold_from_stale_or_future_observation(db, account, settlement_clock, age):
+    args = submitted(db, account, "sell")
+    import_costs(args)
+    args["row"].update(state="filled", filled_qty=10, filled_value=99995, fees_provisional=True)
+    settlement_clock.now.return_value = NOW + timedelta(seconds=age)
+    with pytest.raises(ValueError):
+        verified_four_settlement(**args)
+
+
+def test_recent_query_for_a_past_session_can_still_confirm_late_charges(db, account, settlement_clock):
+    args = submitted(db, account, "sell")
+    import_costs(args)
+    later = NOW + timedelta(days=1)
+    args["result"]["observed_at"] = later.isoformat()
+    settlement_clock.now.return_value = later + timedelta(seconds=30)
+    assert verified_four_settlement(**args).fees == 8
+
+
+@pytest.mark.parametrize("value", ["missing", None, 1, "false"])
+def test_missing_or_ambiguous_hold_status_cannot_be_assumed_settled(db, account, value):
+    args = submitted(db, account, "sell")
+    import_costs(args)
+    args["row"].update(state="filled", filled_qty=10, filled_value=99995, fees_provisional=value)
+    if value == "missing":
+        del args["row"]["fees_provisional"]
+    with pytest.raises(ValueError):
+        verified_four_settlement(**args)
+
+
+def test_unexpected_charge_schema_error_is_observable_and_preserves_protection(db, account, caplog):
+    args = submitted(db, account)
+    with patch("app.services.four_settlement._exact_charges", side_effect=TypeError("private raw data")):
+        proof = verified_four_settlement(**args)
+    assert proof.shares_delta == 10 and proof.fees is None
+    assert "four_settlement_cost_evidence_invalid" in caplog.text
+    assert "TypeError" in caplog.text and "private raw data" not in caplog.text

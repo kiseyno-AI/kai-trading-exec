@@ -5,9 +5,10 @@ shares and gross KRW independently of cost attribution. A provisional result is
 never a zero-fee receipt. Keep proceeds unavailable, retain protection for the
 confirmed shares, and do not pass it to FourLedger.apply as a completed settlement.
 """
+import logging
 import re
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import and_, select
@@ -39,6 +40,11 @@ from app.services.position_identity import (
     execution_scope_payload,
     stable_account_scope_hmac_key,
 )
+
+_logger = logging.getLogger(__name__)
+# The adapter timestamps a query at request start on this same host. This bound
+# applies to the query, so a fresh lookup can settle a prior trading session.
+_MAX_QUERY_AGE = timedelta(seconds=30)
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,8 @@ def _exact_charges(
 ) -> tuple[Decimal, Decimal] | None:
     """Use the audited per-fill importer only. An aggregate or a gap proves no rate."""
     f, audit = ExecutionFill, RuntimeRemediationEvent
+    # ExecutionFill has no mode field. Its FK targets the exact primary key
+    # selected by mode in _bound_order. The independent audit is mode-bound too.
     query = select(
         f.id, f.broker_fill_id, f.symbol, f.side, f.quantity, f.price, f.quote_notional,
         f.filled_at, f.payload, f.transaction_cost, f.transaction_cost_source,
@@ -181,6 +189,9 @@ def verified_four_settlement(*, db: Session, settings: Settings, row: dict, resu
         raise ValueError("unverified KIS account")
     try:
         with db.no_autoflush:
+            provisional = row["fees_provisional"]
+            if type(provisional) is not bool:
+                raise ValueError("invalid Four settlement flag")
             day = date.fromisoformat(row["metadata"]["session"])
             number = result["broker_order_id"]
             request = result["request_metadata"]
@@ -192,6 +203,8 @@ def verified_four_settlement(*, db: Session, settings: Settings, row: dict, resu
             pk, submitted = _bound_order(db, settings, row, day, number)
             raw = result["payload"]["order"]
             observed = datetime.fromisoformat(result["observed_at"])
+            if not timedelta(0) <= datetime.now(UTC) - observed <= _MAX_QUERY_AGE:
+                raise ValueError("invalid KIS observation time")
             period = _daily_ccld_period_division(submitted_at=submitted, observed_at=observed)
             if (request["tr_id"] != _daily_ccld_transaction_id(settings.runtime_mode, period_division=period)
                     or request["params"] != _reconcile_order_params(
@@ -227,14 +240,16 @@ def verified_four_settlement(*, db: Session, settings: Settings, row: dict, resu
                     raise ValueError("unconfirmed KIS remainder")
             try:
                 costs = _exact_charges(db, settings.runtime_mode, pk, number, row, qty, gross, submitted, observed)
-            except (ArithmeticError, AttributeError, TypeError, ValueError):
+            except (ArithmeticError, AttributeError, TypeError, ValueError) as exc:
+                # Keep confirmed shares protectable without logging account data.
+                _logger.warning("four_settlement_cost_evidence_invalid error=%s", type(exc).__name__)
                 costs = None
             fee, tax = costs or (None, None)
             proceeds = 0
             if not buying and costs is not None:
                 # The book withholds the entire provisional sale. Once cleared,
                 # subsequent partial receipts contribute only their net delta.
-                prior_credit = 0 if row.get("fees_provisional") is True else row["filled_value"] - row["fees"]
+                prior_credit = 0 if provisional else row["filled_value"] - row["fees"]
                 proceeds = max(0, gross - int(sum(costs)) - prior_credit)
             return FourSettlement(row["key"], row["broker_id"], qty, gross, delta if buying else -delta,
                                   fee, tax, proceeds, cancelled)
