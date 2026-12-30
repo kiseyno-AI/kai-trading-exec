@@ -36,6 +36,7 @@ class MockBook(FourLedger):
             if not db.get(RuntimeControlState, "global"):
                 db.add(RuntimeControlState(id="global", mode="mock", paused=False))
                 db.commit()
+        # Force a fresh connection to the persisted plan database.
         self.engine.dispose()
 
     def context(self, order, now):
@@ -48,7 +49,7 @@ class MockBook(FourLedger):
             inventory_digest=four_inventory_digest(row, self.orders()),
         )
         return {"settings": self.settings, "ledger_path": self.path, "key": row["key"],
-                    "now": now, "read_approval": lambda **_: proof}
+                "now": now, "read_approval": lambda **_: proof}
 
     def command(self, order, now):
         ctx = self.context(order, now)
@@ -96,3 +97,23 @@ def test_outer_transaction_owns_staged_plan(tmp_path):
         stage_four_origin(db=db, **ctx)
         db.rollback()
         assert not db.query(ExecutionPlanItem).count()
+
+
+@pytest.mark.parametrize("change", ["revoked", "expired", "digest"])
+def test_approved_staging_cannot_replay_after_evidence_changes(tmp_path, change):
+    ledger = MockBook(tmp_path / "model.db")
+    ledger.initialize(4_000_000)
+    order = entry(ledger)
+    ctx = ledger.context(order, NOW)
+    command = ledger.command(order, NOW)
+    proof = ctx["read_approval"]()
+    if change == "expired":
+        ctx["now"] = proof.expires_at
+    else:
+        changed = None if change == "revoked" else proof.model_copy(update={"reservation_digest": "0" * 64})
+        ctx["read_approval"] = lambda **_: changed
+    with Session(ledger.engine) as db:
+        with pytest.raises(ValueError, match="approval"):
+            stage_four_origin(db=db, **ctx)
+        assert db.get(ExecutionPlanItem, command.execution_plan_item_id).status == "contract_quarantined"
+        assert ledger.order(order["key"])["state"] == "reserved"

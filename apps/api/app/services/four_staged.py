@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.models.runtime import ExecutionPlanItem
 from app.services.account_drawdown_recovery import recovery_account_fingerprint
-from app.services.four_dispatch import _execution_gaps
+from app.services.four_dispatch import four_execution_gaps
 from app.services.four_ledger import FourLedger
 from app.services.four_origin import FourApproval, build_four_origin, verify_four_origin
 
@@ -26,10 +26,9 @@ def stage_four_origin(
     item_id = proposal.plan.items[0].id
     ledger = FourLedger(ledger_path, account_scope=recovery_account_fingerprint(settings),
                         mode=settings.runtime_mode)
-    row = ledger.order(key)
     # sqlite3 legacy transaction mode does not issue BEGIN on the first SAVEPOINT.
     connection = db.connection()
-    if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+    if connection.dialect.name == "sqlite" and not connection.connection.in_transaction:
         connection.exec_driver_sql("BEGIN")
     with db.begin_nested():
         if not db.get(ExecutionPlanItem, item_id, populate_existing=True):
@@ -40,6 +39,10 @@ def stage_four_origin(
             raise ValueError("plan_missing")
         verify_four_origin(settings=settings, ledger_path=ledger_path, key=key, item=item,
                            now=now, read_approval=read_approval)
-        if not row or _execution_gaps(settings, db, row, item_id, now) != ["contract_quarantined"]:
-            raise ValueError("runtime_rejected_staging")
+        row = ledger.order(key)
+        if not row or row["state"] != "reserved" or row["broker_id"]:
+            raise ValueError("reservation_unavailable")
+        gaps = four_execution_gaps(settings, db, row, item_id, now)
+        if gaps != ["contract_quarantined"]:
+            raise ValueError("runtime_rejected_staging", tuple(gaps))
     return item_id
