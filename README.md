@@ -1394,3 +1394,35 @@ At the submission boundary a caller must atomically claim a new reservation
 with claim_submission. A non-winning caller never sends. Read order(key) when
 recovering a missing acknowledgement, even if all quotes have since expired.
 Outstanding claims survive restart and require broker evidence to resolve.
+
+### Single reviewed KRX ex-rights correction
+
+The offline operator command covers the December 30, 2026 ex-rights event for
+448900 only (DART 20261216000206 and 20261229900907). The two new shares per
+original share are an entitlement. Only one reconciled, fully sellable share
+can be monitored. A changed balance requires separate reconciliation.
+
+```bash
+python scripts/recover_unsent_krx_stop.py --symbol 448900 \
+  --expected-stop "$ORIGINAL_STOP" --expected-target "$ORIGINAL_TARGET" \
+  --convert-reviewed-exits
+```
+
+Preview runs in a serializable read-only transaction. The command resolves
+the exact pending order, failed pre-send event and both original monitors.
+Its digest includes all of their IDs, both prices, the action and the filings.
+Review the preview, stop every dispatch writer, and recheck the same digest
+and flags before adding `--apply --dispatch-stopped --expected-digest "$DIGEST"`.
+Omitting `--convert-reviewed-exits` selects retirement with both exits held for
+manual review. Manual protection is then required. The two operations are
+mutually exclusive and single-use. The digest pins the reviewed identities
+and price inputs, immutable submission event evidence and fill data.
+Fresh holdings, event history and other evidence are
+rechecked inside the locked transaction because reconciliation can advance.
+
+Conversion supersedes both original monitors and creates two fresh identities
+with one third of each original price. Original Core prices, historical orders,
+fills, and fenced entry authority are preserved. Operator audit and the original
+entry family must corroborate each adjusted price. Both monitors require a
+trusted executable bid observed after conversion. The command makes no broker
+request, submits no order and does not replay an earlier trigger.

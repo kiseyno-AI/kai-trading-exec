@@ -11,3 +11,10 @@
 7. Implement restart-safe monitoring checkpoints and liveness reporting
 8. Add core-facing status/read endpoints
 9. Add integration tests for outage/restart/reconciliation cases
+
+
+## Reviewed ex-rights follow-up
+
+- After the 2026-12-30 operator window, retire the one-case CLI when its audit
+  has been reconciled. Keep adjusted exit proof and quote guards for any
+  outstanding converted lot. Reconcile the actual credited quantity separately.

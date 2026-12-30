@@ -331,28 +331,7 @@ def _verify_snapshot_review(
         },
         "retired_stop_not_proven",
     )
-    _require_fresh_position(settings, position, now)
-    raw = position.raw_payload
-    _require(
-        isinstance(raw, dict) and raw.get("exchange") == "KRX"
-        and m.position_identity_from_payload(raw) == m.position_identity_from_columns(position)
-        and m._position_for_monitoring_item(
-            settings=settings, item=stop, positions_by_symbol={position.symbol: position},
-        ) is position
-        and raw.get("holdings_coverage") == raw.get("open_orders_coverage") == "complete"
-        and raw.get("open_orders_error") is None
-        and isinstance(raw.get("open_orders"), dict) and raw["open_orders"].get("rt_cd") == "0"
-        and raw["open_orders"].get("output1") == []
-        and isinstance(raw.get("balance"), dict) and raw["balance"].get("rt_cd") == "0"
-        and isinstance(raw["balance"].get("output1"), list)
-        and all(isinstance(row, dict) for row in raw["balance"]["output1"]),
-        "incomplete_account_snapshot",
-    )
-    holdings = [row for row in raw["balance"]["output1"] if row.get("pdno") == position.symbol]
-    _require(
-        len(holdings) == 1 and holdings[0].get("hldg_qty") == holdings[0].get("ord_psbl_qty")
-        == str(position.quantity), "holding_reserved_or_changed",
-    )
+    _fresh_unreserved_holding(settings=settings, position=position, stop=stop, now=now)
     auth = stop.risk_context.get("protective_stop_reauthorization")
     reason = "protective_stop_position_observation_stale"
     _require(
@@ -387,3 +366,31 @@ def _verify_snapshot_review(
         and evaluated - observed > timedelta(seconds=settings.exec_agent_max_account_snapshot_age_seconds),
         "stale_observation_not_replaced",
     )
+
+
+def _fresh_unreserved_holding(
+    *, settings: Settings, position: ExecutionPosition, stop: ExecutionPlanItem, now: datetime,
+) -> dict:
+    _require_fresh_position(settings, position, now)
+    raw = position.raw_payload
+    _require(
+        isinstance(raw, dict) and raw.get("exchange") == "KRX"
+        and m.position_identity_from_payload(raw) == m.position_identity_from_columns(position)
+        and m._position_for_monitoring_item(
+            settings=settings, item=stop, positions_by_symbol={position.symbol: position},
+        ) is position
+        and raw.get("holdings_coverage") == raw.get("open_orders_coverage") == "complete"
+        and raw.get("open_orders_error") is None
+        and isinstance(raw.get("open_orders"), dict) and raw["open_orders"].get("rt_cd") == "0"
+        and raw["open_orders"].get("output1") == []
+        and isinstance(raw.get("balance"), dict) and raw["balance"].get("rt_cd") == "0"
+        and isinstance(raw["balance"].get("output1"), list)
+        and all(isinstance(row, dict) for row in raw["balance"]["output1"]),
+        "incomplete_account_snapshot",
+    )
+    holdings = [row for row in raw["balance"]["output1"] if row.get("pdno") == position.symbol]
+    _require(
+        len(holdings) == 1 and holdings[0].get("hldg_qty") == holdings[0].get("ord_psbl_qty")
+        == str(position.quantity), "holding_reserved_or_changed",
+    )
+    return holdings[0]

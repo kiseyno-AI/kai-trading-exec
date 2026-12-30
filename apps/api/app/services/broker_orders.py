@@ -689,6 +689,13 @@ def _preserved_krx_price_exit(
     if len(matches) != 1:
         return False
     row = matches[0]
+    from app.services.reviewed_krx_ex_rights import MARKER, reviewed_exit_price
+
+    original = _positive_decimal(row.get("trigger_price"))
+    price_matches = (
+        reviewed_exit_price(entry, exit_item, fill, original)
+        if MARKER in risk else original == exit_item.trigger_price
+    )
     return bool(
         row.get("side") == "sell" and row.get("symbol") == entry.symbol
         and row.get("exchange") == "KRX" and row.get("venue") == exit_item.venue == "kis"
@@ -699,7 +706,7 @@ def _preserved_krx_price_exit(
         and row.get("time_in_force") == exit_item.time_in_force
         and row["quantity_policy"].get("type") == "position_exit_from_entry"
         and exit_item.trigger_price is not None
-        and _positive_decimal(row.get("trigger_price")) == exit_item.trigger_price
+        and price_matches
         and ((row.get("limit_price") is None and exit_item.limit_price is None)
              or (exit_item.limit_price is not None and _positive_decimal(row.get("limit_price")) == exit_item.limit_price))
     )
