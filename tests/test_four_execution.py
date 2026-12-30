@@ -139,3 +139,53 @@ def test_wrong_receipt_does_not_create_inventory(ledger, change):
     with pytest.raises(ValueError):
         apply_receipt(ledger, key, result, fees=0)
     assert not ledger.snapshot("short")["holdings"]
+
+
+def test_one_submission_claim_depends_on_expiry_even_after_restart(ledger):
+    key = entry(ledger)["key"]
+    assert not ledger.claim_submission(key, now=NOW + timedelta(seconds=3))
+    assert ledger.order(key)["state"] == "rejected" and not ledger.active()
+
+
+def test_competing_submissions_and_crash_after_claim(ledger):
+    from concurrent.futures import ThreadPoolExecutor
+
+    key = entry(ledger)["key"]
+    with ThreadPoolExecutor(2) as pool:
+        results = list(
+            pool.map(lambda _: ledger.claim_submission(key, now=NOW), range(2))
+        )
+    assert sum(result is not None for result in results) == 1
+    assert ledger.order(key)["state"] == "unknown"
+    assert not ledger.claim_submission(key, now=NOW + timedelta(seconds=8))
+    assert ledger.snapshot("short")["reserved"] > 0
+
+
+def test_stock_entry_race_cannot_reserve_other_day_for_same_symbol(ledger):
+    entry(ledger)
+    with pytest.raises(ValueError, match="outstanding"):
+        ledger.reserve(
+            "later", "short", "005930", "buy", 1, 10000, exclusive_entry=True
+        )
+
+
+def test_later_special_session_deadline_does_not_disable_exits(ledger):
+    row = ledger.reserve(
+        "prior",
+        "signal",
+        "005930",
+        "buy",
+        1,
+        10000,
+        metadata={
+            "session": "2027-01-04",
+            "stop_price": 9600,
+            "target_price": 11000,
+            "close_exit_at": "2027-01-05T16:19:00+09:00",
+        },
+    )
+    ledger.bind(row["key"], "receipt")
+    ledger.apply(row["key"], "receipt", filled_qty=1, filled_value=10000)
+    now = NOW + timedelta(days=2)
+    order = reserve_exit(ledger, row["key"], book(10000, now), now=now)
+    assert order["metadata"]["reason"] == "expiry"

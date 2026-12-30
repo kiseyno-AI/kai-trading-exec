@@ -110,6 +110,8 @@ def _send(lab, ledger, order, now):
         limit_price=Decimal(order["limit_price"]),
         time_in_force="day",
     )
+    claim = ledger.claim_submission(order["key"], now=now)
+    assert claim and claim["state"] == "unknown"
     try:
         ack = broker.place_order(TOKEN, request)
     except BrokerAdapterError:

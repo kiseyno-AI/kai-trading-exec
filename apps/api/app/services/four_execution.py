@@ -24,8 +24,14 @@ def _local(now):
     return local
 
 
+def _deadline(value):
+    at = datetime.fromisoformat(value)
+    _require(at.utcoffset() is not None, "missing deadline zone")
+    return at.astimezone(KST)
+
+
 def _stamp(value):
-    return _local(datetime.fromisoformat(value))
+    return _local(_deadline(value))
 
 
 def _positive(*values):
@@ -91,16 +97,6 @@ def reserve_entry(
         "invalid risk or price",
     )
     key = f"{day}:{strategy}:{symbol}:entry"
-    if not ledger.order(key):
-        state = ledger.snapshot(strategy)
-        _require(
-            not state["holdings"].get(symbol)
-            and not any(
-                row["strategy"] == strategy and row["symbol"] == symbol
-                for row in ledger.active()
-            ),
-            "already held or outstanding",
-        )
     return ledger.reserve(
         key,
         strategy,
@@ -109,6 +105,7 @@ def reserve_entry(
         qty,
         price,
         fee_buffer=qty * cost,
+        exclusive_entry=True,
         metadata={
             k: candidate[k]
             for k in (
@@ -130,9 +127,10 @@ def reserve_exit(
 ) -> dict | None:
     local = _local(now)
     entry = ledger.order(parent)
+    if entry is None:
+        raise ValueError("missing entry")
     _require(
-        entry
-        and entry["strategy"] in ("short", "signal")
+        entry["strategy"] in ("short", "signal")
         and entry["side"] == "buy"
         and entry["filled_qty"] > 0,
         "unowned stock",
@@ -145,7 +143,7 @@ def reserve_exit(
         reason = "stop"
     elif bid >= meta["target_price"]:
         reason = "target"
-    elif local >= _stamp(meta["close_exit_at"]):
+    elif local >= _deadline(meta["close_exit_at"]):
         reason = "expiry"
     elif amended is True and entry["strategy"] == "signal":
         reason = "amendment"
@@ -246,9 +244,10 @@ def reserve_etf(
 def apply_receipt(ledger: FourLedger, key: str, result: dict, *, fees: int) -> dict:
     """Use exact KIS cumulative amount. Never estimate from the rounded average."""
     row = ledger.order(key)
+    if row is None:
+        raise ValueError("missing order")
     _require(
-        row
-        and row["broker_id"]
+        row["broker_id"]
         and result.get("status")
         in ("filled", "partially_filled", "open", "canceled", "rejected", "accepted"),
         "unconfirmed fill",

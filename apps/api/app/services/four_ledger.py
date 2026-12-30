@@ -11,8 +11,11 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from app.core.krx_hours import KST, is_regular
 
 # Both allocations can hold the ordinary index and the bond ETF. Only the
 # conditional allocation may additionally own the 2x fund.
@@ -80,7 +83,7 @@ def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
                 reserved += left * order["limit_price"] + max(0, order["fee_buffer"] - order["fees"])
             else:
                 sales[symbol] = sales.get(symbol, 0) + left
-    if any(qty < sales.get(symbol, 0) for symbol, qty in holdings.items()):
+    if any(holdings.get(s, 0) < sales.get(s, 0) for s in holdings.keys() | sales.keys()):
         raise ValueError("unreconciled strategy balance")
     return {
         "cash": cash, "reserved": reserved, "available": max(0, cash - reserved),
@@ -168,7 +171,7 @@ class FourLedger:
 
     def reserve(
         self, key: str, strategy: str, symbol: str, side: str, quantity: int, limit_price: int, *,
-        lot: int = 0, fee_buffer: int = 0, metadata: dict[str, Any] | None = None,
+        lot: int = 0, fee_buffer: int = 0, metadata: dict[str, Any] | None = None, exclusive_entry: bool = False,
     ) -> dict:
         """Only a newly created reservation may trigger a single broker attempt."""
         if (side not in ("buy", "sell") or len(_identity(symbol)) != 6 or not symbol.isascii()
@@ -202,6 +205,15 @@ class FourLedger:
             if db.execute("SELECT 1 FROM latest WHERE state='unknown' LIMIT 1").fetchone():
                 raise ValueError("unconfirmed broker order")
             funds_state = _book(db, strategy, lot)
+            if exclusive_entry and (
+                strategy not in _STOCK or side != "buy" or funds_state["holdings"].get(symbol)
+                or db.execute(
+                    "SELECT 1 FROM latest WHERE strategy=? AND symbol=? "
+                    "AND state IN ('reserved','bound','partial','unknown') LIMIT 1",
+                    (strategy, symbol),
+                ).fetchone()
+            ):
+                raise ValueError("already held or outstanding")
             if side == "buy" and total > funds_state["available"]:
                 raise ValueError("insufficient strategy cash")
             if (side == "sell" and quantity + funds_state["reserved_sales"].get(symbol, 0)
@@ -222,6 +234,32 @@ class FourLedger:
         if not row:
             raise ValueError("unknown intent")
         return row
+
+    def claim_submission(self, key: str, *, now: datetime | None = None) -> dict | None:
+        """Persist uncertainty *before* the broker boundary. Only the winner may send.
+
+        Late retries must read order(key). A prior send attempt is never released
+        merely because a quote expired. Live uses the clock under the write lock.
+        """
+        with self._transaction(write=True) as db:
+            row = self._require(db, key)
+            if row["state"] != "reserved":
+                return None
+            meta = row["metadata"]
+            stamp = datetime.now(KST) if now is None or self._mode == "live" else now
+            expires = datetime.fromisoformat(meta["expires_at"])
+            if stamp.utcoffset() is None or expires.utcoffset() is None:
+                raise ValueError("unverified reservation time")
+            local = stamp.astimezone(KST)
+            if local >= expires:
+                self._record(db, {**row, "unsent_evidence": "expired_before_first_claim"}, "rejected")
+                return None
+            if (not is_regular(local) or local.date().isoformat() != meta["session"]
+                    or (expires - local).total_seconds() > (5 if row["strategy"] in _ETF else 3)):
+                raise ValueError("outside authorized reservation")
+            if db.execute("SELECT 1 FROM latest WHERE state='unknown' LIMIT 1").fetchone():
+                raise ValueError("unconfirmed broker order")
+            return self._record(db, row, "unknown")
 
     def bind(self, key: str, broker_id: str) -> dict:
         """Attach a confirmed broker identity including trading session and route."""

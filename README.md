@@ -1357,3 +1357,8 @@ verified disposable stock capital, excluding legacy commitments. Per-share
 entry risk includes the Core cost buffer. Reconcile using cumulative gross
 KRW and evidenced cumulative charges. Never substitute a displayed rounded
 average. An uncertain broker acknowledgement retains the reservation.
+
+At the submission boundary a caller must atomically claim a new reservation
+with claim_submission. A non-winning caller never sends. Read order(key) when
+recovering a missing acknowledgement, even if all quotes have since expired.
+Outstanding claims survive restart and require broker evidence to resolve.
