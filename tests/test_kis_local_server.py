@@ -155,7 +155,7 @@ def test_partial_buy_cancel_remainder_and_sell_only_fills(lab, time_in_force):
     calls = _counts(control)
     assert calls[kis.KIS_ORDER_CASH_PATH] == 2
     assert calls.get(kis.KIS_ORDER_CANCEL_PATH, 0) == int(time_in_force == "day")
-    assert calls[kis.KIS_HASHKEY_PATH] == 1 + int(time_in_force == "day")
+    assert calls.get(kis.KIS_HASHKEY_PATH, 0) == int(time_in_force == "day")
 
 
 @pytest.mark.parametrize("outcome", [
@@ -229,11 +229,15 @@ def test_lost_cancel_ack_does_not_cancel_again_or_sell_unfilled_shares(lab):
 
 
 @pytest.mark.parametrize("outcome", ["empty", "malformed", "disconnect", "http500"])
-def test_hashkey_failure_stops_before_sell_post_and_preserves_holdings(lab, outcome):
+def test_optional_hashkey_outage_cannot_block_a_domestic_sale(lab, outcome):
     broker, control = lab
     broker.place_order(TOKEN, _request())
     _rule(control, kis.KIS_HASHKEY_PATH, outcome=outcome)
-    with pytest.raises(BrokerAdapterError):
-        broker.place_order(TOKEN, _request("sell"))
-    assert broker.get_account_snapshot(TOKEN).holdings[0].quantity == 4
-    assert _counts(control)[kis.KIS_ORDER_CASH_PATH] == 1
+    order = broker.place_order(TOKEN, _request("sell"))
+    result = broker.reconcile_order(TOKEN, order.broker_order_id, expected_symbol=SYMBOL)
+    assert result["status"] == "filled" and result["filled_quantity"] == 4
+    assert not broker.get_account_snapshot(TOKEN).holdings
+    stats = control.get("/__lab/stats").raise_for_status().json()
+    assert stats["remaining_rules"] == 1
+    assert stats["by_path"][kis.KIS_ORDER_CASH_PATH] == 2
+    assert kis.KIS_HASHKEY_PATH not in stats["by_path"]

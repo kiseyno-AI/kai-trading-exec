@@ -435,9 +435,9 @@ def _fresh_watch_touch(app, adapter, clock):
 
 @pytest.mark.parametrize(("exchange", "side", "endpoint"), [
     ("KRX", "buy", "order-cash"), ("NXT", "buy", "order-cash"),
-    ("KRX", "sell", "order-cash"), ("NASD", "buy", "order"), ("NASD", "sell", "order"),
+    ("KRX", "sell", "order-cash"), ("NXT", "sell", "order-cash"), ("SOR", "sell", "order-cash"), ("NASD", "buy", "order"), ("NASD", "sell", "order"),
 ])
-def test_only_new_domestic_cash_buys_skip_the_optional_hashkey(exchange, side, endpoint):
+def test_new_domestic_cash_orders_skip_the_optional_hashkey(exchange, side, endpoint):
     http = RecordingHttpClient({
         "HASH": "sample-hash", "rt_cd": "0", "output": {"ODNO": "test-ack", "ORD_TMD": "100001"},
     })
@@ -452,10 +452,10 @@ def test_only_new_domestic_cash_buys_skip_the_optional_hashkey(exchange, side, e
         order_type="limit", limit_price=PRICE, time_in_force="day",
     ))
     paths = [call["url"].split("/")[-1] for call in http.calls]
-    if domestic and side == "buy":
+    if domestic:
         assert paths == [endpoint]
         assert "hashkey" not in http.calls[0]["headers"]
-        assert http.calls[0]["headers"]["tr_id"] == "TTTC0012U"
+        assert http.calls[0]["headers"]["tr_id"] == ("TTTC0012U" if side == "buy" else "TTTC0011U")
     else:
         assert paths == ["hashkey", endpoint]
         assert http.calls[-1]["headers"]["hashkey"] == "sample-hash"
