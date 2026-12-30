@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -23,7 +23,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from app.api.schemas.execution import PlaceOrderRequest
 from app.core.config import Settings
 from app.core.krx_hours import KST, is_regular, regular_open
-from app.models.runtime import ExecutionPlan, ExecutionPlanItem
+from app.models.runtime import BrokerOrder, ExecutionPlan, ExecutionPlanItem
 from app.services.execution_account_route import (
     bind_kis_account_route,
     configured_kis_account_reference,
@@ -208,8 +208,17 @@ def build_four_origin(
         _check(approval.capital_digest, "etf_capital_evidence_missing")
         if strategy == "leveraged":
             _check(approval.leverage_digest, "leverage_permission_evidence_missing")
+    return _native_plan(settings, row, approval.model_dump(mode="json"))
+
+
+def _native_plan(settings: Settings, row: dict, fields: dict) -> FourOrigin:
+    """Pure projection for comparison. These fields confer no approval."""
+    strategy, lot, side, symbol = (row[k] for k in ("strategy", "lot", "side", "symbol"))
+    key, meta = row["key"], row["metadata"]
+    mode, scope = settings.runtime_mode, fields["account_scope"]
+    session = date.fromisoformat(meta["session"])
     origin = {
-        **approval.model_dump(mode="json"), "schema_version": "four_origin.v1",
+        **fields, "schema_version": "four_origin.v1",
         "strategy": strategy, "lot": lot, "parent": meta.get("parent"), "session": str(session),
         "horizon_sessions": _HORIZONS.get(strategy),
         **{k: meta[k] for k in ("stop_price", "target_price", "close_exit_at", "review_digest",
@@ -224,7 +233,7 @@ def build_four_origin(
     item_id = str(uuid5(NAMESPACE_URL, identity + ":item"))
     plan = ExecutionPlan(
         id=plan_id, external_plan_id=plan_id, dispatch_batch_key=plan_id, source="kai-four-model", mode=mode,
-        status="four_pending", market_date=session, requested_at=approval.approved_at.astimezone(UTC),
+        status="four_pending", market_date=session, requested_at=_deadline(fields["approved_at"]).astimezone(UTC),
         raw_payload={"four_origin": dict(origin)},
     )
     command = PlaceOrderRequest(
@@ -251,10 +260,15 @@ def verify_four_origin(
                                  read_approval=read_approval)
     _check(item.plan is not None and item.plan.items == [item] and not item.jobs and not item.broker_orders,
            "unexpected_plan_family")
+    _compare_plan(item, expected, submitted=False)
+    return expected.command
+
+
+def _compare_plan(item: ExecutionPlanItem, expected: FourOrigin, *, submitted: bool) -> None:
     for current, original in ((item.plan, expected.plan), (item, expected.plan.items[0])):
         for column in original.__table__.columns:
             name = column.name
-            if name in ("created_at", "updated_at", "accepted_at"):
+            if name in ("created_at", "updated_at", "accepted_at") or (submitted and name == "status"):
                 continue
             actual, wanted = getattr(current, name), getattr(original, name)
             if isinstance(wanted, dict):
@@ -263,4 +277,26 @@ def verify_four_origin(
                 if isinstance(actual, datetime) and actual.utcoffset() is None:
                     actual = actual.replace(tzinfo=UTC)  # SQLite returns UTC columns without offsets.
                 _check(actual == wanted, "plan_binding_mismatch")
-    return expected.command
+
+
+def check_submitted_four_origin(*, settings: Settings, row: dict, order: BrokerOrder) -> None:
+    """Compare the order's historical evidence without issuing or renewing approval."""
+    item, meta = order.plan_item, order.request_metadata
+    if (not item or not item.plan or item.plan.items != [item] or item.broker_orders != [order]
+            or not isinstance(meta, dict)):
+        raise ValueError("unexpected_plan_family")
+    origin = meta["metadata"]["four_origin"]
+    fields = {k: origin[k] for k in FourApproval.model_fields}
+    expected = _native_plan(settings, row, fields)
+    _check(_digest(origin) == _digest((expected.plan.raw_payload or {})["four_origin"]), "origin_binding_mismatch")
+    _compare_plan(item, expected, submitted=True)
+    command = expected.command.model_dump(mode="json")
+    for key in ("exchange", "time_in_force", "provider", "asset_class", "venue"):
+        _check(key not in meta or meta[key] == command[key], "order_route_mismatch")
+    for key in ("original_command", "final_broker_command"):
+        if key in meta:
+            # Routing may add diagnostics to metadata. Only the native origin binds ownership.
+            saved = meta[key]
+            _check(_digest(saved["metadata"]["four_origin"]) == _digest(origin)
+                   and all(saved[k] == value for k, value in command.items() if k != "metadata"),
+                   "order_command_mismatch")

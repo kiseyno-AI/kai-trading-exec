@@ -850,6 +850,15 @@ def _plan_item_allows_retry(
     order: BrokerOrder,
     at: datetime,
 ) -> bool:
+    # A new model decision needs a fresh book, reservation and approval.
+    if isinstance(plan_item.risk_context, dict) and "four_origin" in plan_item.risk_context:
+        return False
+    saved = order.request_metadata
+    if isinstance(saved, dict):
+        for payload in (saved, saved.get("original_command"), saved.get("final_broker_command")):
+            metadata = payload.get("metadata") if isinstance(payload, dict) else None
+            if isinstance(metadata, dict) and "four_origin" in metadata:
+                return False
     if plan_item.status in NO_RETRY_PLAN_ITEM_STATUSES:
         return False
     if order.side == "buy" and _buy_signal_expired(plan_item=plan_item, at=at):

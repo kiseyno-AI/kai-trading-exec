@@ -1476,3 +1476,40 @@ open orders, fresh quotes and non-margin capacity GETs for 069500, 114260 and
 122630. The diagnostic never issues a token. OPSQ2000 stops the checks.
 Even a positive result does not establish eligibility for leveraged ETF
 trading or confirm the source of the deposit.
+
+### Verify separate model orders
+
+`SplitAccounts.resolve` uses the family, pinned book and effective KRX
+session. A missing ETF route never redirects to stock. Only the ETF path
+depends on both sets of credentials. Reopen the same books after a restart.
+
+The offline `FourAuthority` publisher is restricted to rehearsal. The reader
+checks a separate private 32-byte issuer key, identity, signature, expiry
+and permanent revocation on every read. Live readers additionally require
+the independent key pin `KAI_EXEC_FOUR_APPROVAL_KEY_SHA256`. Keep the issuer
+key and signed records in private account-specific storage. Never accept
+them from a plan, API request or model response. Protect the verifier host
+because the HMAC key is a shared secret.
+
+`SplitAccounts.prepare` only stages a quarantined plan. The one-shot claim
+helper runs exclusively in mock mode. The generic broker and rejected-order
+retry paths must not submit these orders. Native live submission still
+requires a trusted decision issuer and final automated execution checks.
+Neither the CLI nor staging grants this permission.
+
+Pass a fresh server-side KIS reconciliation result into
+`reconcile_four_receipt` with a clean Exec session after the order commit.
+A matching account, plan, order, session, limit, side and cumulative fill
+are required. Do not log or persist unsanitized responses. Unverified charges
+hold lot cash while confirmed shares remain available for protection.
+
+Use the loopback lab procedure above with
+`pytest tests/test_four_split_roundtrip.py` to exercise two distinct mock
+accounts with the Core planners, signed test decisions, independent ledgers
+and the KIS receipt checks. Only the synthetic lab confirms zero charges.
+
+Revocation is a permanent denial for that account, mode and intent, even
+when the positive record has not arrived. The verifier logs bounded denial
+codes only. Settlement assumes Exec's committed records are trusted. It
+rechecks account and economic evidence against KIS, without renewing an
+expired approval or authenticating historical database writes from scratch.

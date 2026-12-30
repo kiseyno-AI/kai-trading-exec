@@ -24,6 +24,7 @@ DEFAULT_DROP_KEYS = frozenset(
 )
 
 PLAN_ITEM_SUBMISSION_RISK_KEYS = (
+    "four_origin",
     "krx_rebound_v1",
     "krx_rebound_band_v1",
     "krx_rebound_audit_id",
