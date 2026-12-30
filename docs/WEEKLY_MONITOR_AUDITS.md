@@ -25,6 +25,15 @@ and strategy runs, KRX exchange and market, and KRW currency. The stored venue
 can be `kis` or `KRX`. Exclude events outside the plan's target day, including
 later authority updates to old plans.
 
+Each group also includes `event_times`, the sorted KST timestamps of all
+selected events in that group, including retries with identical timestamps.
+The list participates in the content hash. Its length equals `count` and
+its endpoints equal `first_at` and `last_at`. Compare timestamps across
+groups for the same decision to locate intervening blocks and recoveries.
+Equal timestamps do not establish which event happened first. Older v1
+exports without this list cannot prove the timing of intermediate events.
+Core's existing weekly report continues to use the aggregate fields.
+
 Only selected audit types are exported. Unknown reasons are null. A
 `live_watch_buy_submission_veto` records a veto, while
 `shadow_late_entry_cutoff` records observation only. Authority projections,
