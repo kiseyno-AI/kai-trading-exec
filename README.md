@@ -1372,3 +1372,25 @@ estimate clips price improvement at zero and adds two day-clustered standard
 errors for the upper scenario. Require 30 matches over 10 days, at least 80%
 coverage of filled orders and limited uncertainty. A missing decision-time
 price remains unknown. No result grants trading authority or modifies orders.
+
+### Rehearse four domestic strategy books
+
+Start a dedicated loopback Core kis_mock with the ETF universe and lab clock.
+Set KIS_LAB_PORT to its local port, FOUR_CORE_PYTHON to a Core Python executable,
+FOUR_ETF_ROOT and FOUR_STOCK_ROOT to the reviewed Core apps/api directories
+containing tests/four_etf_lab.py and tests/test_event_intents.py. Use clean
+checkouts without active secrets. Run serially with pytest tests/test_four_kis_roundtrip.py.
+The lab is reset before each test. Evidence and fills are synthetic and the
+lab account has zero brokerage charges. No live order permission is created.
+
+The entry, exit and ETF reservations in four_execution require separate books.
+Each ETF uses five rotating lots. Each stock lane has half the independently
+verified disposable stock capital, excluding legacy commitments. Per-share
+entry risk includes the Core cost buffer. Reconcile using cumulative gross
+KRW and evidenced cumulative charges. Never substitute a displayed rounded
+average. An uncertain broker acknowledgement retains the reservation.
+
+At the submission boundary a caller must atomically claim a new reservation
+with claim_submission. A non-winning caller never sends. Read order(key) when
+recovering a missing acknowledgement, even if all quotes have since expired.
+Outstanding claims survive restart and require broker evidence to resolve.
