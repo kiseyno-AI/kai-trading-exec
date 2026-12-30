@@ -40,6 +40,15 @@ target database is already drained and that process is the sole migration owner.
 `start-api-no-migrate.sh` does not bypass readiness: a missing revision,
 constraint, partial-index predicate, or scope invariant keeps automation blocked.
 
+While PostgreSQL starts, Exec checks the schema before serving HTTP. It waits
+2, 4, 8 and 16 seconds between probes, then 10 seconds up to six more times
+(a 90-second window including probe time). A final probe can finish after
+that window. An explicit PostgreSQL authorization error or schema mismatch
+blocks automation immediately. If the last probe fails,
+the API serves diagnostics with automation blocked. Check the database and
+restart Exec once it is ready. A later healthy probe cannot start workers in
+that process or clear an operator pause.
+
 If the runtime-contract check reports `missing` or `mismatch`, compare the
 reported hashes with
 `runtime_contracts/openclaw/v1/exec-agent/AGENTS.md`. Only after review, repair

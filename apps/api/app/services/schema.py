@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from time import perf_counter
 
 from sqlalchemy import inspect, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models import EXEC_OWNED_TABLES
@@ -274,13 +274,18 @@ REQUIRED_CHECK_CONSTRAINTS = {
 }
 
 
-def check_runtime_schema(db: Session) -> dict[str, object]:
+def check_runtime_schema(
+    db: Session, *, raise_connection_errors: bool = False,
+) -> dict[str, object]:
+    """Only the startup gate needs driver diagnostics before they are redacted."""
     started = perf_counter()
     try:
         inspector = inspect(db.get_bind())
         existing = set(inspector.get_table_names())
         alembic = _check_alembic_revision(db=db, existing_tables=existing)
     except SQLAlchemyError as exc:
+        if raise_connection_errors and isinstance(exc, (OperationalError, InterfaceError)):
+            raise
         return {
             "status": "error",
             "checked_at": datetime.now(UTC).isoformat(),
@@ -321,6 +326,8 @@ def check_runtime_schema(db: Session) -> dict[str, object]:
                     "remediation": EXECUTION_POSITION_SCOPE_REMEDIATION,
                 }
     except SQLAlchemyError as exc:
+        if raise_connection_errors and isinstance(exc, (OperationalError, InterfaceError)):
+            raise
         return {
             "status": "error",
             "checked_at": datetime.now(UTC).isoformat(),
