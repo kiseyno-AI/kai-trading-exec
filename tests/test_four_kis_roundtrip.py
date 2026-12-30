@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 from datetime import datetime, timedelta
-from decimal import Decimal
 
 import pytest
 import test_kis_local_server as local_server
@@ -16,7 +15,7 @@ from app.services.four_execution import (
     reserve_etf,
     reserve_exit,
 )
-from app.services.four_ledger import FourLedger
+from test_four_staged import MockBook
 from test_kis_local_server import TOKEN, _counts, _rule
 
 lab = local_server.lab
@@ -100,15 +99,13 @@ def _send(lab, ledger, order, now):
     )
     assert order["created"] and order["state"] == "reserved"
     _tick(control, now)
+    command = ledger.command(order, now)
     request = BrokerOrderPlacementRequest(
-        idempotency_key=order["key"],
-        symbol=order["symbol"],
-        exchange="KRX",
-        side=order["side"],
-        quantity=order["quantity"],
-        order_type="limit",
-        limit_price=Decimal(order["limit_price"]),
-        time_in_force="day",
+        idempotency_key=command.idempotency_key,
+        execution_plan_item_id=command.execution_plan_item_id,
+        symbol=command.symbol, exchange=command.exchange, side=command.side,
+        quantity=command.quantity, order_type=command.order_type,
+        limit_price=command.limit_price, time_in_force=command.time_in_force,
     )
     claim = ledger.claim_submission(order["key"], now=now)
     assert claim and claim["state"] == "unknown"
@@ -149,7 +146,7 @@ def _etf_window(lab, ledger, stage):
 def test_same_symbol_four_strategy_round_trip_and_restart(lab, tmp_path):
     broker, control = lab
     path = tmp_path / "strategy.db"
-    ledger = FourLedger(path)
+    ledger = MockBook(path)
     ledger.initialize(4_000_000)
     _etf_window(lab, ledger, "open")
     assert ledger.snapshot("plain")["holdings"] == {"069500": 99}
@@ -159,7 +156,7 @@ def test_same_symbol_four_strategy_round_trip_and_restart(lab, tmp_path):
         now = datetime.fromisoformat(book["observed_at"])
         row = reserve_entry(ledger, candidate, book, now=now)
         assert _send(lab, ledger, row, now)["state"] == "filled"
-        ledger = FourLedger(path)
+        ledger = MockBook(path)
         assert not reserve_entry(ledger, candidate, book, now=now)["created"]
     snapshot = broker.get_account_snapshot(TOKEN)
     assert {h.symbol: h.quantity for h in snapshot.holdings} == {
@@ -206,7 +203,7 @@ def test_same_symbol_four_strategy_round_trip_and_restart(lab, tmp_path):
 def test_ambiguous_ack_preserves_reservation_across_restart(lab, tmp_path):
     _, control = lab
     path = tmp_path / "strategy.db"
-    ledger = FourLedger(path)
+    ledger = MockBook(path)
     ledger.initialize(4_000_000)
     candidate, book = _stocks()[0]
     now = datetime.fromisoformat(book["observed_at"])
@@ -214,7 +211,7 @@ def test_ambiguous_ack_preserves_reservation_across_restart(lab, tmp_path):
     _rule(control, kis.KIS_ORDER_CASH_PATH, outcome="accepted_disconnect")
     with pytest.raises(BrokerAdapterError):
         _send(lab, ledger, row, now)
-    retry = reserve_entry(FourLedger(path), candidate, book, now=now)
+    retry = reserve_entry(MockBook(path), candidate, book, now=now)
     assert retry["state"] == "unknown" and not retry["created"]
     assert _counts(control)[kis.KIS_ORDER_CASH_PATH] == 1
 
@@ -222,7 +219,7 @@ def test_ambiguous_ack_preserves_reservation_across_restart(lab, tmp_path):
 @pytest.mark.parametrize("lane", ["short", "signal"])
 def test_partial_then_cancel_and_time_exit(lab, tmp_path, lane):
     broker, control = lab
-    ledger = FourLedger(tmp_path / "model.db")
+    ledger = MockBook(tmp_path / "model.db")
     ledger.initialize(4_000_000)
     candidate, book = next(pair for pair in _stocks() if pair[0]["strategy"] == lane)
     now = datetime.fromisoformat(book["observed_at"])

@@ -218,13 +218,13 @@ def four_dispatch_blockers(
     if not _fresh(row, now):
         reasons.append("reservation_expired")
     try:
-        reasons.extend(_execution_gaps(settings, db, row, plan_item_id, now))
+        reasons.extend(four_execution_gaps(settings, db, row, plan_item_id, now))
     except SQLAlchemyError:
         reasons.append("diagnostics_unavailable")
     return tuple(reasons)
 
 
-def _execution_gaps(
+def four_execution_gaps(
     settings: Settings,
     db: Session,
     row: dict,
