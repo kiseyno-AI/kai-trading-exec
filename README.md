@@ -1441,3 +1441,38 @@ fills, and fenced entry authority are preserved. Operator audit and the original
 entry family must corroborate each adjusted price. Both monitors require a
 trusted executable bid observed after conversion. The command makes no broker
 request, submits no order and does not replay an earlier trigger.
+
+### Separate stock and ETF accounts
+
+Keep the original KIS configuration and legacy sale identity. Pin the verified
+original ledger to stock with `FourLedger.pin_live_family("stock")` after
+reviewing a backup, the effective session, account scope and opening evidence.
+The pin is permanent, rejects outstanding ETF activity and prevents a later
+deposit from adding ETF buying power to that ledger. Back up the ledger and
+enrollment marker together. Never bootstrap a replacement for a missing book.
+
+Use a distinct private directory, funding manifest, stock-free account scope
+and verified deposit for the ETF account. Its only valid split enrollment is
+`initialize_live(etf_settings, family="etf")` with zero stock capital and
+exact evidence for KRW 10 million. Each ETF model gets five KRW 1 million
+lots. The stock models split original usable stock cash equally. No automatic
+transfer, deposit inference, registration or order is performed.
+
+Run the following from Exec with its stock environment already loaded.
+
+```bash
+python scripts/check_four_etf_account.py --etf-env /absolute/private/etf.env
+python scripts/check_four_etf_account.py --etf-env /absolute/private/etf.env --query
+```
+
+Use a private (0700) directory and owner-only (0600) regular file outside Git.
+It takes five literal, unquoted environment assignments, one per line.
+Supply KAI_EXEC_KIS_APP_KEY, KAI_EXEC_KIS_APP_SECRET,
+KAI_EXEC_KIS_ACCOUNT_NUMBER, KAI_EXEC_KIS_ACCOUNT_PRODUCT_CODE (01) and
+KAI_EXEC_EXECUTION_POSITION_ACCOUNT_SCOPE (an independent opaque alias).
+Keep separate app credentials and token cache entries. The first command
+checks local configuration and an existing token. The second adds balance,
+open orders, fresh quotes and non-margin capacity GETs for 069500, 114260 and
+122630. The diagnostic never issues a token. OPSQ2000 stops the checks.
+Even a positive result does not establish eligibility for leveraged ETF
+trading or confirm the source of the deposit.
