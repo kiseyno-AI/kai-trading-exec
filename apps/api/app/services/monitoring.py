@@ -1819,6 +1819,7 @@ def _authorize_protective_stop_submission(
 
     normalized_evaluated_at = _normalize_utc(evaluated_at)
     failure_reason: str | None = None
+    expired_snapshot = False
     if position is None:
         failure_reason = "protective_stop_position_evidence_unavailable"
     elif position.quantity <= 0:
@@ -1840,11 +1841,10 @@ def _authorize_protective_stop_submission(
         assert position.last_reconciled_at is not None
         position_observed_at = _normalize_utc(position.last_reconciled_at)
         position_age = normalized_evaluated_at - position_observed_at
-        if (
-            position_age < timedelta(0)
-            or position_age
-            > timedelta(seconds=settings.exec_agent_max_account_snapshot_age_seconds)
-        ):
+        expired_snapshot = position_age > timedelta(
+            seconds=settings.exec_agent_max_account_snapshot_age_seconds
+        )
+        if position_age < timedelta(0) or expired_snapshot:
             failure_reason = "protective_stop_position_observation_stale"
 
     normalized_price_observed_at = (
@@ -1868,11 +1868,26 @@ def _authorize_protective_stop_submission(
         if rule_origin is None and failure_reason is None:
             failure_reason = "protective_stop_rule_lineage_unproven"
         strategy_lineage_status = "complete" if rule_origin is not None else "partial"
+    # The balance can expire between the coordinator's refresh check and
+    # dispatch. Only a routed, family-sized KRX exit can wait for the next
+    # normal reconciliation. Drop the cross so no stale trigger is replayed.
+    defer = (
+        expired_snapshot and position is not None
+        and position.updated_from == "reconciliation" and position.exchange == "KRX"
+        and position.provider == item.provider == "kis" and item.asset_class == "stock"
+        and item.status in {
+            "stop_sell_monitoring", "stop_sell_triggered_pending_dispatch", "stop_sell_triggered_blocked",
+        }
+        and strategy_lineage_status == "complete"
+        and _plan_item_family_route_inventory_key(item) is not None
+    )
     authorization = {
         "schema_version": "protective_stop_reauthorization_v1",
         "authorization_id": new_id(),
         "authorization_kind": "deterministic_emergency_stop",
-        "status": "approved" if failure_reason is None else "manual_review_required",
+        "status": "approved" if failure_reason is None else (
+            "deferred" if defer else "manual_review_required"
+        ),
         "reason": failure_reason,
         "execution_plan_item_id": item.id,
         "strategy_decision_lineage_status": strategy_lineage_status,
@@ -1907,11 +1922,14 @@ def _authorize_protective_stop_submission(
     risk_context["protective_stop_reauthorization"] = authorization
     item.risk_context = risk_context
     if failure_reason is not None:
-        item.status = "manual_review_required"
+        item.status = "stop_sell_monitoring" if defer else "manual_review_required"
         _record_monitoring_event(
             item=item,
             event={
-                "event": "protective_stop_reauthorization_manual_review",
+                "event": (
+                    "protective_stop_waiting_for_reconciliation" if defer
+                    else "protective_stop_reauthorization_manual_review"
+                ),
                 "authorization_id": authorization["authorization_id"],
                 "reason": failure_reason,
                 "position_quantity": (
@@ -4279,6 +4297,8 @@ def _evaluate_monitoring_cycle(
                         outcome="blocked",
                         block_reason=authorization_reason,
                         message=(
+                            "protective stop is waiting for a fresh position and quote"
+                            if action.item.status == "stop_sell_monitoring" else
                             "protective stop requires manual review because current "
                             "position or execution authority evidence is inconsistent"
                         ),

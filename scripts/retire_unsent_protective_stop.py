@@ -1,4 +1,4 @@
-"""Review one unsent KIS stop. Quiesce Exec dispatch before applying the reviewed correction."""
+"""Review an unsent KIS stop or restore a stale replacement monitor. Quiesce Exec dispatch before applying the reviewed correction."""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/api"))
 from app.core.config import load_settings
 from app.services.unsent_protective_stop import (
     StopEvidenceError,
+    restore_stale_protective_stop,
     retire_unsent_protective_stop,
 )
 
@@ -20,9 +21,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--symbol", required=True)
     parser.add_argument("--order-id", required=True)
+    parser.add_argument("--restore-item-id", help="Restore monitoring for this exact replacement stop only")
+    parser.add_argument("--authorization-id", help="Exact stale manual-review authorization")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--dispatch-stopped", action="store_true")
     args = parser.parse_args()
+    restore = args.restore_item_id is not None or args.authorization_id is not None
+    if restore and not (args.restore_item_id and args.authorization_id):
+        parser.error("Restoration requires --restore-item-id and --authorization-id together")
     if args.apply and not args.dispatch_stopped:
         parser.error("Stop Exec dispatch before applying the correction")
     try:
@@ -36,10 +42,16 @@ def main() -> None:
                 db.execute(text("SET TRANSACTION READ ONLY"))
             db.execute(text("SET LOCAL lock_timeout = '1s'"))
             db.execute(text("SET LOCAL statement_timeout = '10s'"))
-            result = retire_unsent_protective_stop(
-                settings=settings, db=db, order_id=args.order_id,
-                symbol=args.symbol, apply=args.apply,
-            )
+            if restore:
+                result = restore_stale_protective_stop(
+                    settings=settings, db=db, order_id=args.order_id, symbol=args.symbol,
+                    item_id=args.restore_item_id, authorization_id=args.authorization_id, apply=args.apply,
+                )
+            else:
+                result = retire_unsent_protective_stop(
+                    settings=settings, db=db, order_id=args.order_id,
+                    symbol=args.symbol, apply=args.apply,
+                )
         print(json.dumps({"eligible": result["eligible"], "applied": result["applied"]}))
     except StopEvidenceError as exc:
         parser.exit(1, f"Protective stop verification refused ({exc}).\n")
