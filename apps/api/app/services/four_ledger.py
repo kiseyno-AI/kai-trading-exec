@@ -23,6 +23,7 @@ _ETF = {"plain": {"069500", "114260"}, "leveraged": {"069500", "114260", "122630
 _FUND_SYMBOLS = set().union(*_ETF.values())
 _STOCK = {"short", "signal"}
 _ACTIVE = {"reserved", "bound", "partial", "unknown"}
+_ETF_LOTS = 5
 _MAX_INT = 2**63 - 1
 
 _SCHEMA = (
@@ -64,7 +65,7 @@ def _identity(value: str) -> str:
 
 
 def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
-    if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (5 if strategy in _ETF else 1):
+    if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (_ETF_LOTS if strategy in _ETF else 1):
         raise ValueError("invalid strategy or lot")
     stock_capital = db.execute("SELECT stock_capital FROM funding").fetchone()[0]
     # Each ETF gets five independent 1M lots. An odd stock won remains unallocated.
@@ -206,8 +207,7 @@ class FourLedger:
             if db.execute("SELECT 1 FROM latest WHERE state='unknown' LIMIT 1").fetchone():
                 raise ValueError("unconfirmed broker order")
             funds_state = _book(db, strategy, lot)
-            if (strategy == "leveraged" and (symbol, side) in (("122630", "buy"), ("069500", "sell"))
-                    and (self._mode == "live" or etf_pair is not None)):
+            if strategy == "leveraged" and (symbol, side) in (("122630", "buy"), ("069500", "sell")):
                 # Lock ownership and both pending legs in the reservation transaction.
                 # Pending 2x sales cannot fund an ordinary reduction before settlement.
                 if etf_pair is None:
@@ -220,12 +220,13 @@ class FourLedger:
                     leveraged += quantity
                 else:
                     ordinary -= quantity
-                if (limit_price != (ask if side == "buy" else bid)
-                        or funds_state["reserved"] or leveraged * ask > ordinary * bid):
+                if limit_price != (ask if side == "buy" else bid):
+                    raise ValueError("ETF limit differs from executable quote")
+                if funds_state["reserved"] or leveraged * ask > ordinary * bid:
                     raise ValueError("leverage requires settled backing")
                 # Price drift in another lot must count against the portfolio cap.
                 # Charge pending 2x buys in full. Give no credit for pending sales.
-                for slot in range(5):
+                for slot in range(_ETF_LOTS):
                     if slot != lot:
                         other = _book(db, strategy, slot)
                         ordinary += other["holdings"].get("069500", 0) - other["reserved_sales"].get("069500", 0)

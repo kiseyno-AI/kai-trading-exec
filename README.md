@@ -1384,7 +1384,15 @@ The lab is reset before each test. Evidence and fills are synthetic and the
 lab account has zero brokerage charges. No live order permission is created.
 
 The entry, exit and ETF reservations in four_execution require separate books.
-Each ETF uses five rotating lots. Each stock lane has half the independently
+Each ETF uses five rotating lots. Use the Core half-cap planner for execution.
+A leveraged ETF purchase or ordinary ETF reduction must leave the 2x fund
+at no more than half the equity allocation, both per lot and across the book.
+Count pending 2x buys and ordinary sales immediately. Count opposite legs only
+on fills. Use the ordinary bid, leveraged ask and the older quote's expiry.
+The 75% research variant is excluded from execution. Reducing the 2x holding
+does not require ordinary ETF backing.
+
+Each stock lane has half the independently
 verified disposable stock capital, excluding legacy commitments. Per-share
 entry risk includes the Core cost buffer. Reconcile using cumulative gross
 KRW and evidenced cumulative charges. Never substitute a displayed rounded
