@@ -743,6 +743,13 @@ and private account handshake, activation cutoff, controls, immutable price
 digest, and explicit timed exits are documented in
 [RULE_ORIGIN_CONTRACT.md](RULE_ORIGIN_CONTRACT.md).
 
+For the [2027 opening session](https://kind.krx.co.kr/external/2026/12/17/000119/20261216003059/99303.htm),
+rule items must use 2027-01-04 10:00–15:30 Asia/Seoul. The declared
+`risk_context.rule_session.session_close_at` must match 15:30. With a 600-second
+buffer, `close_exit_at` is 15:20. The existing activation cutoff stays at 08:40.
+December 31, 2026 and January 1, 2027 are closed. Configured additional holidays
+still apply. These dated exceptions leave US equities on the New York calendar.
+
 This is the only Core delegation endpoint. It requires the exact v4 request metadata and `delegated_final_full_cost_gate_recheck_v1` capability. The executable capability is currently limited to canonical KIS/stock/KRX/KRW plans. USD or US-equity delegated sizing returns 422 with `unsupported_us_equity_exec_agent_sizing` before plan or job persistence. Each supported entry family contains one buy, one linked target sell, and one linked stop sell. Intake is all-or-none: items remain non-claimable while persisted contract proof is checked, then the complete family is activated in the same commit. The response is accepted only when it includes exact contract metadata, counts, and a one-to-one accepted acknowledgement with durable IDs for every `core_item_key`.
 
 Both request timestamps must be timezone-aware and equal. A buy

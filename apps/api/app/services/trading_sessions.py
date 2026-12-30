@@ -4,6 +4,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from app.core.krx_hours import YEAR_END_CLOSURES, closed_day
+
 
 @dataclass(frozen=True)
 class TradingSessionDeadline:
@@ -22,7 +24,9 @@ class TradingSessionAge:
     capped_at: int | None = None
 
 
-def add_weekday_sessions(start: date | None, sessions: int) -> date | None:
+def add_weekday_sessions(
+    start: date | None, sessions: int, *, holidays: frozenset[date] = frozenset(),
+) -> date | None:
     """Advance by weekdays, excluding the entry date.
 
     This is intentionally only a provisional schedule for exchanges whose
@@ -35,17 +39,19 @@ def add_weekday_sessions(start: date | None, sessions: int) -> date | None:
     added = 0
     while added < max(0, sessions):
         current += timedelta(days=1)
-        if current.weekday() < 5:
+        if current.weekday() < 5 and current not in holidays:
             added += 1
     return current
 
 
-def count_weekday_holding_sessions(entry_date: date, market_date: date) -> int:
+def count_weekday_holding_sessions(
+    entry_date: date, market_date: date, *, holidays: frozenset[date] = frozenset(),
+) -> int:
     sessions = 1
     current = entry_date
     while current < market_date:
         current += timedelta(days=1)
-        if current.weekday() < 5:
+        if current.weekday() < 5 and current not in holidays:
             sessions += 1
     return sessions
 
@@ -59,7 +65,7 @@ def count_krx_holding_sessions(
 ) -> TradingSessionAge:
     """Count the filled entry session plus later authoritative KRX sessions."""
 
-    provisional = count_weekday_holding_sessions(entry_date, market_date)
+    provisional = count_weekday_holding_sessions(entry_date, market_date, holidays=YEAR_END_CLOSURES)
     sessions = 1
     current = entry_date
     while current < market_date:
@@ -71,7 +77,7 @@ def count_krx_holding_sessions(
                 capped_at=max(1, max_sessions),
             )
         current += timedelta(days=1)
-        if current.weekday() >= 5:
+        if closed_day(current):
             continue
         try:
             is_open = is_trading_day(current)
@@ -112,7 +118,7 @@ def resolve_krx_session_deadline(
     retries the authoritative calendar.
     """
 
-    provisional = add_weekday_sessions(entry_date, sessions)
+    provisional = add_weekday_sessions(entry_date, sessions, holidays=YEAR_END_CLOSURES)
     assert provisional is not None
     current = entry_date
     added = 0
@@ -120,7 +126,7 @@ def resolve_krx_session_deadline(
     while added < max(0, sessions):
         current += timedelta(days=1)
         scan_days += 1
-        if current.weekday() >= 5:
+        if closed_day(current):
             continue
         try:
             is_open = is_trading_day(current)
@@ -149,7 +155,7 @@ def resolve_krx_session_deadline(
 
 
 def configured_krx_market_holidays(raw_dates: str) -> set[date]:
-    holidays: set[date] = set()
+    holidays = set(YEAR_END_CLOSURES)
     for raw_date in str(raw_dates or "").replace(",", " ").split():
         try:
             holidays.add(date.fromisoformat(raw_date))

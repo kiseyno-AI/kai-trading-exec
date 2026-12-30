@@ -26161,12 +26161,16 @@ def test_unrelated_order_does_not_waive_stale_next_open_expiry() -> None:
     engine.dispose()
 
 
-def test_transient_krx_calendar_failure_retries_then_submits_within_grace(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("legacy_schedule", [False, True])
+def test_next_open_retries_calendar_failure_or_outdated_schedule_before_submitting(
+    monkeypatch: pytest.MonkeyPatch, legacy_schedule: bool,
 ) -> None:
     _use_historical_broker_boundary(monkeypatch)
     first_attempt_at = datetime(2026, 9, 10, 0, 0, 1, tzinfo=UTC)
     retry_at = first_attempt_at + timedelta(seconds=15)
+    if legacy_schedule:
+        first_attempt_at = datetime(2027, 1, 4, 0, 0, tzinfo=UTC)
+        retry_at = first_attempt_at + timedelta(hours=1)
     broker_adapter = StubBrokerAdapter(
         config=BrokerConfig(
             provider="kis",
@@ -26209,7 +26213,7 @@ def test_transient_krx_calendar_failure_retries_then_submits_within_grace(
         json={
             "plan_id": "next-open-calendar-transient-recovery",
             "source": "test-fixture",
-            "market_date": "2026-09-10",
+            "market_date": first_attempt_at.date().isoformat(),
             "items": [
                 {
                     "symbol": "005930",
@@ -26226,6 +26230,11 @@ def test_transient_krx_calendar_failure_retries_then_submits_within_grace(
     item_id = created.json()["persisted_execution_item_ids"][0]
 
     with app.state.db_session_factory() as session:
+        if legacy_schedule:
+            job = session.scalar(select(ExecutionJob).where(ExecutionJob.execution_plan_item_id == item_id))
+            assert job.scheduled_for.replace(tzinfo=UTC) == retry_at
+            job.scheduled_for = first_attempt_at
+            session.commit()
         first = dispatch_due_execution_jobs(
             settings=app.state.settings,
             db=session,
@@ -26237,6 +26246,8 @@ def test_transient_krx_calendar_failure_retries_then_submits_within_grace(
     assert retry_at <= scheduled_retry_at < retry_at + timedelta(seconds=1)
     assert broker_adapter.order_calls == []
 
+    if legacy_schedule:
+        assert broker_adapter.authenticate_calls == 0
     broker_adapter.krx_market_open = True
     with app.state.db_session_factory() as session:
         second = dispatch_due_execution_jobs(
@@ -31603,4 +31614,123 @@ def test_time_derived_buy_authority_is_rechecked_immediately_before_broker_call(
     assert result.status_code == 409, result.payload
     assert result.payload["block_reason"] == block_reason
     assert adapter.order_calls == []
+    engine.dispose()
+
+
+def test_krx_monitoring_skips_year_end_when_calendar_unavailable():
+    adapter = StubBrokerAdapter(
+        config=BrokerConfig(provider="kis", mode="paper", configured=True, api_base_url=KIS_PAPER_API_BASE_URL),
+        token_grant=build_token_grant(), krx_market_open=None,
+    )
+    app, engine = build_test_app(
+        settings=Settings(
+            database_url="sqlite:///:memory:", runtime_mode="paper", kis_app_key="paper-key",
+            kis_app_secret="paper-secret", kis_account_number="12345678",
+            exec_agent_max_holding_trading_sessions=3, account_drawdown_gate_enabled=False,
+        ),
+        broker_adapter=adapter,
+    )
+    client = TestClient(app)
+    _create_filled_buy_position(
+        app, client, plan_id="krx-provisional-year-end", market_date="2026-12-30",
+        source_plan_item_id="krx-provisional-entry", filled_at="2026-12-30T01:00:00+00:00",
+    )
+    checked_at = datetime(2027, 1, 4, 1, tzinfo=UTC)
+    response = client.post("/monitoring/evaluate", json={
+        "actor": "ops", "source": "test", "reason": "second holding day",
+        "observed_at": checked_at.isoformat(), "prices": [{"symbol": "005930", "price": "101000.00"}],
+    })
+    assert response.status_code == 200, response.json()
+    with app.state.db_session_factory() as db:
+        item = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.intent == "max_holding_close_sell"))
+        assert item.risk_context["close_exit_date"] == "2027-01-05"
+        assert item.risk_context["close_exit_date_status"] == "weekday_provisional"
+    assert set(adapter.krx_calendar_calls) == {date(2027, 1, 4)}
+    age = monitoring_service._holding_session_age_from_date(
+        entry_market_date=date(2026, 12, 30), triggered_at=checked_at, exchange="KRX",
+        krx_trading_day=lambda _: None, entry_market_date_status="authoritative", max_sessions=3,
+    )
+    assert age.sessions == 2
+    assert age.status == "weekday_provisional"
+    engine.dispose()
+
+
+def test_live_stop_deferred_without_routing_retries_at_delayed_krx_open(monkeypatch):
+    _use_historical_broker_boundary(monkeypatch)
+    opening = datetime(2027, 1, 4, 1, tzinfo=UTC)
+    endpoint = "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn"
+    source = "kis_exchange_orderbook_time"
+
+    class StopAdapter(StubBrokerAdapter):
+        def get_live_market_context(self, access_token, **kwargs):
+            return BrokerLiveMarketContext(
+                symbol="005930", exchange="KRX", observed_at=opening, bid=Decimal("99"), ask=Decimal("100"),
+                normal_ordering_available=True, freshness_source=source,
+                payload={
+                    "provider": "kis", "endpoint": endpoint, "tr_id": "FHKST01010200",
+                    "field_sources": {"bid": {"field": "bidp1", "endpoint": endpoint, "tr_id": "FHKST01010200"}},
+                },
+            )
+
+    adapter = StopAdapter(
+        config=BrokerConfig(provider="kis", mode="live", configured=True, api_base_url=KIS_LIVE_API_BASE_URL),
+        token_grant=build_token_grant(), krx_market_open=True,
+        order_placement=build_order_placement(broker_order_id="year-end-stop"),
+        account_snapshot=BrokerAccountSnapshot(
+            available_cash=Decimal("0"), observed_at=opening, source="stub:year-end-stop",
+            holdings=[BrokerAccountHolding(symbol="005930", quantity=5, sellable_quantity=5, average_price=Decimal("105"))],
+        ),
+    )
+    settings = Settings(
+        database_url="sqlite:///:memory:", runtime_mode="live", automation_enabled=False,
+        domestic_order_session_routing_enabled=False, kis_app_key="live-key", kis_app_secret="live-secret",
+        kis_account_number="12345678", account_drawdown_gate_enabled=False,
+        account_drawdown_recovery_scope_secret="year-end-stop-test-scope-secret-at-least-32-bytes",
+    )
+    app, engine = build_test_app(settings=settings, broker_adapter=adapter)
+    client = TestClient(app)
+    assert client.post("/controls/resume", json={"actor": "ops", "source": "test", "reason": "protect"}).status_code == 200
+    with app.state.db_session_factory() as db:
+        risk, quantity = _bound_kis_item_payloads(
+            settings=settings, risk_context={"exchange": "KRX"}, quantity_policy={"kind": "shares", "quantity": 5},
+        )
+        item = ExecutionPlanItem(
+            id="year-end-stop", plan_item_index=0, symbol="005930", side="sell", intent="stop_sell",
+            status="stop_sell_monitoring", provider="kis", venue="kis", asset_class="stock",
+            trigger_price=Decimal("100"), time_in_force="day", quantity_policy=quantity, risk_context=risk,
+        )
+        db.add(ExecutionPlan(
+            external_plan_id="year-end-protection", source="test", market_date=date(2026, 12, 30),
+            mode="live", status="accepted", items=[item],
+        ))
+        db.add(ExecutionPosition(
+            mode="live", symbol="005930", quantity=5, average_price=Decimal("105"),
+            last_reconciled_at=opening - timedelta(seconds=1), updated_from="test", raw_payload={"source": "test"},
+        ))
+        db.commit()
+        _seed_exact_strategy_family_in_session(
+            settings=settings, session=db, sell_items=[item], quantity=5, entry_price=Decimal("105"),
+        )
+        db.commit()
+
+        def cycle(now):
+            return run_autonomous_monitoring_cycle(
+                settings=settings, db=db, adapter=adapter, now=now, symbols=["005930"],
+                prices=[MonitoringPriceRequest(
+                    symbol="005930", price=Decimal("99"), observed_at=now, bid=Decimal("99"), ask=Decimal("100"),
+                    freshness_source=source,
+                    provenance={"field_sources": {"bid": {"observed_at": now.isoformat(), "freshness_source": source}}},
+                )],
+            ).payload
+
+        early = cycle(opening - timedelta(seconds=1))
+        assert early["deferred_item_count"] == 1, early
+        db.refresh(item)
+        assert item.status == "stop_sell_triggered_pending_dispatch"
+        assert item.risk_context["last_monitoring_event"]["event"] == "monitoring_order_deferred"
+        assert adapter.order_calls == []
+        resumed = cycle(opening)
+        assert resumed["submitted_order_count"] == 1, resumed
+        assert len(adapter.order_calls) == 1
+        assert adapter.order_calls[0].side == "sell"
     engine.dispose()

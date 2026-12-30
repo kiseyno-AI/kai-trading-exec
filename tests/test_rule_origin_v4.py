@@ -502,3 +502,21 @@ def test_legacy_import_cannot_grant_rule_buy_authority(monkeypatch, runtime_mode
             entry = db.scalar(select(ExecutionPlanItem).where(ExecutionPlanItem.side == 'buy'))
             assert rule_execution.rule_entry_block_reason(settings=settings, db=db, plan_item=entry, now=now) == 'rule_v4_contract_unproven'
     engine.dispose()
+
+
+@pytest.mark.parametrize("day,close", [
+    ("2026-12-31", "15:30"), ("2027-01-01", "15:30"), ("2027-01-04", "16:30"), ("2027-01-04", "15:30")
+])
+def test_first_krx_rule_session_retains_its_normal_close(day, close):
+    from app.api.schemas.execution import CoreRuleExecutionPlanItemV4
+    from pydantic import ValidationError
+
+    item = rule_plan()["items"][1]
+    item["rule_origin"]["target_trade_date"] = day
+    item["risk_context"]["rule_session"]["session_close_at"] = f"{day}T{close}:00+09:00"
+    item["close_exit_at"] = f"{day}T{close[:2]}:20:00+09:00"
+    if day == "2027-01-04" and close == "15:30":
+        CoreRuleExecutionPlanItemV4.model_validate(item)
+    else:
+        with pytest.raises(ValidationError, match="rule close_exit_at"):
+            CoreRuleExecutionPlanItemV4.model_validate(item)

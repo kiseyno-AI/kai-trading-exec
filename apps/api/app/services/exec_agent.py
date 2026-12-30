@@ -17,6 +17,7 @@ from app.broker.base import (
     BrokerAdapterError,
 )
 from app.core.config import Settings
+from app.core.krx_hours import YEAR_END_CLOSURES
 from app.models.runtime import (
     BrokerOrder,
     ExecutionPlan,
@@ -3539,12 +3540,6 @@ def _new_monitoring_item(
 ) -> ExecutionPlanItem:
     max_sessions = _bounded_short_term_holding_sessions(max_sessions)
     provisional_entry_date = plan.market_date
-    # The entry session is session one, matching the post-fill monitor's
-    # inclusive holding-age contract.
-    close_exit_date = add_weekday_sessions(
-        provisional_entry_date,
-        max_sessions - 1,
-    )
     source_market_date = buy_item.source_market_date
     provider = str(buy_item.provider or "kis").strip().lower()
     if provider != "kis":
@@ -3559,6 +3554,12 @@ def _new_monitoring_item(
         str(raw_exchange).strip().upper()
         if isinstance(raw_exchange, str) and raw_exchange.strip()
         else _default_item_exchange(provider=provider, venue=buy_item.venue)
+    )
+    # Count the entry session as session one, as in the post-fill monitor.
+    close_exit_date = add_weekday_sessions(
+        provisional_entry_date,
+        max_sessions - 1,
+        holidays=YEAR_END_CLOSURES if exchange in KRX_EXCHANGES else frozenset(),
     )
     quantity_policy: dict[str, object] | None = {
         "kind": "shares",

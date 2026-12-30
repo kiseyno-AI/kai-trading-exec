@@ -48,6 +48,7 @@ from app.broker.kis import (
     kis_order_rejection_evidence,
 )
 from app.core.config import Settings
+from app.core.krx_hours import closed_day, delayed_open, opening_hours, regular_open
 from app.models.runtime import (
     BrokerOrder,
     BrokerOrderEvent,
@@ -85,7 +86,7 @@ from app.services.account_drawdown_recovery import (
 from app.services.broker_raw_holdings import snapshot_with_raw_balance_holdings
 from app.services.broker_auth import ensure_authenticated_broker_session
 from app.services.broker_order_state import CAPITAL_RESERVING_ORDER_STATUSES
-from app.services.domestic_order_router import RouteDecision, resolve_domestic_order_route
+from app.services.domestic_order_router import RouteDecision, domestic_market_session, resolve_domestic_order_route
 from app.services.execution_failures import record_actionable_execution_failure
 from app.services.execution_liquidity import (
     RECENT_WINDOW_SECONDS,
@@ -2047,6 +2048,7 @@ def _place_broker_order_serialized(
         settings=settings,
         command=command,
         plan_item=plan_item,
+        observed_at=observed_at,
     )
     routed_command = _routed_order_command(
         command=command,
@@ -6491,7 +6493,7 @@ def _automated_next_open_submission_window_failure(
     elif asset_class == "stock":
         market_timezone = ZoneInfo(settings.market_timezone)
         evaluated_at = _normalize_utc_datetime(reference_at)
-        if evaluated_at.astimezone(market_timezone).date() != market_date:
+        if closed_day(market_date) or evaluated_at.astimezone(market_timezone).date() != market_date:
             return (
                 "live_buy_plan_market_date_mismatch",
                 "automated KRX buy plan is not authorized for the current market date",
@@ -7862,12 +7864,31 @@ def _domestic_equity_market_date_block(
         return None
 
     local_now = (now or datetime.now(UTC)).astimezone(ZoneInfo(settings.market_timezone))
-    if local_now.weekday() < 5:
+    day = local_now.date()
+    if local_now.weekday() >= 5:
+        reason = "domestic_equity_market_closed_weekend"
+        message = "domestic equity order deferred because the market date is a weekend"
+    elif closed_day(day):
+        reason = "domestic_equity_market_closed_holiday"
+        message = "domestic equity order deferred for the announced market holiday"
+    elif delayed_open(day):
+        hours = opening_hours(day)
+        if settings.domestic_order_session_routing_enabled:
+            # A requested SOR order can still use KRX while NXT is closed.
+            pending = local_now.time() < hours.regular and domestic_market_session(local_now) == "closed"
+        else:
+            venue_open = hours.nxt_main if command.exchange in {"NXT", "SOR"} else hours.regular
+            pending = local_now.time() < venue_open
+        if not pending:
+            return None
+        reason = "domestic_equity_delayed_open"
+        message = "domestic equity order deferred until the announced exchange opening"
+    else:
         return None
 
     return {
-        "reason": "domestic_equity_market_closed_weekend",
-        "message": "domestic equity order deferred because the market date is a weekend",
+        "reason": reason,
+        "message": message,
         "market_date": local_now.date().isoformat(),
         "weekday": local_now.strftime("%A").lower(),
         "timezone": settings.market_timezone,
@@ -8966,12 +8987,12 @@ def _order_relative_buy_liquidity_failure(
         isinstance(start, datetime) and start.tzinfo is not None and start.utcoffset() is not None
         and isinstance(end, datetime) and end.tzinfo is not None and end.utcoffset() is not None
     )
-    session_open = evaluated_at.astimezone(ZoneInfo(settings.market_timezone)).replace(hour=9, minute=0, second=0, microsecond=0)
+    session_open = regular_open(evaluated_at.astimezone(ZoneInfo(settings.market_timezone)).date())
     valid_window = bool(
         cumulative is not None and aware_window and type(seconds) is int
         and 60 <= seconds <= RECENT_WINDOW_SECONDS
         and (end - start).total_seconds() == seconds
-        and start >= session_open
+        and not closed_day(session_open.date()) and start >= session_open
         and (seconds == RECENT_WINDOW_SECONDS or start == session_open)
         and isinstance(window_proof, dict) and window_proof.get("status") == "ready"
         and window_proof.get("basis") == "same_response_cumulative_turnover_difference"
@@ -15775,6 +15796,7 @@ def _resolve_route_decision(
     settings: Settings,
     command: PlaceOrderRequest,
     plan_item: ExecutionPlanItem | None,
+    observed_at: datetime,
 ) -> RouteDecision | None:
     if command.provider != "kis":
         return None
@@ -15790,7 +15812,7 @@ def _resolve_route_decision(
     purpose = _order_purpose(command=command, plan_item=plan_item, metadata=metadata)
     return resolve_domestic_order_route(
         settings=settings,
-        now=_route_now(metadata),
+        now=observed_at if settings.runtime_mode == "live" else _route_now(metadata),
         symbol=command.symbol,
         side=command.side,
         purpose=purpose,

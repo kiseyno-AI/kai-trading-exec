@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 from app.core.config import Settings
+from app.core.krx_hours import closed_day, regular_open
 from app.services.krx_stock_strength_sizing import (
     blend_caution_allowance, evaluate_stock_strength, validated_krx_session_bounds,
 )
@@ -64,7 +65,7 @@ def validated_krx_intraday_context(
         return None
     session_date = observed.astimezone(_SEOUL).date()
     if session_open_at is None and session_close_at is None:
-        session_open_at = datetime.combine(session_date, time(9), tzinfo=_SEOUL)
+        session_open_at = regular_open(session_date)
         session_close_at = datetime.combine(session_date, time(15, 30), tzinfo=_SEOUL)
     bounds = validated_krx_session_bounds(
         session_open_at=session_open_at, session_close_at=session_close_at, session_date=session_date,
@@ -83,7 +84,7 @@ def validated_krx_intraday_context(
             'value', 'change_percent', 'up_ratio', 'up_ratio_upper',
         ))
         if (at is None or at.astimezone(_SEOUL).date() != observed.astimezone(_SEOUL).date()
-            or at.astimezone(_SEOUL).weekday() >= 5
+            or closed_day(at.astimezone(_SEOUL).date())
             or not bounds[0] <= at <= bounds[1]
             or not 0 <= (observed - at).total_seconds() <= _WINDOW_SECONDS
             or (previous is not None and at <= previous)
@@ -190,7 +191,7 @@ def with_krx_stock_relative_context(
         or previous_close is None or previous_close <= 0
         or captured_at is None or captured_at > quote_at
         or captured_at < datetime.combine(previous_date, time(15, 30), tzinfo=_SEOUL)
-        or captured_at >= datetime.combine(session_date, time(9), tzinfo=_SEOUL)):
+        or captured_at >= regular_open(session_date)):
         result['krx_stock_relative_context'] = {**unavailable, 'reason': 'certified_previous_session_close_missing'}
         return result
     current_index = observations[-1]
@@ -269,7 +270,7 @@ def krx_stock_strength_allowance_evidence(
         source_date = None
     if (bounds is None or source_close is None or captured is None or source_date is None
         or source_close.astimezone(_SEOUL).date() != source_date or not source_date < session_date
-        or source_date.weekday() >= 5 or source_close.astimezone(_SEOUL).time() not in (time(15, 30), time(16, 30))
+        or closed_day(source_date) or source_close.astimezone(_SEOUL).time() not in (time(15, 30), time(16, 30))
         or not source_close <= captured < bounds[0]
         or not bounds[0] <= quote_at <= evaluated_at <= bounds[1]):
         return {**result, 'status': 'unavailable', 'reason': 'stock_strength_session_recheck_unavailable'}
