@@ -24,7 +24,6 @@ from app.broker.kis import (
 from app.core.config import Settings
 from app.core.krx_hours import KST
 from app.models.runtime import BrokerOrder, ExecutionFill, RuntimeRemediationEvent
-from app.services.account_drawdown_recovery import recovery_account_fingerprint
 from app.services.execution_account_route import configured_kis_account_reference
 from app.services.execution_fill_economics_import import (
     _ECONOMICS_IMPORT_OUTCOME,
@@ -34,11 +33,11 @@ from app.services.execution_fill_economics_import import (
     _external_provenance_candidate_key,
     _persisted_import_matches_record,
 )
+from app.services.four_account import four_account_scope, four_key
 from app.services.four_origin import four_reservation_digest
 from app.services.position_identity import (
     build_position_identity,
     execution_scope_payload,
-    stable_account_scope_hmac_key,
 )
 
 _logger = logging.getLogger(__name__)
@@ -105,7 +104,7 @@ def _bound_order(db: Session, settings: Settings, row: dict, day: date, number: 
             or origin["schema_version"] != "four_origin.v1" or origin["mode"] != settings.runtime_mode
             or origin["strategy"] != row["strategy"] or origin["lot"] != row["lot"]
             or origin["session"] != row["metadata"]["session"]
-            or origin["key"] != row["key"] or origin["account_scope"] != recovery_account_fingerprint(settings)
+            or origin["key"] != row["key"] or origin["account_scope"] != four_account_scope(settings)
             or origin["reservation_digest"] != four_reservation_digest(row)):
         raise ValueError("unverified Four order origin")
     return order.id, submitted
@@ -185,7 +184,7 @@ def _exact_charges(
 def verified_four_settlement(*, db: Session, settings: Settings, row: dict, result: dict) -> FourSettlement:
     """Reject unbound receipts. Missing cost evidence withholds cash, not share facts."""
     if (settings.runtime_broker_provider != "kis" or not configured_kis_account_reference(settings)
-            or not stable_account_scope_hmac_key(settings)):
+            or not four_key(settings)):
         raise ValueError("unverified KIS account")
     try:
         with db.no_autoflush:
