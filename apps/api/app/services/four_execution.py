@@ -207,22 +207,23 @@ def reserve_etf(
         and price % 5 == 0,
         "invalid ETF leg",
     )
-    if sym == "122630" and side == "buy":
-        backing = quotes["069500"]
-        backing_at = _stamp(backing["as_of"])
-        held = ledger.snapshot(lane, lot)
-        units = held["holdings"]
+    pair = None
+    if lane == "leveraged" and (sym, side) in (("122630", "buy"), ("069500", "sell")):
+        # A buy of leverage and a reduction of the ordinary allocation both
+        # increase the leveraged share. The older side determines the TTL.
+        other = quotes.get("069500" if side == "buy" else "122630")
+        if other is None:
+            raise ValueError("missing backing quote")
+        paired_at = _stamp(other["as_of"])
         _require(
-            start <= backing_at <= local
-            and (local - backing_at).total_seconds() < 5
-            and _positive(backing["bid"], backing["ask"])
-            and backing["bid"] <= backing["ask"]
-            and not any(held["reserved_sales"].values())
-            and not held["reserved"]
-            and (qty + units.get(sym, 0)) * price
-            <= 3 * units.get("069500", 0) * backing["bid"],
-            "leverage requires settled backing",
+            start <= paired_at <= local
+            and (local - paired_at).total_seconds() < 5
+            and _positive(other["bid"], other["ask"])
+            and other["bid"] <= other["ask"],
+            "invalid backing quote",
         )
+        pair = (quotes["069500"]["bid"], quotes["122630"]["ask"])
+        at = min(at, paired_at)
     key = f"{day}:{window}:{lane}:{lot}:{sym}:{side}"
     return ledger.reserve(
         key,
@@ -233,6 +234,7 @@ def reserve_etf(
         price,
         lot=lot,
         fee_buffer=fee_buffer,
+        etf_pair=pair,
         metadata={
             "session": session,
             "window": window,

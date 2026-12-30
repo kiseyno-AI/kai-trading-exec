@@ -11104,6 +11104,21 @@ def _evaluate_final_automated_buy_cash_boundary(
 ) -> AccountDrawdownDecision | None:
     """Recheck aggregate cash after the final executable price is durable."""
 
+    if (
+        command.side == "buy"
+        and adapter.provider == "kis"
+        and command.exchange in KRX_EXCHANGES
+        and request_source.startswith(ACCOUNT_DRAWDOWN_RECOVERY_AUTOMATED_SOURCE_PREFIXES)
+    ):
+        from app.services.four_funding import legacy_buy_funding_decision
+
+        funding_hold = legacy_buy_funding_decision(
+            now=observed_at, key=command.idempotency_key,
+            item_id=command.execution_plan_item_id,
+        )
+        if funding_hold is not None:
+            return funding_hold
+
     if not _requires_automated_kis_symbol_exposure_boundary(
         adapter=adapter,
         command=command,

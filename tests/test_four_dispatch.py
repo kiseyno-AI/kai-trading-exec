@@ -54,7 +54,14 @@ def _reserve(context, lane="signal", symbol="005930"):
         account_scope=recovery_account_fingerprint(settings),
         mode=settings.runtime_mode,
     )
-    ledger.initialize(2_000_000)
+    if settings.runtime_mode == "live":
+        ledger.initialize_live(settings)
+    else:
+        ledger.initialize(2_000_000)
+    if symbol == "122630":
+        ledger.reserve("support", lane, "069500", "buy", 2, 10000)
+        ledger.bind("support", "20270104:KRX:101")
+        ledger.apply("support", "20270104:KRX:101", filled_qty=2, filled_value=20000, fees=0)
     ledger.reserve(
         context["key"],
         lane,
@@ -62,6 +69,7 @@ def _reserve(context, lane="signal", symbol="005930"):
         "buy",
         2,
         10_000,
+        etf_pair=(10000, 10000) if symbol == "122630" else None,
         metadata={
             "session": NOW.date().isoformat(),
             "expires_at": (NOW + timedelta(seconds=3)).isoformat(),
@@ -273,8 +281,13 @@ def test_unconfigured_scope_and_naive_clock_do_not_create_a_ledger(context):
     assert not context["ledger_path"].exists()
 
 
-def test_explicit_live_mode_needs_its_own_control_and_current_market_evidence(context):
+def test_explicit_live_mode_needs_its_own_control_and_current_market_evidence(context, monkeypatch, tmp_path):
+    from test_four_funding import _signed, _write_policy
+
     context["settings"] = context["settings"].model_copy(update={"runtime_mode": "live"})
+    policy = _write_policy(context["settings"], tmp_path, monkeypatch)
+    _signed(context["settings"], policy, monkeypatch)
+    context["ledger_path"] = policy.with_name(policy.name + ".sqlite")
     _reserve(context)
     db = context["db"]
     assert "runtime_control_unavailable" in four_dispatch_blockers(**context)

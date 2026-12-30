@@ -12,10 +12,14 @@ import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.core.krx_hours import KST, is_regular
+
+if TYPE_CHECKING:
+    from app.core.config import Settings
 
 # Both allocations can hold the ordinary index and the bond ETF. Only the
 # conditional allocation may additionally own the 2x fund.
@@ -23,6 +27,7 @@ _ETF = {"plain": {"069500", "114260"}, "leveraged": {"069500", "114260", "122630
 _FUND_SYMBOLS = set().union(*_ETF.values())
 _STOCK = {"short", "signal"}
 _ACTIVE = {"reserved", "bound", "partial", "unknown"}
+_ETF_LOTS = 5
 _MAX_INT = 2**63 - 1
 
 _SCHEMA = (
@@ -64,11 +69,14 @@ def _identity(value: str) -> str:
 
 
 def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
-    if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (5 if strategy in _ETF else 1):
+    if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (_ETF_LOTS if strategy in _ETF else 1):
         raise ValueError("invalid strategy or lot")
-    stock_capital = db.execute("SELECT stock_capital FROM funding").fetchone()[0]
-    # Each ETF gets five independent 1M lots. An odd stock won remains unallocated.
-    cash = 1_000_000 if strategy in _ETF else stock_capital // 2
+    mode, stock_capital = db.execute("SELECT mode, stock_capital FROM funding").fetchone()
+    # An odd stock won remains unallocated. Only settled ETF funds back the ten lots.
+    cash = stock_capital // 2
+    if strategy in _ETF:
+        settled = mode != "live" or db.execute("SELECT deposit_digest FROM live_funding WHERE id=1").fetchone()[0]
+        cash = 1_000_000 if settled else 0
     reserved = 0
     holdings: dict[str, int] = {}
     sales: dict[str, int] = {}
@@ -101,11 +109,23 @@ class FourLedger:
         self._mode = mode
 
     @contextmanager
-    def _transaction(self, *, write: bool = False, initial: int | None = None) -> Iterator[sqlite3.Connection]:
+    def _transaction(
+        self, *, write: bool = False, initial: int | None = None, live_settings: "Settings | None" = None,
+    ) -> Iterator[sqlite3.Connection]:
+        evidence = None
+        if live_settings is not None:
+            from app.services.four_funding import live_funding_evidence
+
+            evidence = live_funding_evidence(live_settings, self._path)
+            if self._mode != "live" or self._scope != evidence.account_scope:
+                raise ValueError("funding account mismatch")
+            initial = evidence.existing_disposable_krw
         directory = self._path.parent.lstat()
         if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
             raise ValueError("private ledger directory required")
         if initial is not None:
+            if self._mode == "live" and not evidence:
+                raise ValueError("live funding evidence required")
             try:
                 self._path.touch(mode=0o600, exist_ok=False)
             except FileExistsError:
@@ -123,14 +143,53 @@ class FourLedger:
                 for stmt in _SCHEMA:
                     db.execute(stmt)
                 db.execute("INSERT INTO funding VALUES (1,?,?,?)", (self._mode, self._scope, initial))
+                if evidence:
+                    # A missing ledger must not silently bootstrap a second time.
+                    # An interrupted first enrollment needs explicit recovery.
+                    try:
+                        Path(f"{self._path}.enrolled").touch(mode=0o600, exist_ok=False)
+                    except FileExistsError as exc:
+                        raise ValueError("restore the enrolled ledger before proceeding") from exc
+                    db.execute("""CREATE TABLE live_funding (
+                        id INTEGER PRIMARY KEY CHECK (id=1), effective_session TEXT NOT NULL,
+                        existing_digest TEXT NOT NULL, deposit_digest TEXT, verified_at TEXT NOT NULL,
+                        path_digest BLOB NOT NULL
+                    )""")
+                    db.execute(
+                        "INSERT INTO live_funding VALUES (1,?,?,?,?,?)",
+                        (evidence.effective_session.isoformat(), evidence.existing_digest,
+                         evidence.deposit_digest, evidence.verified_at.isoformat(), sha256(os.fsencode(self._path)).digest()),
+                    )
             seed = db.execute("SELECT * FROM funding WHERE id=1").fetchone()
             if (not seed or seed["mode"] != self._mode or seed["scope"] != self._scope
                     or (initial is not None and seed["stock_capital"] != initial)):
                 raise ValueError("ledger funding or account mismatch")
+            if self._mode == "live":
+                try:
+                    enrolled = db.execute("SELECT * FROM live_funding WHERE id=1").fetchone()
+                except sqlite3.OperationalError as exc:
+                    raise ValueError("live funding evidence required") from exc
+                if not enrolled or enrolled["path_digest"] != sha256(os.fsencode(self._path)).digest():
+                    raise ValueError("live funding evidence required")
+                if evidence:
+                    if (enrolled["effective_session"] != evidence.effective_session.isoformat()
+                            or enrolled["existing_digest"] != evidence.existing_digest
+                            or (enrolled["deposit_digest"] and enrolled["deposit_digest"] != evidence.deposit_digest)):
+                        raise ValueError("live funding identity mismatch")
+                    if evidence.deposit_digest and not enrolled["deposit_digest"]:
+                        db.execute(
+                            "UPDATE live_funding SET deposit_digest=?, verified_at=? WHERE id=1 AND deposit_digest IS NULL",
+                            (evidence.deposit_digest, evidence.verified_at.isoformat()),
+                        )
             yield db
 
+    def initialize_live(self, settings: "Settings") -> None:
+        """Enroll verified stock cash once, and optionally unlock a single separately verified deposit."""
+        with self._transaction(write=True, live_settings=settings):
+            pass
+
     def initialize(self, stock_capital: int) -> None:
-        """Fund once with externally verified disposable stock capital and 10M ETF capital."""
+        """Fund a mock or paper book. Live books must use initialize_live."""
         with self._transaction(write=True, initial=_amount(stock_capital)):
             pass
 
@@ -172,6 +231,7 @@ class FourLedger:
     def reserve(
         self, key: str, strategy: str, symbol: str, side: str, quantity: int, limit_price: int, *,
         lot: int = 0, fee_buffer: int = 0, metadata: dict[str, Any] | None = None, exclusive_entry: bool = False,
+        etf_pair: tuple[int, int] | None = None,
     ) -> dict:
         """Only a newly created reservation may trigger a single broker attempt."""
         if (side not in ("buy", "sell") or len(_identity(symbol)) != 6 or not symbol.isascii()
@@ -205,6 +265,37 @@ class FourLedger:
             if db.execute("SELECT 1 FROM latest WHERE state='unknown' LIMIT 1").fetchone():
                 raise ValueError("unconfirmed broker order")
             funds_state = _book(db, strategy, lot)
+            if strategy == "leveraged" and (symbol, side) in (("122630", "buy"), ("069500", "sell")):
+                # Lock ownership and both pending legs in the reservation transaction.
+                # Pending 2x sales cannot fund an ordinary reduction before settlement.
+                if etf_pair is None:
+                    raise ValueError("backing quotes required")
+                bid, ask = (_amount(n, 1) for n in etf_pair)
+                units = funds_state["holdings"]
+                ordinary = units.get("069500", 0) - funds_state["reserved_sales"].get("069500", 0)
+                leveraged = units.get("122630", 0)
+                if side == "buy":
+                    leveraged += quantity
+                else:
+                    ordinary -= quantity
+                if limit_price != (ask if side == "buy" else bid):
+                    raise ValueError("ETF limit differs from executable quote")
+                if funds_state["reserved"] or leveraged * ask > ordinary * bid:
+                    raise ValueError("leverage requires settled backing")
+                # Price drift in another lot must count against the portfolio cap.
+                # Charge pending 2x buys in full. Give no credit for pending sales.
+                for slot in range(_ETF_LOTS):
+                    if slot != lot:
+                        other = _book(db, strategy, slot)
+                        ordinary += other["holdings"].get("069500", 0) - other["reserved_sales"].get("069500", 0)
+                        leveraged += other["holdings"].get("122630", 0)
+                leveraged += db.execute(
+                    "SELECT COALESCE(SUM(quantity - filled_qty), 0) FROM latest "
+                    "WHERE strategy='leveraged' AND symbol='122630' AND side='buy' "
+                    "AND state IN ('reserved','bound','partial','unknown')"
+                ).fetchone()[0]
+                if leveraged * ask > ordinary * bid:
+                    raise ValueError("insufficient combined backing")
             if exclusive_entry and (
                 strategy not in _STOCK or side != "buy" or funds_state["holdings"].get(symbol)
                 or db.execute(
