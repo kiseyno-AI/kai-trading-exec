@@ -161,3 +161,23 @@ def test_dispatch_rechecks_after_staging_and_restart(tmp_path, reason):
             routes.claim_rehearsal(db=db, **args)
     assert routes.stock.ledger.order(row["key"])["state"] == ("unknown" if reason == "duplicate" else "reserved")
     assert not routes.etf.ledger.orders()
+
+
+@pytest.mark.parametrize("location", ["metadata", "original_command", "final_broker_command"])
+def test_retry_refuses_native_order_even_if_item_lost_origin(location):
+    from app.models.runtime import BrokerOrder, ExecutionPlanItem
+    from app.services.rejected_order_retries import _plan_item_allows_retry
+
+    meta = {"four_origin": {"key": "retained"}}
+    saved = {location: meta if location == "metadata" else {"metadata": meta}}
+    item = ExecutionPlanItem(status="broker_order_rejected", side="sell", risk_context={})
+    order = BrokerOrder(side="sell", request_metadata=saved)
+    assert not _plan_item_allows_retry(plan_item=item, order=order, at=NOW)
+
+
+def test_missing_etf_file_is_local_to_etf(tmp_path):
+    stock, etf = account(tmp_path, "stock"), account(tmp_path, "etf")
+    routes = SplitAccounts(stock, AccountBook(etf.settings, tmp_path / "unavailable"))
+    with pytest.raises(ValueError, match="ledger_unavailable"):
+        routes.resolve("plain", now=NOW)
+    assert routes.resolve("short", now=NOW) == stock

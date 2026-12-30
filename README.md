@@ -1507,3 +1507,9 @@ Use the loopback lab procedure above with
 `pytest tests/test_four_split_roundtrip.py` to exercise two distinct mock
 accounts with the Core planners, signed test decisions, independent ledgers
 and the KIS receipt checks. Only the synthetic lab confirms zero charges.
+
+Revocation is a permanent denial for that account, mode and intent, even
+when the positive record has not arrived. The verifier logs bounded denial
+codes only. Settlement assumes Exec's committed records are trusted. It
+rechecks account and economic evidence against KIS, without renewing an
+expired approval or authenticating historical database writes from scratch.

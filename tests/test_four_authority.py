@@ -226,3 +226,15 @@ def test_authority_cannot_be_reconfigured_to_return_caller_supplied_proof(book):
     issuer = FourAuthority(*book, clock=lambda: NOW)
     with pytest.raises(AttributeError):
         issuer.read_approval = lambda **_: proof(book[0])
+
+
+def test_invalid_signature_reports_only_a_reason_code(book, caplog):
+    issuer = FourAuthority(*book, clock=lambda: NOW)
+    approval = proof(book[0])
+    issuer.publish(approval)
+    record, = book[1].iterdir()
+    record.write_bytes(b"untrusted-secret\n" + approval.model_dump_json().encode())
+    assert issuer.read_approval(**lookup(approval)) is None
+    assert "invalid_signature" in caplog.text
+    for private in ("untrusted-secret", approval.key, approval.account_scope, str(record)):
+        assert private not in caplog.text

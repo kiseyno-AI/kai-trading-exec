@@ -33,6 +33,8 @@ def reconcile_four_receipt(
         order = db.scalar(select(BrokerOrder).where(
             BrokerOrder.mode == settings.runtime_mode,
             BrokerOrder.idempotency_key == key,
+            BrokerOrder.request_metadata["metadata"]["four_origin"]["account_scope"].as_string()
+            == four_account_scope(settings),
         ))
         if not order or not order.broker_order_id:
             raise ValueError("missing_broker_order")

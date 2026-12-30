@@ -1,5 +1,6 @@
 """Resolve strategy ownership before reading a quote, staging a plan or reconciling."""
 
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,13 +47,19 @@ class SplitAccounts:
                 raise ValueError("etf_account_missing")
             family, route = "etf", self.etf
             require_distinct_accounts(self.stock.settings, route.settings)
-            if route.path.samefile(self.stock.path):
-                raise ValueError("shared_ledger")
+            try:
+                if route.path.samefile(self.stock.path):
+                    raise ValueError("shared_ledger")
+            except OSError as exc:
+                raise ValueError("ledger_unavailable") from exc
         else:
             raise ValueError("unknown_strategy")
         if route.settings.runtime_mode == "live":
             now = datetime.now(UTC)
-        route.ledger.require_family(family, session=now.astimezone(KST).date())
+        try:
+            route.ledger.require_family(family, session=now.astimezone(KST).date())
+        except (OSError, sqlite3.Error) as exc:
+            raise ValueError("ledger_unavailable") from exc
         return route
 
     def prepare(

@@ -2,6 +2,7 @@
 
 import fcntl
 import hmac
+import logging
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from app.services.four_account import four_account_scope, four_key
 from app.services.four_funding import _checked_file
 from app.services.four_origin import FourApproval
 
+_LOG = logging.getLogger(__name__)
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
@@ -125,19 +127,25 @@ class FourAuthority:
         """Always reread the evidence. The origin verifier checks the exact reservation and lane TTL."""
         try:
             if mode != self.settings.runtime_mode or account_scope != four_account_scope(self.settings):
-                return None
+                raise ValueError("approval_binding_mismatch")
             name = self._name(key)
             with _directory(self.directory) as directory:
                 fcntl.flock(directory, fcntl.LOCK_SH)
                 if _revoked(directory, name):
-                    return None
+                    raise ValueError("revoked")
                 signature, _, body = _read(directory, name, 4096).partition(b"\n")
                 if not hmac.compare_digest(signature, self._signature(name, body)):
-                    return None
+                    raise ValueError("invalid_signature")
                 approval = FourApproval.model_validate_json(body)
                 if approval.model_dump_json().encode() != body:  # Reject ambiguous or duplicate fields.
-                    return None
+                    raise ValueError("ambiguous_record")
                 self._check(approval, key)
                 return approval
-        except (OSError, ValueError, TypeError, OverflowError):
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            codes = {
+                "revoked", "invalid_signature", "ambiguous_record", "expired_or_invalid_approval",
+                "untrusted_approval_key", "invalid_approval_key", "approval_binding_mismatch",
+            }
+            reason = str(exc) if type(exc) is ValueError and str(exc) in codes else "record_unavailable"
+            _LOG.warning("four_approval_denied reason=%s", reason)
             return None

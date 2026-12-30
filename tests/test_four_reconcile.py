@@ -182,3 +182,20 @@ def test_charges_release_proceeds_once_only_in_the_confirmed_currency(db, accoun
     assert row["fees"] == 8 and not row["fees_provisional"]
     assert reconcile_four_receipt(**args) == row
     assert ledger.snapshot("short")["available"] == 999_978
+
+
+def test_restart_after_bind_and_before_apply_never_credits_twice(db, account, monkeypatch):
+    from app.services import four_reconcile
+
+    args, ledger = _restart(db, account)
+    with monkeypatch.context() as patch:
+        def interrupted(*args, **kwargs):
+            raise OSError("interrupted between ledger writes")
+        patch.setattr(four_reconcile, "apply_receipt", interrupted)
+        with pytest.raises(OSError):
+            reconcile_four_receipt(**args)
+    assert ledger.order(args["key"])["state"] == "bound"
+    assert not ledger.snapshot("short")["holdings"]
+    row = reconcile_four_receipt(**args)
+    assert reconcile_four_receipt(**args) == row
+    assert ledger.snapshot("short")["holdings"] == {"005930": 10}
