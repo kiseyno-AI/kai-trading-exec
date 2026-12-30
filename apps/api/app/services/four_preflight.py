@@ -153,7 +153,11 @@ class _ReadOnlyClient(kis.UrllibJsonHttpClient):
             if exc.response_metadata.get("status_code") == 401:
                 raise _Blocked("etf_token_rejected") from exc
             raise
-        if response.status_code == 401 or response.payload.get("msg_cd") == "EGW00123":
+        if response.status_code == 401:
+            raise _Blocked("etf_token_rejected")
+        if not isinstance(response.payload, dict):
+            raise _Blocked("broker_error")
+        if response.payload.get("msg_cd") == "EGW00123":
             raise _Blocked("etf_token_rejected")
         if response.payload.get("msg_cd") == "OPSQ2000":
             raise BrokerAdapterError("INVALID_CHECK_ACNO", code="OPSQ2000")

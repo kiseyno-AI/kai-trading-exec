@@ -226,8 +226,13 @@ class FourLedger:
                 if family == "stock" else
                 "ALTER TABLE funding ADD COLUMN family TEXT NOT NULL DEFAULT 'etf' CHECK(family='etf')"
             )
+            # A rolled-back v1 writer cannot see the pin. Seal both intent paths in SQLite.
+            lanes = ",".join(f"'{lane}'" for lane in sorted(allowed))
+            for event in ("INSERT", "UPDATE"):
+                db.execute(f"""CREATE TRIGGER enforce_family_{event} BEFORE {event} ON intents
+                               WHEN NEW.strategy NOT IN ({lanes})
+                               BEGIN SELECT RAISE(ABORT, 'strategy outside ledger family'); END""")
             if self._mode == "live":
-                # Protect even a rolled-back v1 writer that does not know about the family pin.
                 db.execute("""CREATE TRIGGER seal_deposit BEFORE UPDATE OF deposit_digest ON live_funding
                               BEGIN SELECT RAISE(ABORT, 'split ledger funding is sealed'); END""")
         elif seed.get("family") != family:

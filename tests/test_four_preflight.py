@@ -215,14 +215,26 @@ def test_cached_token_only_queries_conditional_capacity_at_each_ask(stock, etf_e
     (401, "etf_token_rejected"),
     (500, "INVALID_CHECK_ACNO"),
 ])
-def test_account_errors_stop_immediately_and_leave_cached_token_intact(stock, etf_env, inquiry, failure, expected):
+def test_account_errors_stop_immediately_and_leave_both_tokens_intact(stock, etf_env, inquiry, failure, expected):
+    stock_token = _seed(stock, "stock-token")
+    original = stock_token.read_bytes()
     payloads, calls, _ = inquiry
     if isinstance(failure, int):
         failure = HTTPError("https://example.invalid", failure, "failure", {}, BytesIO(b'{"msg_cd":"OPSQ2000"}'))
     payloads[kis.KIS_BALANCE_PATH] = failure
     result = check_etf_account(stock, etf_env, query=True)
     assert result["status"] == expected and result["order_authorized"] is False
+    assert stock_token.read_bytes() == original
     assert len(calls) == 1 and "87654321" not in json.dumps(result) and "etf-secret" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("status, expected", [(200, "broker_error"), (401, "etf_token_rejected")])
+def test_non_object_transport_payload_fails_closed(stock, etf_env, inquiry, monkeypatch, status, expected):
+    response = kis.JsonHttpResponse(status_code=status, headers={}, payload=json.loads('["etf-secret"]'))
+    monkeypatch.setattr(kis.UrllibJsonHttpClient, "get_json", lambda self, **kwargs: response)
+    report = check_etf_account(stock, etf_env, query=True)
+    assert report["status"] == expected and report["order_authorized"] is False
+    assert "etf-secret" not in json.dumps(report)
 
 
 @pytest.mark.parametrize("time", ["", "invalid", -15, 15])
