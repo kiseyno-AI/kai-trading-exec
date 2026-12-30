@@ -178,6 +178,8 @@ def create_app(
                 "runtime_schema_status": "not_checked",
                 "alembic_status": None,
             }
+        four_stop = asyncio.Event()
+        four_tasks = []
         try:
             if automated_runtime_requested and schema_ready:
                 # Repair only the exact legacy pause written by the retired
@@ -192,8 +194,16 @@ def create_app(
                 await autonomous_runtime.start()
                 await alpaca_crypto_runtime.start()
                 await alpaca_us_equity_runtime.start()
+                from app.services.four_runtime import configured_runners, run_family
+                for family, runner in configured_runners(app_settings, db_session_factory).items():
+                    four_tasks.append(asyncio.create_task(
+                        run_family(family, runner, four_stop), name=f"four-{family}",
+                    ))
             yield
         finally:
+            four_stop.set()
+            if four_tasks:
+                await asyncio.gather(*four_tasks, return_exceptions=True)
             coordinators = (
                 ("alpaca_us_equity", alpaca_us_equity_runtime),
                 ("alpaca_crypto", alpaca_crypto_runtime),

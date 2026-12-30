@@ -7,6 +7,7 @@ import ssl
 import threading
 import time
 from calendar import monthrange
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException, InvalidOperation
@@ -69,6 +70,8 @@ KIS_WEBSOCKET_APPROVAL_PATH = "/oauth2/Approval"
 KIS_TOKEN_PATH = "/oauth2/tokenP"
 KIS_REVOKE_PATH = "/oauth2/revokeP"
 KIS_HASHKEY_PATH = "/uapi/hashkey"
+# Set only for the duration of a single authenticated domestic order dispatch.
+_before_cash_send: ContextVar[Callable[[], None] | None] = ContextVar("before_cash_send", default=None)
 KIS_ORDER_CASH_PATH = "/uapi/domestic-stock/v1/trading/order-cash"
 KIS_CANCELABLE_ORDERS_PATH = "/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl"
 KIS_ORDER_CANCEL_PATH = "/uapi/domestic-stock/v1/trading/order-rvsecncl"
@@ -360,6 +363,11 @@ class UrllibJsonHttpClient:
                     status_code=503, classification=BrokerErrorClassification.RATE_LIMIT,
                     retryable=True, normalized_status=NormalizedBrokerOrderStatus.RETRY_PENDING,
                 ) from exc
+        guard = _before_cash_send.get()
+        if guard is not None and request.get_method() == "POST":
+            if request.selector != KIS_ORDER_CASH_PATH:
+                raise ValueError("unexpected_native_post")
+            guard()
         sent_ns = time.monotonic_ns()
         try:
             with urlopen(
