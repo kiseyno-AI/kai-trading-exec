@@ -199,6 +199,54 @@ A restart of `kai-trading-exec` should recover from persisted state and reconcil
 - rate limiting / retry budget controls
 - stale-monitor alarms and heartbeat timestamps
 
+### Four-model funding and recovery
+
+Setting `KAI_EXEC_FOUR_FUNDING_MANIFEST` in the service process immediately
+sets legacy automatic domestic KIS buys to zero. Even a missing or malformed
+policy keeps the restriction active. Existing sales retain their own risk
+checks. Enrollment can precede `effective_session` for pre-open verification.
+It never grants permission to send an order.
+
+Use an absolute private file owned by the service user in an owner-only
+directory. Its exact fields are `schema_version=four_funding.v1`, `mode=live`,
+the keyed `account_scope`, ISO `effective_session` and integer `legacy_krw=0`.
+Set up opening capital in two independent steps.
+
+1. Reconcile the original disposable stock cash, net of outstanding obligations
+   and excluding new ETF money, against source records. Retain its immutable
+   amount and digest. Split evenly and keep an odd won unspent. ETF funding
+   starts at zero unless a separate settled KRW 10M transfer is verified.
+2. The operator pins the independently checked opening facts in protected
+   deployment configuration as `KAI_EXEC_FOUR_FUNDING_EVIDENCE_SHA256`.
+   Use the lower-case SHA-256 hex of `FundingEvidence` JSON excluding only
+   `verified_at` and `signature`, serialized with Python
+   `json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()`.
+   Never derive this pin from an unchecked runtime sidecar. A verifier writes
+   `<policy>.evidence.json` using the path-bound HMAC in `four_funding.py`.
+   Exec holds this same key, so the HMAC detects corruption and binds the path
+   but cannot prove independent authorization. Keep control of deployment
+   configuration separate from write access to the sidecar. Treat compromise
+   of Exec or its configuration as a reason to suspend new purchases.
+
+`FourLedger.initialize_live` accepts a freshly reverified original snapshot.
+The deposit can be older. Refreshing its verification timestamp requires no
+pin change. If ETF funds settle later, approve the augmented pin once and
+reuse the original stock amount and digest unchanged. A repeated deposit
+never adds capital. Preserve the ledger, its marker and audit evidence.
+
+**Interrupted enrollment.** Stop new enrollments and retain a consistent
+backup of `<policy>.sqlite`, its journal files and `.sqlite.enrolled` marker.
+An empty file left before marker creation can retry the same verified seed.
+A marker with no committed ledger blocks automatic initialization. Restore
+the matching backup at the original path and reconcile all broker orders,
+fills and balances before resuming. If no backup exists, require independent
+review of the enrollment attempt and order history. Only after confirming
+that no ledger ever committed and no orders exist may an operator archive
+that failed attempt and retry the original approved seed. Never clear the
+marker to bypass a missing or uncertain ledger. An older live ledger without
+`live_funding` remains untouched and unusable until separately reconciled and
+migrated. Mock and paper ledgers keep their original schema.
+
 ## Delivery phases
 
 ### Phase 1
