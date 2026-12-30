@@ -11,7 +11,7 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -71,14 +71,24 @@ def _identity(value: str) -> str:
     return value
 
 
+def _family_capital(family: str, stock: int, deposited: bool) -> int:
+    if family == "stock" and _amount(stock) > 0 and not deposited:
+        return stock
+    if family == "etf" and _amount(stock) == 0 and deposited:
+        return 10_000_000
+    raise ValueError("opening capital does not match ledger family")
+
+
 def _book(db: sqlite3.Connection, strategy: str, lot: int) -> dict:
     if _identity(strategy) not in _ETF.keys() | _STOCK or _amount(lot) >= (_ETF_LOTS if strategy in _ETF else 1):
         raise ValueError("invalid strategy or lot")
-    mode, stock_capital = db.execute("SELECT mode, stock_capital FROM funding").fetchone()
+    funding = dict(db.execute("SELECT * FROM funding WHERE id=1").fetchone())
+    if "family" in funding and funding["family"] != ("stock" if strategy in _STOCK else "etf"):
+        raise ValueError("strategy outside ledger family")
     # An odd stock won remains unallocated. Only settled ETF funds back the ten lots.
-    cash = stock_capital // 2
+    cash = funding["stock_capital"] // 2
     if strategy in _ETF:
-        settled = mode != "live" or db.execute("SELECT deposit_digest FROM live_funding WHERE id=1").fetchone()[0]
+        settled = funding["mode"] != "live" or db.execute("SELECT deposit_digest FROM live_funding WHERE id=1").fetchone()[0]
         cash = 1_000_000 if settled else 0
     reserved = 0
     provisional = False
@@ -119,6 +129,7 @@ class FourLedger:
     @contextmanager
     def _transaction(
         self, *, write: bool = False, initial: int | None = None, live_settings: "Settings | None" = None,
+        family: str | None = None,
     ) -> Iterator[sqlite3.Connection]:
         evidence = None
         if live_settings is not None:
@@ -128,6 +139,8 @@ class FourLedger:
             if self._mode != "live" or self._scope != evidence.account_scope:
                 raise ValueError("funding account mismatch")
             initial = evidence.existing_disposable_krw
+            if family is not None:
+                _family_capital(family, initial, bool(evidence.additional_deposit_krw))
         directory = self._path.parent.lstat()
         if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
             raise ValueError("private ledger directory required")
@@ -185,20 +198,66 @@ class FourLedger:
                             or (enrolled["deposit_digest"] and enrolled["deposit_digest"] != evidence.deposit_digest)):
                         raise ValueError("live funding identity mismatch")
                     if evidence.deposit_digest and not enrolled["deposit_digest"]:
+                        if "family" in seed.keys():
+                            raise ValueError("split ledger cannot accept later funding")
                         db.execute(
                             "UPDATE live_funding SET deposit_digest=?, verified_at=? WHERE id=1 AND deposit_digest IS NULL",
                             (evidence.deposit_digest, evidence.verified_at.isoformat()),
                         )
+            if family is not None:
+                self._family(db, family, pin=True)
             yield db
 
-    def initialize_live(self, settings: "Settings") -> None:
-        """Enroll verified stock cash once, and optionally unlock a single separately verified deposit."""
-        with self._transaction(write=True, live_settings=settings):
+    def _family(self, db: sqlite3.Connection, family: str, *, pin: bool = False) -> dict:
+        seed = dict(db.execute("SELECT * FROM funding WHERE id=1").fetchone())
+        start = None
+        deposited = family == "etf"
+        if self._mode == "live":
+            enrolled = db.execute("SELECT * FROM live_funding WHERE id=1").fetchone()
+            deposited = bool(enrolled["deposit_digest"])
+            start = date.fromisoformat(enrolled["effective_session"])
+        capital = _family_capital(family, seed["stock_capital"], deposited)
+        if pin and "family" not in seed:
+            allowed = _STOCK if family == "stock" else _ETF.keys()
+            if any(row[0] not in allowed for row in db.execute("SELECT DISTINCT strategy FROM intents")):
+                raise ValueError("existing orders outside ledger family")
+            db.execute(
+                "ALTER TABLE funding ADD COLUMN family TEXT NOT NULL DEFAULT 'stock' CHECK(family='stock')"
+                if family == "stock" else
+                "ALTER TABLE funding ADD COLUMN family TEXT NOT NULL DEFAULT 'etf' CHECK(family='etf')"
+            )
+            if self._mode == "live":
+                # Protect even a rolled-back v1 writer that does not know about the family pin.
+                db.execute("""CREATE TRIGGER seal_deposit BEFORE UPDATE OF deposit_digest ON live_funding
+                              BEGIN SELECT RAISE(ABORT, 'split ledger funding is sealed'); END""")
+        elif seed.get("family") != family:
+            raise ValueError("ledger family not pinned or mismatched")
+        return {"family": family, "account_scope": self._scope, "capital_krw": capital, "effective_session": start}
+
+    def pin_live_family(self, family: str) -> None:
+        """Permanently restrict an already verified enrollment without reseeding it."""
+        if self._mode != "live":
+            raise ValueError("live ledger required")
+        with self._transaction(write=True) as db:
+            self._family(db, family, pin=True)
+
+    def require_family(self, family: str, *, session: date) -> dict:
+        """Verify the pinned account's opening allocation for the requested KRX session."""
+        with self._transaction() as db:
+            status = self._family(db, family)
+            start = status["effective_session"]
+            if type(session) is not date or (start is not None and session < start):
+                raise ValueError("ledger funding not effective")
+            return status
+
+    def initialize_live(self, settings: "Settings", *, family: str | None = None) -> None:
+        """Enroll verified capital. A split ledger may never unlock the other family's funds."""
+        with self._transaction(write=True, live_settings=settings, family=family):
             pass
 
-    def initialize(self, stock_capital: int) -> None:
+    def initialize(self, stock_capital: int, *, family: str | None = None) -> None:
         """Fund a mock or paper book. Live books must use initialize_live."""
-        with self._transaction(write=True, initial=_amount(stock_capital)):
+        with self._transaction(write=True, initial=_amount(stock_capital), family=family):
             pass
 
     def snapshot(self, strategy: str, lot: int = 0) -> dict:
