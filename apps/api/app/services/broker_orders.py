@@ -2048,6 +2048,7 @@ def _place_broker_order_serialized(
         settings=settings,
         command=command,
         plan_item=plan_item,
+        observed_at=observed_at,
     )
     routed_command = _routed_order_command(
         command=command,
@@ -7872,13 +7873,12 @@ def _domestic_equity_market_date_block(
         message = "domestic equity order deferred for the announced market holiday"
     elif delayed_open(day):
         hours = opening_hours(day)
-        if command.exchange in {"NXT", "SOR"}:
-            pending = local_now.time() < hours.nxt_main
-        elif settings.domestic_order_session_routing_enabled:
-            # Leave policy-gated preopen orders to the venue router below.
+        if settings.domestic_order_session_routing_enabled:
+            # A requested SOR order can still use KRX while NXT is closed.
             pending = local_now.time() < hours.regular and domestic_market_session(local_now) == "closed"
         else:
-            pending = local_now.time() < hours.regular
+            venue_open = hours.nxt_main if command.exchange in {"NXT", "SOR"} else hours.regular
+            pending = local_now.time() < venue_open
         if not pending:
             return None
         reason = "domestic_equity_delayed_open"
@@ -15796,6 +15796,7 @@ def _resolve_route_decision(
     settings: Settings,
     command: PlaceOrderRequest,
     plan_item: ExecutionPlanItem | None,
+    observed_at: datetime,
 ) -> RouteDecision | None:
     if command.provider != "kis":
         return None
@@ -15811,7 +15812,7 @@ def _resolve_route_decision(
     purpose = _order_purpose(command=command, plan_item=plan_item, metadata=metadata)
     return resolve_domestic_order_route(
         settings=settings,
-        now=_route_now(metadata),
+        now=observed_at if settings.runtime_mode == "live" else _route_now(metadata),
         symbol=command.symbol,
         side=command.side,
         purpose=purpose,
