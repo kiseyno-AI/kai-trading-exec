@@ -7816,6 +7816,11 @@ def _plan_item_state_error(
     plan_item: ExecutionPlanItem | None,
     command: PlaceOrderRequest,
 ) -> PlaceBrokerOrderResult | None:
+    # A changed legacy status or a replayed payload cannot grant model authority.
+    if "four_origin" in _json_dict(command.metadata) or (
+        plan_item is not None and "four_origin" in _json_dict(plan_item.risk_context)
+    ):
+        return _plan_item_state_changed_result(side=command.side)
     if (
         plan_item is None
         or plan_item.status not in PLAN_ITEM_NONCLAIMABLE_STATUSES

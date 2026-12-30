@@ -243,11 +243,8 @@ def reserve_etf(
     )
 
 
-def apply_receipt(ledger: FourLedger, key: str, result: dict, *, fees: int | None) -> dict:
-    """Use exact KIS cumulative amount. Never estimate from the rounded average."""
-    row = ledger.order(key)
-    if row is None:
-        raise ValueError("missing order")
+def receipt_totals(row: dict, result: dict) -> tuple[int, int, bool]:
+    """Check the raw KIS fields before binding a claim or applying a receipt."""
     _require(
         row["broker_id"]
         and result.get("status")
@@ -261,10 +258,10 @@ def apply_receipt(ledger: FourLedger, key: str, result: dict, *, fees: int | Non
     terminal = result["status"] in ("canceled", "rejected")
     _require(
         row["broker_id"] == f"{day}:KRX:{broker_id}"
-        and raw["ord_dt"] == day
-        and result["symbol"] == row["symbol"] == raw["pdno"]
-        and raw["odno"] == broker_id
-        and raw["excg_id_dvsn_cd"] == "KRX"
+        and raw.get("ord_dt") == day
+        and result["symbol"] == row["symbol"] == raw.get("pdno")
+        and raw.get("odno") == broker_id
+        and raw.get("excg_id_dvsn_cd") == "KRX"
         and result["requested_quantity"] == row["quantity"]
         and raw["sll_buy_dvsn_cd"] == ("02" if row["side"] == "buy" else "01")
         and Decimal(raw["ord_unpr"]) == row["limit_price"]
@@ -278,11 +275,20 @@ def apply_receipt(ledger: FourLedger, key: str, result: dict, *, fees: int | Non
     )
     gross = str(raw.get("tot_ccld_amt"))
     _require(re.fullmatch("[0-9]+(?:[.]0+)?", gross), "missing gross amount")
+    return filled, int(Decimal(gross)), terminal
+
+
+def apply_receipt(ledger: FourLedger, key: str, result: dict, *, fees: int | None) -> dict:
+    """Use exact KIS cumulative amount. Never estimate from the rounded average."""
+    row = ledger.order(key)
+    if row is None:
+        raise ValueError("missing order")
+    filled, gross, terminal = receipt_totals(row, result)
     return ledger.apply(
         key,
         row["broker_id"],
         filled_qty=filled,
-        filled_value=int(Decimal(gross)),
+        filled_value=gross,
         fees=fees,
         cancelled=terminal,
     )

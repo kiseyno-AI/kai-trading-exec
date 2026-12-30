@@ -850,6 +850,9 @@ def _plan_item_allows_retry(
     order: BrokerOrder,
     at: datetime,
 ) -> bool:
+    # A new model decision needs a fresh book, reservation and approval.
+    if isinstance(plan_item.risk_context, dict) and "four_origin" in plan_item.risk_context:
+        return False
     if plan_item.status in NO_RETRY_PLAN_ITEM_STATUSES:
         return False
     if order.side == "buy" and _buy_signal_expired(plan_item=plan_item, at=at):
