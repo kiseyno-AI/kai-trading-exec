@@ -156,6 +156,11 @@ def _reviews(issuer, policy, now):
             return []
         secret = _read(directory, "review.key", 32)
         raw = _read(directory, "reviews.json", 65536)
+    _, approved = _verify_stock_reviews(issuer, policy, now, secret, raw)
+    return approved
+
+
+def _verify_stock_reviews(issuer, policy, now, secret, raw):
     with _directory(issuer.authority.key_path.parent) as directory:
         approval_key = _read(directory, issuer.authority.key_path.name, 32)
     _check(len(secret) == 32 and secret not in (four_key(issuer.authority.settings), approval_key)
@@ -174,10 +179,11 @@ def _reviews(issuer, policy, now):
     items = record["items"]
     _check(isinstance(items, list) and len({(r["strategy"], r["symbol"]) for r in items}) == len(items),
            "ambiguous_stock_review")
-    return [r for r in items if r["strategy"] in policy["strategies"] and r["review_status"] == "approved"
-            and r["hold"] is False and is_canonical_krx_short_code(r["symbol"])
-            and all(re.fullmatch("[a-f0-9]{64}", r[k]) for k in ("watch_digest", "review_digest"))
-            and _positive(r["risk_left_krw"], r["symbol_room_krw"])]
+    approved = [r for r in items if r["strategy"] in policy["strategies"] and r["review_status"] == "approved"
+                and r["hold"] is False and is_canonical_krx_short_code(r["symbol"])
+                and all(re.fullmatch("[a-f0-9]{64}", r[k]) for k in ("watch_digest", "review_digest"))
+                and _positive(r["risk_left_krw"], r["symbol_room_krw"])]
+    return record, approved
 
 
 def check_stock_review(issuer, policy, request, now):

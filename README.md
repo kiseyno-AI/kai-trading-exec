@@ -1576,6 +1576,37 @@ with `KIS_LAB_PORT`, `FOUR_STOCK_ROOT`, `FOUR_ETF_ROOT` and
 `FOUR_CORE_PYTHON` set. Injected time and simulated charges are test-only.
 The round trip does not certify live permissions, latency or order fills.
 
+#### Preview and check stock reviews offline
+
+In the private Exec environment, run these foreground checks between six
+minutes after the KRX open (inclusive) and fifteen minutes after (exclusive).
+Use the current session's pinned stock policy and Core release. The first
+command asks Core to inspect the sealed watch. Give the independent reviewer
+the session, strategy, symbol, `watch_digest` and `review_digest` from each
+`review_required` item. Leave every `held` row out.
+
+```bash
+python scripts/check_four_stock_reviews.py
+python scripts/check_four_stock_reviews.py --reviews "$STAGED_REVIEWS"
+```
+
+For the second command, use an absolute path to the reviewer's signed
+`four_stock_reviews.v1` file in a private staging directory. Use mode 0600
+and keep it separate from `stock/reviews.json`. The file must match the
+policy's mode, account scope and session, with an unexpired same-day
+`expires_at`. Follow the exact fields in `tests/test_four_stock_feed.py`.
+The reviewer can select a subset. Every supplied row must be approved,
+unheld and unique by strategy and symbol, with positive integer risk and
+symbol caps. The command reruns inspection and checks both digests for
+each row. Only the matching subset appears under `items` on `reviews_match`.
+
+A hold exits nonzero. Stop and investigate stale evidence, a closed window
+or a failed check. Both successful checks exit zero and always report
+`executable=false` and `order_authorized=false`. Neither signs or installs
+a file, opens the ledger, queries DART or KIS, or starts a worker. Treat
+installation as a separate controlled action. The worker still revalidates
+the review, funding, disclosures, limits and market evidence at runtime.
+
 #### Missing broker acknowledgments
 
 Keep a `manual_review_required` order and the associated unknown reservation
