@@ -2330,6 +2330,7 @@ def test_stop_drains_daily_krx_position_discovery(
             assert release_discovery.wait(timeout=2)
             return True
 
+        monkeypatch.setattr(coordinator, "_krx_calendar_refresh_due", lambda now: False)
         monkeypatch.setattr(autonomous_runtime, "_is_regular_market_session", lambda **_: True)
         monkeypatch.setattr(
             coordinator,
