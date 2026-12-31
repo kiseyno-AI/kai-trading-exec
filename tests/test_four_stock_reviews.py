@@ -66,7 +66,7 @@ def test_core_holds_stay_closed_with_only_known_reasons(inspection, capsys, reas
     inspection.update(status="hold", executable=False, reason=reason)
     if reason == "no_verified_long_view":
         inspection["held"] = [{"strategy": "signal", "symbol": "000660", "reason": "unverified_review"}]
-    assert cli.main([]) != 0
+    assert cli.main([]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "hold" and report["executable"] is report["order_authorized"] is False
     assert report["reason"] == ("preflight_failed" if reason.startswith("unexpected") else reason)
@@ -141,10 +141,17 @@ def test_never_confirm_partial_or_invalid_reviews(staged, capsys, problem):
         path = path.rename(path.parent / "stock/reviews.json")
     elif problem == "wrong_key":
         (path.parent / "stock/review.key").write_bytes(b"x" * 32)
-    assert cli.main(["--reviews", str(path)]) != 0
+    assert cli.main(["--reviews", str(path)]) == 1
     out = capsys.readouterr()
     assert not out.err and str(path) not in out.out
-    assert json.loads(out.out) == {"status": "hold", "reason": "preflight_failed",
+    reason = {
+        "tampered": "invalid_stock_review", "expired": "invalid_stock_review", "other_session": "invalid_stock_review",
+        "account": "invalid_stock_review", "mode": "invalid_stock_review", "duplicate": "ambiguous_stock_review",
+        "watch": "changed_stock_review", "review": "changed_stock_review", "core_held": "changed_stock_review",
+        "conflicting_session": "changed_stock_review", "wrong_key": "invalid_review_key",
+        "symlink": "staged_file_required", "installed": "staged_file_required", "private": "preflight_failed",
+    }.get(problem, "incomplete_reviews")
+    assert json.loads(out.out) == {"status": "hold", "reason": reason,
                                   "executable": False, "order_authorized": False}
 
 
@@ -183,6 +190,34 @@ def test_bad_inspection_never_reaches_a_reviewer(inspection, monkeypatch, tmp_pa
     else:
         first.update({"wrong_session": {"session": "2027-01-05"}, "bad_status": {"status": "candidate"},
                       "malformed": {"watch_digest": "short"}, "key_in_symbol": {"symbol": "private"}}[problem])
-    assert cli.main([]) != 0
-    assert json.loads(capsys.readouterr().out) == {"status": "hold", "reason": "preflight_failed",
+    assert cli.main([]) == 1
+    reason = "outside_slot" if problem == "outside_window" else "preflight_failed"
+    assert json.loads(capsys.readouterr().out) == {"status": "hold", "reason": reason,
                                                   "executable": False, "order_authorized": False}
+
+
+@pytest.mark.parametrize(("stamp", "reason"), [
+    (NOW.replace(year=2026, month=12, day=31), "closed"),
+    (NOW.replace(hour=9), "outside_slot"),
+    (NOW.replace(minute=5, second=59), "outside_slot"),
+    (NOW.replace(minute=15), "outside_slot"),
+])
+def test_closed_or_outside_window_needs_no_policy_or_child_process(monkeypatch, capsys, stamp, reason):
+    monkeypatch.delenv("KAI_EXEC_FOUR_WORKER_ROOT", raising=False)
+    monkeypatch.setattr(cli, "datetime", Mock(now=lambda _: stamp))
+    assert cli.main([]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == reason
+
+
+def test_first_minute_of_delayed_open_review_window_accepts_an_inspection(inspection, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "datetime", Mock(now=lambda _: NOW.replace(minute=6)))
+    assert cli.main([]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "review_required"
+
+
+def test_relative_review_path_is_not_a_private_staging_location(staged, monkeypatch, capsys):
+    _, stage = staged
+    path = stage()
+    monkeypatch.chdir(path.parent)
+    assert cli.main(["--reviews", path.name]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "staged_file_required"

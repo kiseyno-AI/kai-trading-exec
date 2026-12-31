@@ -5,13 +5,12 @@ import logging
 import os
 import re
 import subprocess
-from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError
 from app.broker.kis import _mask_account
-from app.core.krx_hours import is_regular, regular_open
+from app.core.krx_hours import in_stock_review_window, is_regular
 from app.services.account_drawdown_recovery import account_snapshot_freshness_failure
 from app.services.execution_account_route import configured_kis_account_reference
 from app.services.four_authority import _directory, _exists, _write_once
@@ -202,7 +201,6 @@ def tick(gateway: FourGateway, *, inbox: Path) -> str | None:
                 _LOG.warning("four_stock_position_unavailable")
                 continue
             return publisher.exit(parent=parent["key"], book=quote, expected_pin=pin)
-    if (policy["session"] == str(now.date())
-            and timedelta(minutes=6) <= now - regular_open(now.date()) < timedelta(minutes=15)):
+    if policy["session"] == str(now.date()) and in_stock_review_window(now):
         return _entry(gateway, publisher, policy, pin, route)
     return None

@@ -1600,8 +1600,11 @@ unheld and unique by strategy and symbol, with positive integer risk and
 symbol caps. The command reruns inspection and checks both digests for
 each row. Only the matching subset appears under `items` on `reviews_match`.
 
-A hold exits nonzero. Stop and investigate stale evidence, a closed window
-or a failed check. Both successful checks exit zero and always report
+A hold exits with code 1. `closed` and `outside_slot` indicate the session
+or time is ineligible. `invalid_stock_review` includes expired or unsigned
+evidence. `changed_stock_review` requires a fresh comparison with the watch.
+Unrecognized failures report `preflight_failed` without private details.
+Both successful checks exit zero and always report
 `executable=false` and `order_authorized=false`. Neither signs or installs
 a file, opens the ledger, queries DART or KIS, or starts a worker. Treat
 installation as a separate controlled action. The worker still revalidates

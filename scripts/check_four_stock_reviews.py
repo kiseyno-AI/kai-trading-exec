@@ -6,14 +6,14 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/api"))
 
 from app.core.config import load_settings
-from app.core.krx_hours import KST, is_regular, regular_open
+from app.core.krx_hours import KST, closed_day, in_stock_review_window
 from app.services.execution_semantics import KRX_SHORT_CODE_PATTERN
 from app.services.four_account import four_account_scope
 from app.services.four_authority import FourAuthority, _directory, _read
@@ -22,6 +22,13 @@ from app.services.four_origin import _check
 from app.services.four_publisher import _ENV, _command, _packet, _release
 
 _DIGESTS = ("watch_digest", "review_digest")
+
+
+def _session():
+    now = datetime.now(KST)
+    _check(not closed_day(now.date()), "closed")
+    _check(in_stock_review_window(now), "outside_slot")
+    return str(now.date())
 
 
 def _inspect(policy):
@@ -86,6 +93,7 @@ def _match(issuer, policy, path, items):
 
 
 def _preflight(reviews):
+    session = _session()
     root = Path(os.environ["KAI_EXEC_FOUR_WORKER_ROOT"])
     folder = root / "stock"
     with _directory(root):
@@ -97,7 +105,7 @@ def _preflight(reviews):
     lanes = policy["strategies"]
     _check(settings.runtime_broker_provider == "kis" and policy["mode"] == settings.runtime_mode
            and policy["schema_version"] == "four_issuer.v1" and policy["account_scope"] == four_account_scope(settings)
-           and policy["session"] == str(datetime.now(KST).date())
+           and policy["session"] == session
            and isinstance(lanes, list) and lanes and set(lanes) <= {"short", "signal"}, "invalid_policy")
     report = _inspect(policy)
     if report["status"] == "hold":
@@ -105,10 +113,7 @@ def _preflight(reviews):
     if reviews is not None:
         report["items"] = _match(issuer, policy, reviews, report["items"])
         report["status"] = "reviews_match"
-    now = datetime.now(KST)
-    _check(policy["session"] == str(now.date()) and is_regular(now)
-           and timedelta(minutes=6) <= now - regular_open(now.date()) < timedelta(minutes=15)
-           and issuer._read_policy("stock")[1] == pin, "stale_inspection")
+    _check(_session() == session and issuer._read_policy("stock")[1] == pin, "stale_inspection")
     return report
 
 
@@ -118,8 +123,13 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         report = _preflight(args.reviews)
-    except Exception:  # noqa: BLE001 - Do not expose settings, private paths or subprocess output.
-        report = {"status": "hold", "reason": "preflight_failed"}
+    except Exception as exc:  # noqa: BLE001 - Never expose settings, private paths or subprocess output.
+        public = {
+            "closed", "outside_slot", "staged_file_required", "invalid_review_key", "invalid_stock_review",
+            "ambiguous_stock_review", "incomplete_reviews", "changed_stock_review",
+        }
+        reason = str(exc) if type(exc) is ValueError and str(exc) in public else "preflight_failed"
+        report = {"status": "hold", "reason": reason}
     print(json.dumps({**report, "executable": False, "order_authorized": False}, sort_keys=True))
     return 1 if report["status"] == "hold" else 0
 
