@@ -1567,7 +1567,14 @@ order or approval endpoint for these models.
   disclosure or quote, or review window, whichever ends first. A sibling
   `.json.revoked` marker vetoes the signature. Both submission transactions
   recheck the limits under lock. The final send also checks the signature,
-  policy and inventory. A failed inspection grants no order authority.
+  policy and inventory. Exec verifies quantity times price plus the full cost
+  buffer against the approved cash and symbol caps, and quantity times risk
+  against the approved risk budget. A narrower cap invalidates the proposal.
+  Preserve the signed files as private audit evidence after expiry.
+  Failed inspections grant no authority. Until a reservation exists, the
+  worker may reconsider a symbol with fresh evidence on a later poll. It
+  checks at most one new candidate per 15-second cycle in the nine-minute
+  review window. Each strategy has its own single-use entry key per symbol.
 * ETF policy adds targets_root, frozen_path, frozen_sha256 and etf_fee_bps.
   The Core freeze must use the half-cap contract. Leveraged buys also require
   an independently pinned leverage_digest in `KAI_EXEC_FOUR_LEVERAGE_SHA256`.
