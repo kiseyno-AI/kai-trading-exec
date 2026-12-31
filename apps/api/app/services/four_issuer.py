@@ -187,6 +187,10 @@ def _verify_stock_reviews(issuer, policy, now, secret, raw):
 
 
 def check_stock_review(issuer, policy, request, now):
+    from app.services import four_review_seal
+
+    if four_review_seal.independent(policy):
+        return four_review_seal.verify(issuer, policy, request, now)
     if issuer.authority.settings.runtime_mode == "mock" and "review_key_sha256" not in policy:
         return
     limits = request["limits"]

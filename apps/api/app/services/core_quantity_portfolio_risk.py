@@ -54,7 +54,7 @@ def _positive(value):
     return number
 
 
-def _positions(*, settings, db, scope, now):
+def _positions(*, settings, db, scope, now, ledger_holdings: dict[str, int] | None = None):
     from app.services.monitoring import _post_entry_family_inventories, _resolve_sell_quantity
 
     _bounded(db, select(ExecutionPosition.id).where(
@@ -81,6 +81,8 @@ def _positions(*, settings, db, scope, now):
             context = context or {}
             if context.get('manual_review_required') or context.get('monitoring_eligible') is False:
                 raise _UnprovenRisk('position_monitoring_unproven')
+            if ledger_holdings and ledger_holdings.get(position.symbol) == quantity:
+                continue
             held.append(position)
     if not held:
         return []

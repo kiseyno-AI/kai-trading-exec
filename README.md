@@ -1547,13 +1547,27 @@ order or approval endpoint for these models.
 * Stock requires stock_root, review_key_sha256 and `stock/review.key`.
   Configure `KAI_EXEC_FOUR_CORE_READONLY_DATABASE_URL` and
   `KAI_EXEC_FOUR_DART_API_KEY` in the private service environment.
-  `stock/reviews.json` must contain same-session, non-held approvals
+  For manual review, `stock/reviews.json` must contain same-session approvals
   authenticated by a separate reviewer. See `tests/test_four_stock_feed.py`
   for the signed format. The preserved advisory watch alone confers no
   authority. Check the latest disclosure, approved caps and executable
   book between opening plus six and fifteen minutes. Stops, targets and
   expiries belong to the filled parent. No inference of an amendment is
   allowed from a missing or malformed disclosure.
+* To opt into independent stock review for a single session, pin
+  `auto_review` to `independent_v1` and `auto_review_key_sha256` to the digest
+  of a separate owner-only 32-byte `stock/auto-review.key`. A manual review
+  file vetoes automatic review. Only the pinned Core inspection with
+  `--verify-tape` can nominate a watch whose opening trades and book match
+  the source tape. The interactive handoff must agree on both digests.
+  Exec verifies restrictions, account inventory, outstanding orders, each
+  strategy's cash and remaining account and symbol limits. The aggregate
+  risk ceiling is the lower of 1.5% and the configured trade limit.
+  The per-request signature expires with the 15-second balance, three-second
+  disclosure or quote, or review window, whichever ends first. A sibling
+  `.json.revoked` marker vetoes the signature. Both submission transactions
+  recheck the limits under lock. The final send also checks the signature,
+  policy and inventory. A failed inspection grants no order authority.
 * ETF policy adds targets_root, frozen_path, frozen_sha256 and etf_fee_bps.
   The Core freeze must use the half-cap contract. Leveraged buys also require
   an independently pinned leverage_digest in `KAI_EXEC_FOUR_LEVERAGE_SHA256`.
