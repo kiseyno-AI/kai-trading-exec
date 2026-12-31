@@ -62,6 +62,10 @@ def regular_open(day: date) -> datetime:
     return datetime.combine(day, opening_hours(day).regular, tzinfo=KST)
 
 
+def in_stock_review_window(local: datetime) -> bool:
+    return timedelta(minutes=6) <= local - regular_open(local.date()) < timedelta(minutes=15)
+
+
 def next_regular_open(local_now: datetime) -> datetime:
     day = local_now.date()
     if local_now >= regular_open(day):

@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 from app.api.schemas.execution import MonitoringPriceRequest
 from app.broker.base import BrokerAccountHolding, BrokerLiveMarketContext
-from app.services import monitoring
+from app.services import broker_orders, monitoring
 from test_broker_auth import build_test_app
 from test_two_track_broker_boundary import _adapter, _preserved_krx_position, _resume, _settings
 
@@ -12,7 +12,11 @@ from test_two_track_broker_boundary import _adapter, _preserved_krx_position, _r
 @pytest.mark.parametrize("initial_status", [
     "stop_sell_monitoring", "stop_sell_triggered_pending_dispatch", "stop_sell_triggered_blocked",
 ])
-def test_expired_balance_waits_for_new_truth_and_new_cross_without_replaying(tmp_path, initial_status):
+def test_expired_balance_waits_for_new_truth_and_new_cross_without_replaying(tmp_path, initial_status, monkeypatch):
+    # Keep live quote freshness on the test clock, but exercise the date guard on an open session.
+    guard = broker_orders._domestic_equity_market_date_block
+    monkeypatch.setattr(broker_orders, "_domestic_equity_market_date_block",
+                        lambda *, now, **kwargs: guard(now=datetime(2027, 1, 4, 1, 8, tzinfo=UTC), **kwargs))
     settings = _settings(tmp_path, "stop.db").model_copy(update={"runtime_mode": "live"})
     adapter = _adapter(holdings=[BrokerAccountHolding(
         symbol="005930", quantity=5, sellable_quantity=5, average_price=Decimal(100),
