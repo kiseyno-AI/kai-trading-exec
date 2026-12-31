@@ -42,13 +42,25 @@ from app.services.runtime_transitions import apply_broker_order_status
 
 # A single trusted cycle may prefetch account data before the short quote window.
 # The consumer still checks freshness, scope, completeness and limits at both locks.
-_cycle_snapshot: ContextVar[tuple | None] = ContextVar("four_cycle_snapshot", default=None)
+@dataclass(frozen=True, repr=False)
+class _CycleData:
+    gateway: "FourGateway"
+    settings: object
+    snapshot: object
+    stock_adapter: KisBrokerAdapter | None = None
+
+
+_cycle_snapshot: ContextVar[_CycleData | tuple[()] | None] = ContextVar("four_cycle_snapshot", default=None)
 
 
 def prepare_four_snapshot(gateway, adapter, token):
+    saved = _cycle_snapshot.get()
+    if saved and saved.stock_adapter is not None:
+        if saved.gateway is not gateway or saved.stock_adapter is not adapter or saved.settings is not adapter.settings:
+            raise ValueError("untrusted_stock_transport")
     snapshot = adapter.get_account_snapshot(token)
-    if _cycle_snapshot.get() is not None:
-        _cycle_snapshot.set((gateway, adapter.settings, snapshot))
+    if saved is not None:
+        _cycle_snapshot.set(_CycleData(gateway, adapter.settings, snapshot, saved.stock_adapter if saved else None))
     return snapshot
 
 
@@ -56,8 +68,8 @@ def _submission_snapshot(gateway, adapter, token):
     saved = _cycle_snapshot.get()
     if saved:
         _cycle_snapshot.set(())
-        if saved[0] is gateway and saved[1] == adapter.settings:
-            return saved[2]
+        if saved.gateway is gateway and saved.settings == adapter.settings and saved.snapshot is not None:
+            return saved.snapshot
     return adapter.get_account_snapshot(token)
 
 
@@ -140,8 +152,20 @@ class FourGateway:
         if (settings.runtime_mode != "live" or settings.kis_base_url != KIS_LIVE_API_BASE_URL
                 or any(x is not None for x in (self.lab_url, self.clock, self.lab_token))):
             raise ValueError("unverified_transport")
-        adapter = KisBrokerAdapter(settings=settings)
+        # Only a live stock adapter created here can carry its own dated KRX
+        # checks into dispatch. The shared token is still acquired on every call.
+        saved = _cycle_snapshot.get()
+        stock = route is self.routes.stock
+        if (stock and saved and saved.gateway is self and saved.settings is settings
+                and saved.snapshot is not None and type(saved.stock_adapter) is KisBrokerAdapter
+                and saved.stock_adapter.settings is settings):
+            adapter = saved.stock_adapter
+            _cycle_snapshot.set(_CycleData(self, settings, saved.snapshot))
+        else:
+            adapter = KisBrokerAdapter(settings=settings)
         grant = issue_shared_kis_token(settings=settings, issue_token=adapter.authenticate)
+        if stock and saved == ():
+            _cycle_snapshot.set(_CycleData(self, settings, None, adapter))
         return adapter, grant.access_token
 
     def execute(self, *, db: Session, strategy: str, key: str | None, packet: dict, inputs: dict,
@@ -257,6 +281,20 @@ class NativeDispatch:
                     settings=settings, adapter=adapter, command=command, row=row, item=item,
                     db=db, snapshot=snapshot, quote=quote, ledger=ledger, now=now(),
                 )
+                if self.strategy in {"short", "signal"} and command.side == "buy":
+                    from app.services import four_review_seal
+                    from app.services.four_review_limits import review_limits
+
+                    policy, _ = self.gateway.issuer._read_policy("stock")
+                    if four_review_seal.independent(policy):
+                        # A legacy stop or another reservation may change after the seal.
+                        # Reprice under each account lock, excluding only this unsent claim.
+                        current_limits = review_limits(
+                            settings, adapter, snapshot, ledger, symbol=command.symbol, strategy=self.strategy,
+                            quote=quote, now=now(), db=db, exclude_key=self.key,
+                        )
+                        if any(self.inputs["limits"][k] > value for k, value in current_limits.items()):
+                            raise ValueError("stock_review_limits_changed")
             except NativeAccountLoss as loss:
                 # Keep the account lock through the durable latch and reuse this
                 # claim's pending journal if we have reached the second check.

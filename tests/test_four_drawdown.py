@@ -38,7 +38,12 @@ def _submit(ledger, row, snapshot):
     adapter = SimpleNamespace(provider="kis", settings=ledger.settings, get_account_snapshot=lambda token: snapshot)
     route = SimpleNamespace(settings=ledger.settings, ledger=ledger, path=ledger.path)
     authority = SimpleNamespace(read_approval=ledger.context(row, NOW)["read_approval"])
-    gateway = SimpleNamespace(_now=lambda: NOW, _route=lambda strategy: route, issuer=SimpleNamespace(authority=authority))
+    def manual_policy(family):
+        assert family == "stock"
+        return {}, "manual"
+
+    issuer = SimpleNamespace(authority=authority, _read_policy=manual_policy)
+    gateway = SimpleNamespace(_now=lambda: NOW, _route=lambda strategy: route, issuer=issuer)
     dispatch = NativeDispatch(gateway, route, adapter, "synthetic", row["strategy"], row["key"], {})
     with Session(ledger.engine) as db:
         dispatch.submit(settings=ledger.settings, db=db, adapter=adapter, command=command)

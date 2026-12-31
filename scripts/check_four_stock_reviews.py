@@ -3,8 +3,6 @@
 import argparse
 import json
 import os
-import re
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -14,12 +12,11 @@ if __name__ == "__main__":
 
 from app.core.config import load_settings
 from app.core.krx_hours import KST, closed_day, in_stock_review_window
-from app.services.execution_semantics import KRX_SHORT_CODE_PATTERN
 from app.services.four_account import four_account_scope
 from app.services.four_authority import FourAuthority, _directory, _read
 from app.services.four_issuer import FourIssuer, _verify_stock_reviews
 from app.services.four_origin import _check
-from app.services.four_publisher import _ENV, _command, _packet, _release
+from app.services.four_stock_inspection import inspect_stock
 
 _DIGESTS = ("watch_digest", "review_digest")
 
@@ -29,48 +26,6 @@ def _session():
     _check(not closed_day(now.date()), "closed")
     _check(in_stock_review_window(now), "outside_slot")
     return str(now.date())
-
-
-def _inspect(policy):
-    root = Path(policy["stock_root"])
-    with _directory(root):
-        _check(root.resolve() == root, "unsafe_stock_root")
-    result = subprocess.run(
-        [*_command("app.internal.stock_handoff"), "--root", str(root), "--inspect"],
-        cwd=_release(policy, stock=True), env=_ENV, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False,
-    )
-    packet = _packet(result.stdout)
-    if packet["status"] == "hold":
-        _check(result.returncode == 3 and packet["reason"] in {
-            "closed", "outside_slot", "unverified_watch", "session_unverified", "no_verified_long_view",
-        }, "invalid_hold")
-    else:
-        _check(result.returncode == 0 and packet["status"] == "review_required"
-               and isinstance(packet["items"], list) and isinstance(packet["held"], list), "invalid_inspection")
-
-    seen = set()
-
-    def identity(row):
-        lane, symbol = row["strategy"], row["symbol"]
-        _check(lane in ("short", "signal") and KRX_SHORT_CODE_PATTERN.fullmatch(symbol)
-               and (lane, symbol) not in seen, "invalid_stock_identity")
-        seen.add((lane, symbol))
-        return {"strategy": lane, "symbol": symbol}
-
-    held = [identity(row) for row in packet.get("held", []) if row["strategy"] in policy["strategies"]]
-    if packet["status"] == "hold":
-        return {"status": "hold", "reason": packet["reason"], "held": held}
-    items = []
-    for row in packet["items"]:
-        entry = identity(row)
-        _check(row["status"] == "review_required" and row["executable"] is False
-               and row["session"] == policy["session"]
-               and all(re.fullmatch("[0-9a-f]{64}", row[k]) for k in _DIGESTS), "invalid_review")
-        if row["strategy"] in policy["strategies"]:
-            items.append({**entry, **{k: row[k] for k in _DIGESTS}})
-    _check(len({r["watch_digest"] for r in items}) == 1, "missing_or_ambiguous_watch")
-    return {"status": "review_required", "session": policy["session"], "items": items, "held": held}
 
 
 def _match(issuer, policy, path, items):
@@ -107,7 +62,7 @@ def _preflight(reviews):
            and policy["schema_version"] == "four_issuer.v1" and policy["account_scope"] == four_account_scope(settings)
            and policy["session"] == session
            and isinstance(lanes, list) and lanes and set(lanes) <= {"short", "signal"}, "invalid_policy")
-    report = _inspect(policy)
+    report = inspect_stock(policy)
     if report["status"] == "hold":
         return report
     if reviews is not None:

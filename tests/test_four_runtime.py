@@ -94,6 +94,85 @@ def test_failed_feed_does_not_stop_reconciliation(monkeypatch):
     assert four_runtime._cycle("etf", runner, True) == {"reconciled": 1}
 
 
+def test_live_stock_cycle_rechecks_token_and_reuses_only_fresh_broker_facts(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import Mock
+
+    from app.broker import kis
+    from app.services import four_gateway, four_runtime
+    from app.services.four_routes import AccountBook, SplitAccounts
+    from test_kis_single_price import _response
+
+    settings = Settings(runtime_mode="live", runtime_broker_provider="kis", kis_app_key="test", kis_app_secret="test",
+                        kis_token_cache_directory=str(tmp_path))
+    route = AccountBook(settings, tmp_path / "stock")
+    gateway = four_gateway.FourGateway(SplitAccounts(route), Mock())
+    stamp = datetime(2027, 1, 4, 1, 8, tzinfo=UTC)
+    clock = Mock(now=Mock(return_value=stamp))
+    monkeypatch.setattr(kis, "datetime", clock)
+    grants = Mock(side_effect=[SimpleNamespace(access_token=v) for v in ("feed", "submit", "later")])
+    monkeypatch.setattr(four_gateway, "issue_shared_kis_token", grants)
+    get = Mock(side_effect=[_response(bass_dt="20270104", opnd_yn="Y"), _response(), _response(sltr_yn="Y")])
+    monkeypatch.setattr(kis.UrllibJsonHttpClient, "get_json", get)
+    monkeypatch.setattr(kis.KisBrokerAdapter, "get_account_snapshot", Mock(return_value=object()))
+    params = {"symbol": "005745", "market_date": stamp.date()}
+
+    def publish(*_):
+        adapter, token = gateway._transport(route)
+        assert adapter.is_krx_trading_day(token, market_date=stamp.date())
+        four_gateway.prepare_four_snapshot(gateway, adapter, token)
+        assert adapter.krx_entry_block_reason(token, **params) is None
+
+    def consume():
+        adapter, token = gateway._transport(route)
+        assert token == "submit"
+        assert adapter.is_krx_trading_day(token, market_date=stamp.date())
+        assert adapter.krx_entry_block_reason(token, **params) is None
+        assert get.call_count == 2
+        clock.now.return_value = stamp + timedelta(seconds=settings.monitoring_max_quote_age_seconds + 1)
+        assert adapter.krx_entry_block_reason(token, **params) == "single_price_liquidation"
+        return {"executed": 1}
+
+    monkeypatch.setattr(four_runtime, "_publish", publish)
+    assert four_runtime._cycle("stock", SimpleNamespace(tick=consume), True) == {"executed": 1}
+    adapter, _ = gateway._transport(route)
+    assert adapter.cached_krx_entry_block_reason(**params) == kis.KIS_SINGLE_PRICE_UNAVAILABLE
+    assert grants.call_count == get.call_count == 3
+
+
+def test_live_stock_cycle_never_promotes_an_injected_transport_or_crosses_accounts(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+    from app.broker.kis import KisBrokerAdapter
+    from app.services import four_gateway, four_runtime
+    from app.services.four_routes import AccountBook, SplitAccounts
+
+    settings = Settings(runtime_mode="live", runtime_broker_provider="kis")
+    stock = AccountBook(settings, tmp_path / "stock")
+    etf = AccountBook(settings.model_copy(update={"kis_account_number": "87654321"}), tmp_path / "etf")
+    gateway = four_gateway.FourGateway(SplitAccounts(stock, etf), Mock())
+    other = four_gateway.FourGateway(gateway.routes, Mock())
+    injected = KisBrokerAdapter(settings=settings, http_client=Mock())
+    injected.get_account_snapshot = Mock()
+    monkeypatch.setattr(four_gateway, "issue_shared_kis_token", Mock(return_value=SimpleNamespace(access_token="test")))
+    monkeypatch.setattr(KisBrokerAdapter, "get_account_snapshot", Mock(return_value=object()))
+
+    def consume():
+        adapter, token = gateway._transport(stock)
+        with pytest.raises(ValueError, match="untrusted_stock_transport"):
+            four_gateway.prepare_four_snapshot(gateway, injected, token)
+        injected.get_account_snapshot.assert_not_called()
+        four_gateway.prepare_four_snapshot(gateway, adapter, token)
+        assert other._transport(stock)[0] is not adapter
+        assert gateway._transport(etf)[0] is not adapter
+        assert gateway._transport(stock)[0] is adapter
+        assert gateway._transport(stock)[0] is not adapter
+        return {}
+
+    four_runtime._cycle("stock", SimpleNamespace(tick=consume), False)
+
+
 def test_unexpected_etf_configuration_fault_does_not_stop_stock_runtime(tmp_path, monkeypatch):
     from app.services import four_runtime
 

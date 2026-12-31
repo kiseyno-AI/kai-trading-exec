@@ -64,6 +64,8 @@ def configured_runners(settings, session_factory) -> dict[str, FourRunner]:
 def _publish(family, runner):
     if family == "stock":
         from app.services.four_stock_feed import tick
+
+        return tick(runner.gateway, inbox=runner.inbox, session_factory=runner.session_factory)
     elif family == "etf":
         from app.services.four_etf_feed import tick
     else:

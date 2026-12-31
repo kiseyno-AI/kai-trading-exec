@@ -11,6 +11,7 @@ from pathlib import Path
 from app.broker.base import BrokerAccountSnapshot, BrokerAdapterError
 from app.broker.kis import _mask_account
 from app.core.krx_hours import in_stock_review_window, is_regular
+from app.services import four_review_seal
 from app.services.account_drawdown_recovery import account_snapshot_freshness_failure
 from app.services.execution_account_route import configured_kis_account_reference
 from app.services.four_authority import _directory, _exists, _write_once
@@ -20,6 +21,7 @@ from app.services.four_gateway import FourGateway, prepare_four_snapshot, read_f
 from app.services.four_issuer import _Draft, _reviews
 from app.services.four_origin import _check, _digest
 from app.services.four_publisher import _ENV, FourPublisher, _python, _release
+from app.services.four_stock_inspection import inspect_stock
 
 _LOG = logging.getLogger(__name__)
 
@@ -78,7 +80,7 @@ def _disclosure(policy, ready):
     query = [ready["corp_code"], ready["source_day"].replace("-", ""), ready["session"].replace("-", "")]
     result = subprocess.run(
         [*_python(), "-c", _DART], cwd=_release(policy, stock=True), env={**_ENV, "DART_API_KEY": secret},
-        input=json.dumps(query).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+        input=json.dumps(query).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=False,
     )
     _check(result.returncode == 0 and secret.encode() not in result.stdout, "disclosure_unavailable")
     return json.loads(result.stdout, object_pairs_hook=_unique)
@@ -114,10 +116,22 @@ def _limits(snapshot, ledger, review, quote):
     return limits
 
 
-def _entry(gateway, publisher, policy, pin, route):
+def _entry(gateway, publisher, policy, pin, route, session_factory):
     issuer = gateway.issuer
     now = gateway._now()
-    for review in _rotate(_reviews(issuer, policy, now), now):
+    automatic = four_review_seal.independent(policy)
+    if automatic:
+        with _directory(issuer.policy_path.parent) as directory:
+            _check(not _exists(directory, "reviews.json"), "manual_review_present")
+        report = inspect_stock(policy, verify_tape=True)
+        if report["status"] == "hold":
+            return None
+        _check(report["status"] == "review_required" and report["session"] == policy["session"]
+               and in_stock_review_window(gateway._now()), "unverified_watch")
+        reviews = report["items"]
+    else:
+        reviews = _reviews(issuer, policy, now)
+    for review in _rotate(reviews, now):
         symbol, lane = review["symbol"], review["strategy"]
         key = f"{policy['session']}:{lane}:{symbol}:entry"
         marker = ".stock-attempt-" + _digest([key, review["watch_digest"]])
@@ -125,7 +139,7 @@ def _entry(gateway, publisher, policy, pin, route):
             if _exists(directory, marker) or route.ledger.order(key):
                 continue
 
-        def fresh(ready):
+        def fresh(ready, *, review=review, symbol=symbol, marker=marker):
             _check(ready["session"] == policy["session"] and all(ready[k] == review[k] for k in (
                 "symbol", "strategy", "watch_digest", "review_digest",
             )), "changed_stock_review")
@@ -139,12 +153,16 @@ def _entry(gateway, publisher, policy, pin, route):
                     adapter.settings, symbol, gateway._now(), snapshot, adapter=adapter, token=token,
                 )
                 _check(ready_risk is not False, "stock_risk_not_ready")
-            # Consume a watch once, even if the provider refuses or Core holds the candidate.
-            with _directory(issuer.policy_path.parent) as directory:
-                _write_once(directory, marker, b"")
+            if not automatic:
+                with _directory(issuer.policy_path.parent) as directory:
+                    _write_once(directory, marker, b"")
             disclosure = _disclosure(policy, ready)
             quote = read_four_book(adapter, token, symbol)
             now = gateway._now()
+            if automatic:
+                return four_review_seal.authorize(
+                    gateway, route, policy, review, ready, adapter, snapshot, quote, disclosure, session_factory,
+                )
             _check(review in _reviews(issuer, policy, now)
                    and not account_snapshot_freshness_failure(observed_at=snapshot.observed_at, now=now,
                                                               settings=route.settings), "stock_review_unavailable")
@@ -158,7 +176,7 @@ def _entry(gateway, publisher, policy, pin, route):
     return None
 
 
-def tick(gateway: FourGateway, *, inbox: Path) -> str | None:
+def tick(gateway: FourGateway, *, inbox: Path, session_factory=None) -> str | None:
     """Publish at most one verified trigger, prioritizing exits from settled stock lots."""
     now = gateway._now()
     issuer = gateway.issuer
@@ -202,5 +220,5 @@ def tick(gateway: FourGateway, *, inbox: Path) -> str | None:
                 continue
             return publisher.exit(parent=parent["key"], book=quote, expected_pin=pin)
     if policy["session"] == str(now.date()) and in_stock_review_window(now):
-        return _entry(gateway, publisher, policy, pin, route)
+        return _entry(gateway, publisher, policy, pin, route, session_factory)
     return None
