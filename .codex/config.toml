@@ -1,5 +1,5 @@
-model = "gpt-5.5"
-reasoning_effort = "high"
+# Inherit the supported model selected by the user.
+model_reasoning_effort = "high"
 
 [tools]
 web_search = true
